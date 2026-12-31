@@ -1,0 +1,292 @@
+import core
+import text
+
+const flag_arabic_letter: Int = 64
+
+public enum Justification: core.Equatable {
+    case none
+    // Bounded Arabic extension. Lines may stay short of the measure.
+    case arabic
+    case full
+}
+public func parse_justification(_ name: text.View) -> Justification? {
+    if text.equal(name, text.literal("none")) { return .some(.none) }
+    if text.equal(name, text.literal("arabic")) { return .some(.arabic) }
+    if text.equal(name, text.literal("full")) { return .some(.full) }
+    return .none
+}
+
+// Successful contextual lookups and attachments take ownership of these joins.
+// Boundaries within a ligature are already absent from the shaped cluster list.
+func protect_join(_ buffer: inout ShapeBuffer, _ first: Int, _ last: Int) {
+    if !buffer.track_joins { return }
+    let low = core.min(first, last)
+    let high = core.max(first, last)
+    for i in (low + 1)..<(high + 1) {
+        if buffer.slots[i].start != buffer.slots[low].start { buffer.slots[i].tatweel = false }
+    }
+}
+func insert_tatweels(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, _ at: ReadSpan<Int>) -> Result<(), ShapeError> {
+    var expanded = allocate<Slot>(buffer.slots.count() + at.count, buffer.slots.allocator())?
+    let glyph = face.nominal_glyph('ـ')?
+    var i = 0
+    for slot in buffer.slots.span() {
+        if i < at.count && at[i] == slot.start {
+            let prior = expanded[expanded.count() - 1]
+            append(&expanded, Slot(feature_source: prior.feature_source, glyph: glyph, scalar: 0x640,
+                start: prior.start, end: prior.end))?
+            i += 1
+        }
+        append(&expanded, slot)?
+    }
+    if i != at.count { return .err(failure(.unsupported_run, 0)) }
+    buffer.slots = consume expanded
+    return .ok(())
+}
+
+func arabic_word_unit(_ u: Unit) -> Bool {
+    return (properties(u.code).flags & flag_arabic_letter) != 0 || u.code == 0x200c || u.code == 0x200d || u.code == 0x640
+}
+
+// The marker always falls at an original grapheme and shaped-cluster boundary.
+func extension_sites(_ work: borrowing LayoutWork, _ piece: borrowing Piece, _ run: borrowing ShapedRun,
+    _ input: text.View) -> Result<core.Buffer<Int>, ShapeError> {
+    let a = piece.a
+    let b = piece.b
+    var sites = allocate<Int>(4, core.system_allocator())?
+    var safe = allocate<Bool>(b - a, sites.allocator())?
+    for _ in a..<b { append(&safe, false)? }
+    for glyph in run.glyphs.span() {
+        if glyph.tatweel_before {
+            let at = work.units[a].start + glyph.cluster.start
+            let k = unit_at(work.units.span(), a, b, at)
+            if k > a && k < b && work.units[k].start == at { safe[k - a] = true }
+        }
+    }
+    var i = a
+    while i < b {
+        if !arabic_word_unit(work.units[i]) { i += 1; continue }
+        var end = i + 1
+        while end < b && arabic_word_unit(work.units[end]) { end += 1 }
+        let split_left = i == a && i > 0 && arabic_word_unit(work.units[i - 1])
+        let split_right = end == b && b < work.units.count() && arabic_word_unit(work.units[b])
+        var best = -1
+        var distance = end - i + 1
+        if !split_left && !split_right {
+            for j in (i + 1)..<end {
+                if !safe[j - a] { continue }
+                let left = work.units[j - 1]
+                let right = work.units[j]
+                if right.style_boundary || left.preferred != right.preferred || left.code == 0x640 || right.code == 0x640 { continue }
+                var p = left.start
+                var control = false
+                while p < right.end {
+                    let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+                    if Int(c.value) == 0x200c || Int(c.value) == 0x200d { control = true; break }
+                    p = c.next
+                }
+                if control { continue }
+                if let entries = work.features {
+                    for entry in entries.span() {
+                        if let r = entry.range, r.start == right.start || r.end == right.start { control = true; break }
+                    }
+                }
+                let d = core.max(j - i, end - j) - core.min(j - i, end - j)
+                if !control && d < distance { best = j; distance = d }
+            }
+        }
+        if best >= 0 { append(&sites, work.units[best].start - work.units[a].start)? }
+        i = end
+    }
+    return .ok(consume sites)
+}
+
+func space_unit(_ u: Unit) -> Bool {
+    return u.code == 32 || u.code == 0xa0
+}
+// Chinese and Japanese text has no word spaces, so lines open between characters.
+// Korean separates words with spaces.
+func wide_unit(_ u: Unit) -> Bool {
+    if u.combined > 0.0 { return true }
+    let props = scalar_props(u.code)
+    return !u.skip && (props.flags & flag_east) != 0 && props.script != script_hangul && u.bidi != bidi_ws
+}
+// A gap follows its unit on the right. Both neighbors must run left to right at one
+// level, or the gap could fall at the edge of the line.
+func gap_after(_ units: ReadSpan<Unit>, _ k: Int, _ last: Int) -> Bool {
+    if k + 1 >= last { return false }
+    let u = units[k]
+    let v = units[k + 1]
+    return u.level % 2 == 0 && u.level == v.level && !u.skip && !v.skip && !space_unit(u) && !space_unit(v) &&
+        (wide_unit(u) || wide_unit(v))
+}
+
+// Share the remaining width equally among interior spaces and wide-character gaps, and
+// collapse the spaces that hang past the end. Returns the width that could not be placed.
+func fill_line(_ work: inout LayoutWork, _ first: Int, _ last: Int, _ remaining: f64,
+    _ pieces: inout core.Buffer<Piece>) -> Result<f64, ShapeError> {
+    var places = 0
+    var placed = 0
+    var given = 0.0
+    // The first pass counts whole clusters, since a ligature can hide a gap.
+    for pass in 0..<2 {
+        for n in 0..<pieces.count() {
+            let piece = pieces[n]
+            guard !piece.generated, let run = piece.shaped else { continue }
+            let u = work.units[piece.a]
+            let scale = u.size / f64(run.face.units_per_em())
+            var glyphs = allocate<Glyph>(if pass == 0 { 0 } else { run.glyphs.count() }, core.system_allocator())?
+            var added = 0
+            var changed = false
+            var i = 0
+            while i < run.glyphs.count() {
+                let cluster = run.glyphs[i].cluster
+                var end = i
+                var after = cluster.end
+                var advance = 0
+                while end < run.glyphs.count() && run.glyphs[end].cluster.start == cluster.start {
+                    after = core.max(after, run.glyphs[end].cluster.end)
+                    advance += if u.upright { -run.glyphs[end].y_advance } else { run.glyphs[end].x_advance }
+                    end += 1
+                }
+                let k = unit_at(work.units.span(), piece.a, piece.b, u.start + after - 1)
+                let alone = work.units[k].start == u.start + cluster.start
+                let space = alone && space_unit(work.units[k])
+                var extra = 0
+                if space && k >= last { extra = -advance }
+                else if (space && k >= first && advance > 0) || (k >= first && gap_after(work.units.span(), k, last)) {
+                    if pass == 0 { places += 1 }
+                    else if remaining > 0.0 {
+                        placed += 1
+                        // Rounding against the running total keeps the error below one font unit.
+                        extra = Int(core.floor((remaining * f64(placed) / f64(places) - given) / scale + 0.5))
+                        given += f64(extra) * scale
+                    }
+                }
+                if pass == 1 {
+                    for j in i..<end {
+                        var glyph = run.glyphs[j]
+                        if j + 1 == end {
+                            if u.upright { glyph.y_advance -= extra } else { glyph.x_advance += extra }
+                        }
+                        append(&glyphs, glyph)?
+                    }
+                    added += extra
+                    if extra != 0 { changed = true }
+                }
+                i = end
+            }
+            if changed {
+                let adjusted = ShapedRun(backend: run.backend, face: run.face, glyphs: freeze(consume glyphs)?,
+                    advance: run.advance + added)
+                pieces[n].shaped = .some(adjusted)
+                measure_shape(&work, adjusted, piece.a, piece.b, u.size)?
+            }
+        }
+    }
+    return .ok(if places == 0 { remaining } else { 0.0 })
+}
+
+func justify_line(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>,
+    _ a: Int, _ b: Int, _ reserved: f64, _ pieces: inout core.Buffer<Piece>) -> Result<f64, ShapeError> {
+    var remaining = work.extent - reserved
+    var arabic = false
+    var first = a
+    var last = b
+    let full = work.justification == .full
+    while last > first && (work.units[last - 1].code == 32 || tab_unit(work.units[last - 1])) {
+        last -= 1
+        if full && tab_unit(work.units[last]) { work.units[last].width = 0.0 }
+    }
+    // Text before the last tab stays at its stops. Only the text after it can grow.
+    var column = a
+    for i in a..<last { if tab_unit(work.units[i]) { column = i + 1 } }
+    first = column
+    while first < last && work.units[first].code == 32 { first += 1 }
+    for i in a..<b {
+        if !full || i < last { remaining -= work.units[i].width }
+        if (properties(work.units[i].code).flags & flag_arabic_letter) != 0 { arabic = true }
+    }
+    if !full && (!arabic || remaining <= 0.0) { return .ok(0.0) }
+    let extend = arabic && remaining > 0.0 && work.mode == .horizontal_tb
+    // Bound speculative full-run reshapes on unusually long lines.
+    var budget = max_shape_operations
+    for n in 0..<pieces.count() {
+        let piece = pieces[n]
+        if piece.generated || piece.a < column { continue }
+        let u = work.units[piece.a]
+        guard extend && u.script == .arabic, let natural = piece.shaped else { continue }
+        if natural.face.nominal_glyph('ـ')? == 0 { continue }
+        let sites = extension_sites(work, piece, natural, input)?
+        if sites.count() == 0 { continue }
+        let end = work.units[piece.b - 1].end
+        let source = split_text(input, u.start, end)?
+        let index = worker_index(&work, fonts, u)?
+        var accepted = allocate<Int>(sites.count(), sites.allocator())?
+        var advance = natural.advance
+        for site in sites.span() {
+            let cost = end - u.start + accepted.count() + 1
+            if cost > budget { break }
+            budget -= cost
+            append(&accepted, site)?
+            let active = freeze_copy(accepted.span())?
+            work.stats.shaped_runs += 1
+            let result = work.plans[index].worker.shape_with_cache(source, allow_gpu: false,
+                source_offset: u.start, tatweels: .some(active))
+            if case .err(let error) = result {
+                if error.kind != .limit { return .err(error) }
+                accepted.truncate(count: accepted.count() - 1)
+                break
+            }
+            let trial = add_spacing(work, piece.a, piece.b, input, result?)?
+            let growth = f64(trial.advance - advance) * u.size / f64(natural.face.units_per_em())
+            if growth > 0.0 && growth <= remaining {
+                advance = trial.advance
+                remaining -= growth
+                pieces[n].shaped = .some(trial)
+                pieces[n].tatweels = .some(active)
+            } else { accepted.truncate(count: accepted.count() - 1) }
+        }
+        if accepted.count() != 0, let run = pieces[n].shaped { measure_shape(&work, run, piece.a, piece.b, u.size)? }
+    }
+    if full {
+        let left = fill_line(&work, first, last, remaining, &pieces)?
+        return .ok(if work.units[a].base % 2 == 1 { core.max(left, 0.0) } else { 0.0 })
+    }
+    // Integer font units preserve a single source of advances for every consumer.
+    // Only individual, interior U+0020 clusters can receive space.
+    var capacity = 0.0
+    for k in first..<last {
+        if work.units[k].code == 32 { capacity += work.units[k].width * 0.5 }
+    }
+    for n in 0..<pieces.count() {
+        let piece = pieces[n]
+        guard !piece.generated && capacity > 0.0 && remaining > 0.0, let run = piece.shaped else { continue }
+        let start = work.units[piece.a].start
+        let pixels = work.units[piece.a].size
+        let scale = pixels / f64(run.face.units_per_em())
+        var added = 0
+        var glyphs = allocate<Glyph>(run.glyphs.count(), core.system_allocator())?
+        for glyph in run.glyphs.span() {
+            var extra = 0
+            let k = unit_at(work.units.span(), piece.a, piece.b, start + glyph.cluster.start)
+            if k >= first && k < last && work.units[k].code == 32 && glyph.cluster.end == glyph.cluster.start + 1 &&
+                glyph.x_advance > 0 && capacity > 0.0 {
+                let cap = f64(glyph.x_advance) * 0.5
+                extra = Int(core.floor(core.min(cap, core.min(remaining / scale, cap * remaining / capacity))))
+                remaining -= f64(extra) * scale
+                capacity -= cap * scale
+            }
+            var adjusted = glyph
+            adjusted.x_advance += extra
+            added += extra
+            append(&glyphs, adjusted)?
+        }
+        if added != 0 {
+            let adjusted = ShapedRun(backend: run.backend, face: run.face, glyphs: freeze(consume glyphs)?, advance: run.advance + added)
+            pieces[n].shaped = .some(adjusted)
+            measure_shape(&work, adjusted, piece.a, piece.b, pixels)?
+        }
+    }
+    return .ok(if work.units[a].base % 2 == 1 { core.max(remaining, 0.0) } else { 0.0 })
+}

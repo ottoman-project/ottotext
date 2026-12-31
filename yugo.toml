@@ -1,0 +1,17 @@
+[package]
+name = "ottotext"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+description = "Multiscript OpenType shaping, paragraph layout and glyph rendering in Yugo"
+
+[build]
+script = "build.yugo"
+script-modules = ["suites=scripts/suites"]
+# macOS always links the C library. Linux programs need it for Fontconfig and GTK.
+link-libc = true
+
+# Default to the invoking compiler. Local snapshots and their pins belong in
+# yugo.local.toml, alongside [options] toolchain-mode = "snapshot".
+[toolchain.ottotext]
+optional = true

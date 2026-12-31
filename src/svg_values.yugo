@@ -1,0 +1,183 @@
+import core
+import math
+
+const paint_none: Int = 0
+const paint_color: Int = 1
+const paint_current: Int = 2
+const paint_server: Int = 3
+struct SvgPaint {
+    let kind: Int = paint_none
+    // Straight, from 0 to 255. A server without a gradient also uses it.
+    let color: Color = [0.0, 0.0, 0.0, 255.0]
+    let node: Int = -1
+    let fallback: Int = paint_none
+}
+
+// The last value wins: styles come after attributes.
+func svg_find(_ d: ReadSpan<u8>, _ attributes: ReadSpan<SvgAttribute>, _ name: StaticString) -> SvgText? {
+    var i = attributes.count
+    while i > 0 {
+        i -= 1
+        if svg_is(d, attributes[i].name, name) { return .some(svg_trim(d, attributes[i].value)) }
+    }
+    return .none
+}
+func svg_link(_ d: ReadSpan<u8>, _ attributes: ReadSpan<SvgAttribute>) -> SvgText? {
+    if let plain = svg_find(d, attributes, "href") { return .some(plain) }
+    for a in attributes { if svg_is(d, svg_local(d, a.name), "href") { return .some(svg_trim(d, a.value)) } }
+    return .none
+}
+func svg_length(_ d: ReadSpan<u8>, _ part: SvgText?, _ whole: f64) -> f64? {
+    guard let value = part else { return .none }
+    var r = PathReader(bytes: d[value.first..<value.end])
+    guard let n = r.number() else { return .none }
+    let at = value.first + r.at
+    if at < value.end && d[at] == 37 { return .some(n * whole / 100.0) }
+    let unit = SvgText(first: at, end: value.end)
+    if svg_is(d, unit, "pt") { return .some(n * 4.0 / 3.0) }
+    if svg_is(d, unit, "pc") { return .some(n * 16.0) }
+    if svg_is(d, unit, "in") { return .some(n * 96.0) }
+    if svg_is(d, unit, "cm") { return .some(n * 96.0 / 2.54) }
+    if svg_is(d, unit, "mm") { return .some(n * 96.0 / 25.4) }
+    return .some(n)
+}
+func svg_share(_ d: ReadSpan<u8>, _ part: SvgText) -> f64? {
+    guard let n = svg_length(d, .some(part), 1.0) else { return .none }
+    return .some(core.max(0.0, core.min(1.0, n)))
+}
+
+// The first transform in the list is the outermost.
+func svg_transform(_ d: ReadSpan<u8>, _ part: SvgText?) -> Transform {
+    var total = Transform()
+    guard let value = part else { return total }
+    var p = value.first
+    while p < value.end {
+        while p < value.end && (d[p] <= 32 || d[p] == 44) { p += 1 }
+        let first = p
+        while p < value.end && d[p] != 40 { p += 1 }
+        let name = svg_trim(d, SvgText(first: first, end: p))
+        p += 1
+        let start = core.min(p, value.end)
+        while p < value.end && d[p] != 41 { p += 1 }
+        if p >= value.end { break }
+        var r = PathReader(bytes: d[start..<p])
+        var v = [0.0; 6]
+        var n = 0
+        while n < 6, let next = r.number() {
+            v[n] = next
+            n += 1
+            while r.at < r.bytes.count && r.bytes[r.at] >= 97 && r.bytes[r.at] <= 122 { r.at += 1 }
+        }
+        p += 1
+        if n == 0 { break }
+        let turn = v[0] * 0.017453292519943295
+        var step = Transform()
+        if svg_is(d, name, "matrix") {
+            if n < 6 { break }
+            step = Transform(xx: v[0], xy: v[2], yx: v[1], yy: v[3], tx: v[4], ty: v[5])
+        } else if svg_is(d, name, "translate") { step = Transform(tx: v[0], ty: v[1]) }
+        else if svg_is(d, name, "scale") { step = Transform(xx: v[0], yy: if n > 1 { v[1] } else { v[0] }) }
+        else if svg_is(d, name, "rotate") {
+            step = Transform(tx: -v[1], ty: -v[2]).then(rotation(turn)).then(Transform(tx: v[1], ty: v[2]))
+        } else if svg_is(d, name, "skewX") { step = Transform(xy: math.tan(turn)) }
+        else if svg_is(d, name, "skewY") { step = Transform(yx: math.tan(turn)) }
+        else { break }
+        total = step.then(total)
+    }
+    return total
+}
+
+func svg_fit(_ d: ReadSpan<u8>, _ box: [f64; 4], _ width: f64, _ height: f64, _ rule: SvgText?) -> Transform {
+    var sx = width / box[2]
+    var sy = height / box[3]
+    var across = 0.5
+    var down = 0.5
+    var stretch = false
+    if let value = rule {
+        if svg_starts(d, value.first, "none") { stretch = true }
+        var slice = false
+        for i in value.first..<value.end {
+            if svg_starts(d, i, "xMin") { across = 0.0 } else if svg_starts(d, i, "xMax") { across = 1.0 }
+            if svg_starts(d, i, "YMin") { down = 0.0 } else if svg_starts(d, i, "YMax") { down = 1.0 }
+            if svg_starts(d, i, "slice") { slice = true }
+        }
+        if slice && !stretch { sx = core.max(sx, sy); sy = sx }
+    }
+    if !stretch && sx != sy { sx = core.min(sx, sy); sy = sx }
+    return Transform(xx: sx, yy: sy, tx: (width - box[2] * sx) * across - box[0] * sx, ty: (height - box[3] * sy) * down - box[1] * sy)
+}
+func svg_box(_ d: ReadSpan<u8>, _ part: SvgText?) -> [f64; 4]? {
+    guard let value = part else { return .none }
+    var r = PathReader(bytes: d[value.first..<value.end])
+    var out = [0.0; 4]
+    for i in 0..<4 { if let n = r.number() { out[i] = n } else { return .none } }
+    return if out[2] > 0.0 && out[3] > 0.0 { .some(out) } else { .none }
+}
+
+func svg_color(_ d: ReadSpan<u8>, _ value: SvgText) -> Color? {
+    if value.first >= value.end { return .none }
+    var out: Color = [0.0, 0.0, 0.0, 255.0]
+    if d[value.first] == 35 {
+        let n = value.end - value.first - 1
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .none }
+        let wide = n > 4
+        for c in 0..<(if wide { n / 2 } else { n }) {
+            let high = hex_digit(d[value.first + 1 + (if wide { c * 2 } else { c })])
+            let low = if wide { hex_digit(d[value.first + 2 + c * 2]) } else { high }
+            if high < 0 || low < 0 { return .none }
+            out[c] = f64(high * 16 + low)
+        }
+        return .some(out)
+    }
+    if svg_starts(d, value.first, "rgb") {
+        var p = value.first
+        while p < value.end && d[p] != 40 { p += 1 }
+        if p >= value.end { return .none }
+        var r = PathReader(bytes: d[(p + 1)..<value.end])
+        for c in 0..<4 {
+            guard let n = r.number() else {
+                if c == 3 { break }
+                return .none
+            }
+            let percent = r.at < r.bytes.count && r.bytes[r.at] == 37
+            if percent { r.at += 1 }
+            r.skip()
+            if r.at < r.bytes.count && r.bytes[r.at] == 47 { r.at += 1 }
+            out[c] = core.max(0.0, core.min(255.0, if percent { n * 2.55 } else if c == 3 { n * 255.0 } else { n }))
+        }
+        return .some(out)
+    }
+    if svg_is(d, value, "transparent") { return .some([0.0; 4]) }
+    let names = core.static_bytes(#embed_bytes("assets/svg_colors.txt"))
+    var p = 0
+    while p < names.count {
+        var i = 0
+        while value.first + i < value.end && names[p + i] == (d[value.first + i] | 32) { i += 1 }
+        if value.first + i == value.end && names[p + i] == 32 {
+            for c in 0..<3 { out[c] = f64(hex_digit(names[p + i + 1 + c * 2]) * 16 + hex_digit(names[p + i + 2 + c * 2])) }
+            return .some(out)
+        }
+        while names[p] != 10 { p += 1 }
+        p += 1
+    }
+    return .none
+}
+
+func base64(_ d: ReadSpan<u8>, _ part: SvgText) -> Result<core.Buffer<u8>, ShapeError> {
+    var out = allocate<u8>((part.end - part.first) * 3 / 4, core.system_allocator())?
+    var bits = 0
+    var held = 0
+    for i in part.first..<part.end {
+        let b = Int(d[i])
+        let v = if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 { b - 71 } else if b >= 48 && b <= 57 { b + 4 }
+            else if b == 43 { 62 } else if b == 47 { 63 } else { -1 }
+        if v < 0 { continue }
+        bits = ((bits << 6) | v) & 0xffffff
+        held += 6
+        if held >= 8 {
+            held -= 8
+            append(&out, u8((bits >> held) & 255))?
+        }
+    }
+    return .ok(consume out)
+}

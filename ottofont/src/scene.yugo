@@ -1,0 +1,130 @@
+import core
+import text
+
+// Drawing coordinates are in points from the top left of the window.
+public enum Tint: i32, core.Equatable {
+    case background
+    case panel
+    case ink
+    case fill
+    case muted
+    case line
+    case accent
+    case control
+    case guide
+    case anchor
+    case selected
+    case warning
+    case chosen
+    // For a custom tint, x, y, a and b hold red, green, blue and opacity.
+    case custom
+}
+public enum StepKind: i32, core.Equatable {
+    case move
+    case line
+    case curve
+    case close
+    case fill
+    case stroke
+    case clip
+    case unclip
+    // From x and y, with the size in a. Alignment in b: 0 left, 1 center.
+    case text
+    // The file in the label, faintly. Its pixel (x, y), counted from the lower left, goes to (a x + c y, b x + d y) from the place.
+    case image
+}
+public struct Step {
+    public let kind: StepKind
+    public let x: f64 = 0.0
+    public let y: f64 = 0.0
+    public let a: f64 = 0.0
+    public let b: f64 = 0.0
+    public let c: f64 = 0.0
+    public let d: f64 = 0.0
+    public let tint: Tint = .ink
+    public let label: text.String? = nil
+}
+public struct Scene {
+    public var steps: core.Buffer<Step>
+
+    mutating func move(_ x: f64, _ y: f64) { self.steps.append(Step(kind: .move, x: x, y: y)) }
+    mutating func line(_ x: f64, _ y: f64) { self.steps.append(Step(kind: .line, x: x, y: y)) }
+    mutating func close() { self.steps.append(Step(kind: .close)) }
+    mutating func fill(_ tint: Tint) { self.steps.append(Step(kind: .fill, tint: tint)) }
+    mutating func fill_shade(_ s: Shade) { self.steps.append(Step(kind: .fill, x: s.red, y: s.green, a: s.blue, b: s.alpha, tint: .custom)) }
+    mutating func stroke(_ tint: Tint, width: f64 = 1.0) { self.steps.append(Step(kind: .stroke, a: width, tint: tint)) }
+    mutating func rule(_ ax: f64, _ ay: f64, _ bx: f64, _ by: f64, _ tint: Tint, width: f64 = 1.0) {
+        self.move(ax, ay)
+        self.line(bx, by)
+        self.stroke(tint, width: width)
+    }
+    mutating func box(_ x: f64, _ y: f64, _ w: f64, _ h: f64) {
+        self.move(x, y)
+        self.line(x + w, y)
+        self.line(x + w, y + h)
+        self.line(x, y + h)
+        self.close()
+    }
+    mutating func round(_ x: f64, _ y: f64, _ r: f64) {
+        let k = r * 0.5522847498
+        self.move(x + r, y)
+        self.steps.append(Step(kind: .curve, x: x + r, y: y + k, a: x + k, b: y + r, c: x, d: y + r))
+        self.steps.append(Step(kind: .curve, x: x - k, y: y + r, a: x - r, b: y + k, c: x - r, d: y))
+        self.steps.append(Step(kind: .curve, x: x - r, y: y - k, a: x - k, b: y - r, c: x, d: y - r))
+        self.steps.append(Step(kind: .curve, x: x + k, y: y - r, a: x + r, b: y - k, c: x + r, d: y))
+        self.close()
+    }
+    mutating func clip(_ x: f64, _ y: f64, _ w: f64, _ h: f64) { self.box(x, y, w, h); self.steps.append(Step(kind: .clip)) }
+    mutating func unclip() { self.steps.append(Step(kind: .unclip)) }
+    mutating func write(_ value: text.String, _ x: f64, _ y: f64, size: f64, tint: Tint, centered: Bool = false) {
+        self.steps.append(Step(kind: .text, x: x, y: y, a: size, b: if centered { 1.0 } else { 0.0 }, tint: tint, label: .some(value)))
+    }
+    // Contours in font units. Open ones are closed only when the whole is filled.
+    mutating func contours(_ list: ReadSpan<Contour>, _ v: View) {
+        for c in list {
+            let nodes = c.nodes.span()
+            let all = segments(nodes)
+            if all.count() == 0 { continue }
+            let start = v.screen(spot(nodes[all[0].from]))
+            self.move(start.x, start.y)
+            for s in all.span() {
+                for p in pieces(nodes, s).span() {
+                    switch p {
+                        case .line(_, let b): let q = v.screen(b); self.line(q.x, q.y)
+                        case .quadratic(let a, let b, let e): self.bend(v, a.toward(b, 2.0 / 3.0), e.toward(b, 2.0 / 3.0), e)
+                        case .cubic(_, let b, let d, let e): self.bend(v, b, d, e)
+                    }
+                }
+            }
+            if !c.open() { self.close() }
+        }
+    }
+    mutating func bend(_ v: View, _ b: Spot, _ c: Spot, _ d: Spot) {
+        let p = v.screen(b)
+        let q = v.screen(c)
+        let e = v.screen(d)
+        self.steps.append(Step(kind: .curve, x: p.x, y: p.y, a: q.x, b: q.y, c: e.x, d: e.y))
+    }
+}
+public struct View {
+    public var scale: f64 = 1.0
+    public var x: f64 = 0.0
+    public var y: f64 = 0.0
+    func screen(_ p: Spot) -> Spot { return Spot(x: self.x + p.x * self.scale, y: self.y - p.y * self.scale) }
+    func font(_ x: f64, _ y: f64) -> Spot { return Spot(x: (x - self.x) / self.scale, y: (self.y - y) / self.scale) }
+}
+func flattened(_ d: borrowing Document, _ g: borrowing Glyph, _ place: Placement, _ out: inout core.Buffer<Contour>, own: Bool = true, level: Int = 0) {
+    if own { for c in g.contours.span() { out.append(Contour(nodes: place_nodes(c.nodes.span(), place))) } }
+    if level >= 8 { return }
+    for part in g.components.span() {
+        guard let id = d.find(part.base), let base = d.glyph(id) else { continue }
+        flattened(d, base, part.place.then(place), &out, level: level + 1)
+    }
+}
+func glyph_extent(_ d: borrowing Document, _ g: borrowing Glyph) -> Extent? {
+    var list = core.buffer<Contour>(capacity: 8)
+    flattened(d, g, Placement(), &list)
+    var e: Extent? = .none
+    for c in list.span() { e = contour_extent(c.nodes.span(), e) }
+    return e
+}

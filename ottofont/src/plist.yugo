@@ -1,0 +1,61 @@
+import core
+import text
+
+// Property lists stay XML documents. An edit replaces only the bytes it concerns.
+struct Splice {
+    let place: Piece
+    let value: text.String
+}
+struct Plist {
+    let xml: Xml
+    let root: Int
+
+    func value(_ dictionary: Int, _ key: StaticString) -> Result<Int, Problem> { return self.lookup(dictionary, text.literal(key)) }
+    func lookup(_ dictionary: Int, _ key: text.View) -> Result<Int, Problem> {
+        if !self.xml.named(dictionary, "dict") { return .err(self.xml.fail(self.xml.nodes[dictionary].outer.first, "A dictionary was expected here")) }
+        var at = self.xml.nodes[dictionary].child
+        while at >= 0 {
+            let value = self.xml.nodes[at].next
+            if !self.xml.named(at, "key") || value < 0 { return .err(self.xml.fail(self.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+            if text.equal(self.xml.text_of(at)?.view(), key) { return .ok(value) }
+            at = self.xml.nodes[value].next
+        }
+        return .ok(-1)
+    }
+    func string(_ node: Int) -> Result<text.String, Problem> {
+        if !self.xml.named(node, "string") { return .err(self.xml.fail(self.xml.nodes[node].outer.first, "A string was expected here")) }
+        return self.xml.text_of(node)
+    }
+    func number(_ node: Int) -> Result<f64, Problem> {
+        guard self.xml.named(node, "integer") || self.xml.named(node, "real"), let n = finite(self.xml.text_of(node)?.view()) else {
+            return .err(self.xml.fail(self.xml.nodes[node].outer.first, "A number was expected here"))
+        }
+        return .ok(n)
+    }
+}
+func parse_plist(_ bytes: core.Array<u8>) -> Result<Plist, Problem> {
+    let xml = parse_xml(bytes)?
+    if !xml.named(0, "plist") { return .err(xml.fail(0, "This is not a property list")) }
+    let root = xml.nodes[0].child
+    if root < 0 || xml.nodes[root].next >= 0 { return .err(xml.fail(0, "A property list holds one value")) }
+    return .ok(Plist(xml: xml, root: root))
+}
+// Splices must be in order and must not overlap.
+func splice(_ bytes: ReadSpan<u8>, _ edits: ReadSpan<Splice>) -> core.Array<u8> {
+    var out = core.buffer<u8>(capacity: bytes.count + 64)
+    var from = 0
+    for edit in edits {
+        assert(edit.place.first >= from && edit.place.end >= edit.place.first)
+        _ = core.try_append_bytes(&out, bytes[from..<edit.place.first])
+        _ = core.try_append_bytes(&out, text.bytes(edit.value.view()))
+        from = edit.place.end
+    }
+    _ = core.try_append_bytes(&out, bytes[from..<bytes.count])
+    return core.freeze(consume out)
+}
+const plist_start: StaticString = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+
+    """

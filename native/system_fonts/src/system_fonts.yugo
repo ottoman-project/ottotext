@@ -1,0 +1,151 @@
+import core
+import io
+import text
+import ottotext
+import system
+import target
+
+@extern("C") unsafe func ot_font_families(_ bytes: *mut u8, _ capacity: i32) -> i32
+@extern("C") unsafe func ot_font_match(_ family: *u8, _ count: i32, _ bold: i32, _ italic: i32,
+    _ path: *mut u8, _ capacity: i32, _ index: *mut i32) -> i32
+@extern("C") unsafe func ot_font_fallback(_ bytes: *u8, _ count: i32, _ language: *u8, _ language_count: i32,
+    _ needs: i32, _ choice: i32, _ path: *mut u8, _ capacity: i32, _ index: *mut i32) -> i32
+
+// Programs without a C library report no fonts, so callers build everywhere.
+unsafe func host_families(_ bytes: *mut u8, _ capacity: i32) -> i32 {
+    const if target.link_libc { unsafe { return ot_font_families(bytes, capacity) } } else { return -1 }
+}
+unsafe func host_match(_ family: *u8, _ count: i32, _ bold: i32, _ italic: i32,
+    _ path: *mut u8, _ capacity: i32, _ index: *mut i32) -> i32 {
+    const if target.link_libc { unsafe { return ot_font_match(family, count, bold, italic, path, capacity, index) } }
+    else { return -1 }
+}
+unsafe func host_fallback(_ bytes: *u8, _ count: i32, _ language: *u8, _ language_count: i32,
+    _ needs: i32, _ choice: i32, _ path: *mut u8, _ capacity: i32, _ index: *mut i32) -> i32 {
+    const if target.link_libc {
+        unsafe { return ot_font_fallback(bytes, count, language, language_count, needs, choice, path, capacity, index) }
+    } else { return -1 }
+}
+
+public struct Match {
+    public let path: core.Array<u8>
+    public let index: Int
+
+    public func load() -> Result<ottotext.FontFace, ottotext.ShapeError> uses system.Files {
+        guard case .ok(let file) = text.validate(self.path.span()),
+            case .ok(let bytes) = io.read_file(file, max_bytes: ottotext.max_font_bytes, allocator: core.system_allocator()) else {
+            return .err(ottotext.ShapeError(kind: .unsupported_font, offset: 0))
+        }
+        return ottotext.load_face(consume bytes, index: self.index)
+    }
+}
+
+public func match(_ family: text.View, bold: Bool = false, italic: Bool = false) -> Match? {
+    let name = text.bytes(family)
+    if name.count == 0 || name.count > 4096 { return .none }
+    var index: i32 = 0
+    var path = [u8(0); 4096]
+    var length: i32 = 0
+    unsafe {
+        length = host_match(&name[0], i32(name.count), if bold { 1 } else { 0 },
+            if italic { 1 } else { 0 }, &path[0], 4096, &index)
+    }
+    return found(core.read_span(path), Int(length), Int(index))
+}
+
+func found(_ path: ReadSpan<u8>, _ length: Int, _ index: Int) -> Match? {
+    if length <= 0 || length > path.count || index < 0 { return .none }
+    guard let copy = core.try_copy_span_to_buffer(path[0..<length], allocator: core.system_allocator()),
+        case .ok(let file) = core.try_freeze<u8>(consume copy) else { return .none }
+    return .some(Match(path: file, index: index))
+}
+
+// UTF-8 names, one per line. Retry if fonts were installed between the two calls.
+public func families() -> core.Array<u8>? {
+    for _ in 0..<2 {
+        var n: i32 = 0
+        unsafe { n = host_families(nil, 0) }
+        if n <= 0 || n > 4194304 { return .none }
+        guard var bytes = core.try_buffer<u8>(capacity: Int(n), allocator: core.system_allocator()),
+            core.try_resize_buffer<u8>(&bytes, count: Int(n), fill: 0) else { return .none }
+        unsafe { if host_families(&bytes[0], n) != n { continue } }
+        guard case .ok(let names) = core.try_freeze<u8>(consume bytes) else { return .none }
+        return .some(names)
+    }
+    return .none
+}
+
+const max_candidates: Int = 8
+const max_added_fonts: Int = 32
+
+// Reuse the finder across edits to avoid repeating failed lookups for missing characters.
+public struct Fallback {
+    private var added_: Int = 0
+    private var failed_: core.Buffer<u32>
+
+    // The BCP 47 language tag guides fallback among regional forms of Chinese characters.
+    public mutating func complete(_ input: text.View, fonts: inout core.Buffer<ottotext.FontFace>,
+        language: text.View) -> Result<Int, ottotext.ShapeError> uses system.Files {
+        let before = fonts.count()
+        // An emoji font also has digits, so text fonts come first.
+        if before == 0, let plain = self.find(text.literal("A1"), text.literal(""), 3, fonts.span())? { fonts.append(plain) }
+        for color in [false, true] {
+            var at = 0
+            while self.added_ < max_added_fonts, let missing = ottotext.missing_font(input, fonts: fonts.span(), from: at)? {
+                at = missing.range.end
+                if missing.color != color { continue }
+                guard case .ok(let part) = text.slice(input, range: missing.range),
+                    case .ok(let first) = text.scalar_at(part, at: 0) else { return .ok(fonts.count() - before) }
+                let code = u32(first.value)
+                var known = false
+                for old in self.failed_.span() { if old == code { known = true; break } }
+                if known { continue }
+                let needs = (if missing.substitution { 1 } else { 0 }) + (if missing.positioning { 2 } else { 0 }) +
+                    (if missing.color { 4 } else { 0 })
+                let wanted = if text.byte_count(language) == 0 { text.literal(guess_language(input)) } else { language }
+                if let face = self.find(part, wanted, needs, fonts.span())? {
+                    fonts.append(face)
+                    self.added_ += 1
+                } else { self.failed_.append(code) }
+            }
+        }
+        return .ok(fonts.count() - before)
+    }
+
+    func find(_ part: text.View, _ language: text.View, _ needs: Int, _ fonts: ReadSpan<ottotext.FontFace>)
+        -> Result<ottotext.FontFace?, ottotext.ShapeError> uses system.Files {
+        let bytes = text.bytes(part)
+        let tag = text.bytes(language)
+        for choice in 0..<max_candidates {
+            var path = [u8(0); 4096]
+            var index: i32 = 0
+            var length: i32 = 0
+            unsafe {
+                var name: *u8 = nil
+                if tag.count > 0 { name = &tag[0] }
+                length = host_fallback(&bytes[0], i32(bytes.count), name, i32(tag.count), i32(needs), i32(choice),
+                    &path[0], 4096, &index)
+            }
+            if length < 0 { return .ok(.none) }
+            guard let match = found(core.read_span(path), Int(length), Int(index)),
+                case .ok(let face) = match.load() else { continue }
+            var one = core.buffer<ottotext.FontFace>(capacity: 1)
+            one.append(face)
+            if case .none = ottotext.missing_font(part, fonts: one.span())? { return .ok(.some(face)) }
+        }
+        return .ok(.none)
+    }
+}
+public func fallback() -> Fallback { return Fallback(failed_: core.buffer<u32>(capacity: 0)) }
+
+// Kana marks Japanese and Hangul marks Korean. Chinese characters alone do not name a language.
+func guess_language(_ input: text.View) -> StaticString {
+    var at = 0
+    while at < text.byte_count(input), case .ok(let c) = text.scalar_at(input, at: at) {
+        let code = Int(c.value)
+        if code >= 0x3041 && code <= 0x30ff { return "ja" }
+        if code >= 0xac00 && code <= 0xd7a3 { return "ko" }
+        at = c.next
+    }
+    return ""
+}

@@ -1,0 +1,194 @@
+import core
+import text
+
+public struct Shade {
+    public let red: f64
+    public let green: f64
+    public let blue: f64
+    public let alpha: f64 = 1.0
+}
+const mark_key: StaticString = "public.markColor"
+
+// Where the mark is in the private data of a glyph. Parts that are missing are -1.
+struct MarkPlace {
+    let xml: Xml
+    let lib: Int
+    let dictionary: Int
+    let key: Int
+}
+// The temporary <glyph> wrapper shifts byte offsets by eight.
+func find_mark(_ extra: text.String) -> Result<MarkPlace, Problem> {
+    var whole = make_text()
+    put_literal(&whole, "<glyph>\n")
+    put_view(&whole, extra.view())
+    put_literal(&whole, "</glyph>")
+    let x = parse_xml(frozen(finish_text(consume whole)))?
+    let lib = x.child(0, "lib")
+    let dictionary = if lib < 0 { -1 } else { x.child(lib, "dict") }
+    var key = -1
+    if dictionary >= 0 {
+        var at = x.nodes[dictionary].child
+        while at >= 0 {
+            let value = x.nodes[at].next
+            if !x.named(at, "key") || value < 0 { return .err(x.fail(x.nodes[at].outer.first, "A key and its value were expected here")) }
+            if same(x.text_of(at)?.view(), mark_key) { key = at }
+            at = x.nodes[value].next
+        }
+    }
+    return .ok(MarkPlace(xml: x, lib: lib, dictionary: dictionary, key: key))
+}
+func mark_text(_ g: borrowing Glyph) -> text.String? {
+    // Most glyphs have none, so look before reading everything.
+    if !contains_text(text.bytes(g.extra.view()), core.string_bytes(mark_key)) { return .none }
+    guard case .ok(let m) = find_mark(g.extra), m.key >= 0, case .ok(let value) = m.xml.text_of(m.xml.nodes[m.key].next) else { return .none }
+    return .some(value)
+}
+public func mark_of(_ g: borrowing Glyph) -> Shade? {
+    guard let value = mark_text(g) else { return .none }
+    let b = text.bytes(value.view())
+    var parts = core.buffer<f64>(capacity: 4)
+    var first = 0
+    for i in 0...b.count {
+        if i < b.count && b[i] != b',' { continue }
+        guard let n = finite(trimmed_text(value.view(), first, i).view()), n >= 0.0 && n <= 1.0 else { return .none }
+        parts.append(n)
+        first = i + 1
+    }
+    return if parts.count() == 4 { .some(Shade(red: parts[0], green: parts[1], blue: parts[2], alpha: parts[3])) } else { .none }
+}
+func marked_glyph(_ g: borrowing Glyph, _ color: text.String?) -> Result<Glyph, Problem> {
+    var next = g
+    let m = find_mark(g.extra)?
+    let x = m.xml
+    let d = x.bytes.span()
+    var place = Piece(first: 0, end: 0)
+    var added = make_text()
+    if let c = color {
+        if m.key >= 0 {
+            place = x.nodes[x.nodes[m.key].next].outer
+            put_view(&added, string_value(c).view())
+        } else {
+            let whole = if m.dictionary >= 0 { x.nodes[m.dictionary].outer } else if m.lib >= 0 { x.nodes[m.lib].outer } else { x.nodes[0].inner }
+            let inner = if m.dictionary >= 0 { x.nodes[m.dictionary].inner } else { whole }
+            let more = m.dictionary >= 0 && inner.end != whole.end
+            if more { place = line_start(d, inner.end) } else if m.lib >= 0 { place = whole } else { place = Piece(first: whole.end, end: whole.end) }
+            if !more && m.dictionary < 0 { put_literal(&added, if m.lib >= 0 { "<lib>\n    " } else { "  <lib>\n    " }) }
+            if !more { put_literal(&added, "<dict>\n") }
+            put_format(&added, "      <key>\(named(mark_key))</key>\n      \(string_value(c))\n")
+            if !more { put_literal(&added, "    </dict>") }
+            if !more && m.dictionary < 0 { put_literal(&added, if m.lib >= 0 { "\n  </lib>" } else { "\n  </lib>\n" }) }
+        }
+    } else {
+        if m.key < 0 { return .ok(next) }
+        let value = x.nodes[m.key].next
+        let alone = x.nodes[m.dictionary].child == m.key && x.nodes[value].next < 0
+        let from = if alone { x.nodes[m.lib].outer.first } else { x.nodes[m.key].outer.first }
+        var end = if alone { x.nodes[m.lib].outer.end } else { x.nodes[value].outer.end }
+        let start = line_start(d, from)
+        if start.first < from || (from > 0 && d[from - 1] == 10) { if end < d.count && d[end] == 10 { end += 1 } }
+        place = Piece(first: start.first, end: end)
+    }
+    let made = splice(d, one(Splice(place: place, value: finish_text(consume added))).span())
+    let all = made.span()
+    guard case .ok(let rest) = text.validate(all[8..<(all.count - 8)]) else { return .err(problem(.malformed, "The private data of this glyph cannot be read")) }
+    next.extra = own(rest)
+    return .ok(next)
+}
+
+public enum Filter: core.Equatable {
+    case all
+    case color(text.String)
+    case uncolored
+    case composite
+    case unencoded
+    case empty
+    case script(Int)
+    public func equals(_ o: borrowing Self) -> Bool {
+        switch (self, o) {
+            case (.all, .all), (.uncolored, .uncolored), (.composite, .composite), (.unencoded, .unencoded), (.empty, .empty): return true
+            case (.color(let a), .color(let b)): return a == b
+            case (.script(let a), .script(let b)): return a == b
+            default: return false
+        }
+    }
+}
+// Which script a letter belongs to: 0 Latin, 1 Greek, 2 Cyrillic, 3 Hebrew, 4 Arabic, or -1.
+func script_group(_ c: Int) -> Int {
+    let ranges: [(Int, Int, Int); 24] = [
+        (0x41, 0x5A, 0), (0x61, 0x7A, 0), (0xAA, 0xAA, 0), (0xBA, 0xBA, 0), (0xC0, 0xD6, 0), (0xD8, 0xF6, 0), (0xF8, 0x24F, 0), (0x250, 0x2AF, 0),
+        (0x370, 0x3FF, 1), (0x400, 0x52F, 2), (0x591, 0x5F4, 3), (0x600, 0x6FF, 4), (0x750, 0x77F, 4), (0x870, 0x8FF, 4), (0x1C80, 0x1C8F, 2),
+        (0x1E00, 0x1EFF, 0), (0x1F00, 0x1FFF, 1), (0x2C60, 0x2C7F, 0), (0x2DE0, 0x2DFF, 2), (0xA640, 0xA69F, 2), (0xA720, 0xA7FF, 0), (0xFB00, 0xFB06, 0),
+        (0xFB1D, 0xFB4F, 3), (0xFB50, 0xFDFF, 4)]
+    for r in ranges { if c >= r.0 && c <= r.1 { return r.2 } }
+    return if c >= 0xFE70 && c <= 0xFEFC { 4 } else { -1 }
+}
+extension Editor {
+    func passes(_ g: borrowing Glyph) -> Bool {
+        switch self.filter {
+            case .all: return true
+            case .color(let c): return if let m = mark_text(g) { m == c } else { false }
+            case .uncolored: return core.is_none(mark_text(g))
+            case .composite: return g.components.count() > 0
+            case .unencoded: return g.codes.count() == 0
+            case .empty: return g.contours.count() + g.components.count() == 0
+            case .script(let s):
+                for c in g.codes.span() { if script_group(c) == s { return true } }
+                if g.codes.count() > 0 { return false }
+                // Other forms of a letter have its name with an ending, such as a.sc.
+                let b = text.bytes(g.name.view())
+                var dot = 1
+                while dot < b.count && b[dot] != b'.' { dot += 1 }
+                if dot >= b.count { return false }
+                guard let id = self.document.find(trimmed_text(g.name.view(), 0, dot)), let base = self.document.glyph(id) else { return false }
+                for c in base.codes.span() { if script_group(c) == s { return true } }
+                return false
+        }
+    }
+    mutating func show_only(_ f: Filter) {
+        if core.is_some(self.glyph) { self.show_grid() }
+        self.filter = f
+        self.scroll = 0.0
+        let shown = self.shown_glyphs()
+        // Commands must not reach glyphs that are out of sight.
+        var kept = core.buffer<Int>(capacity: self.cells.count())
+        for id in self.cells.span() { if includes(shown.span(), id) { kept.append(id) } }
+        self.cells = consume kept
+        var out = make_text()
+        if f == .all { put_literal(&out, "Showing all glyphs") } else { put_format(&out, "Showing \(shown.count()) of \(self.document.order().count()) glyphs. Escape shows all") }
+        self.message = finish_text(consume out)
+    }
+    mutating func mark(_ color: text.String?) {
+        if let why = self.locked { self.message = why; return }
+        if self.outlines_only { self.say("A finished font has no place for colors. Save it as a UFO to add them"); return }
+        var ids = core.buffer<Int>(capacity: 8)
+        if let id = self.glyph { ids.append(id) } else { for id in self.cells.span() { ids.append(id) } }
+        if ids.count() == 0 { self.say("First select the glyphs to color"); return }
+        var list = core.buffer<(Int, Glyph)>(capacity: ids.count())
+        for id in ids.span() {
+            guard let g = self.document.glyph(id) else { continue }
+            switch marked_glyph(g, color) { case .ok(let next): list.append((id, next)); case .err(let e): self.report(e); return }
+        }
+        if case .err(let e) = self.document.replace_all(list.span()) { self.report(e) }
+    }
+    mutating func mark_command(_ c: Command) -> Bool {
+        let colors: [(Command, StaticString); 7] = [(.mark_red, "1,0.23,0.19,1"), (.mark_orange, "1,0.58,0,1"), (.mark_yellow, "1,0.8,0,1"), (.mark_green, "0.2,0.78,0.35,1"),
+            (.mark_blue, "0,0.48,1,1"), (.mark_purple, "0.69,0.32,0.87,1"), (.mark_gray, "0.56,0.56,0.58,1")]
+        for m in colors { if m.0 == c { self.mark(.some(named(m.1))); return true } }
+        let scripts: [Command; 5] = [.filter_latin, .filter_greek, .filter_cyrillic, .filter_hebrew, .filter_arabic]
+        for i in 0..<5 { if scripts[i] == c { self.show_only(.script(i)); return true } }
+        switch c {
+            case .mark_none: self.mark(.none)
+            case .filter_all: self.show_only(.all)
+            case .filter_uncolored: self.show_only(.uncolored)
+            case .filter_composite: self.show_only(.composite)
+            case .filter_unencoded: self.show_only(.unencoded)
+            case .filter_empty: self.show_only(.empty)
+            case .filter_color:
+                let id = self.glyph ?? (if self.cells.count() > 0 { self.cells[0] } else { -1 })
+                guard let g = self.document.glyph(id), let m = mark_text(g) else { self.say("First select a glyph that has a color"); return true }
+                self.show_only(.color(m))
+            default: return false
+        }
+        return true
+    }
+}

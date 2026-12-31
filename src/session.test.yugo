@@ -1,0 +1,335 @@
+import core
+import test
+import text
+
+func expect_rect(_ a: Rect, _ b: Rect) {
+    assert(a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height)
+}
+
+func expect_layout(_ a: borrowing Paragraph, _ b: borrowing Paragraph) {
+    test.expect_equal(a.lines.count(), b.lines.count())
+    test.expect_equal(a.runs.count(), b.runs.count())
+    test.expect_equal(a.cells.count(), b.cells.count())
+    for i in 0..<a.lines.count() {
+        let x = a.lines[i]
+        let y = b.lines[i]
+        test.expect_equal(x.source, y.source)
+        test.expect_equal(x.runs, y.runs)
+        assert(x.top == y.top && x.bottom == y.bottom && x.baseline == y.baseline && x.baseline_x == y.baseline_x && x.advance == y.advance)
+        expect_rect(x.bounds, y.bounds)
+    }
+    for i in 0..<a.runs.count() {
+        let x = a.runs[i]
+        let y = b.runs[i]
+        test.expect_equal(x.source, y.source)
+        assert(x.level == y.level && x.face_index == y.face_index && x.script == y.script && x.language_tag == y.language_tag)
+        assert(x.size == y.size && x.x == y.x && x.y == y.y && x.sideways == y.sideways && x.shape.advance == y.shape.advance)
+        test.expect_equal(x.shape.glyphs.count(), y.shape.glyphs.count())
+        for j in 0..<x.shape.glyphs.count() { test.expect_equal(x.shape.glyphs[j], y.shape.glyphs[j]) }
+    }
+    for i in 0..<a.cells.count() {
+        let x = a.cells[i]
+        let y = b.cells[i]
+        assert(x.line == y.line && x.start == y.start && x.end == y.end && x.rtl == y.rtl && x.left == y.left && x.right == y.right)
+    }
+}
+func compare_edit(_ editor: inout LayoutSession, _ cut: text.ByteRange, _ value: StaticString, _ fonts: ReadSpan<FontFace>,
+    _ mode: WritingMode) -> Paragraph {
+    let actual = test.expect_ok(editor.replace(cut, text.literal(value)))
+    let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: fonts, styles: editor.styles().span(),
+        inline_extent: 48.0, writing_mode: mode, size: 16.0, features: editor.features(), justification: .arabic))
+    expect_layout(actual, cold)
+    return actual
+}
+@test
+func incremental_layout_matches_cold_and_reuses_lines() {
+    let fonts = [edirne_face()]
+    let styles = [StyleSpan(range: text.ByteRange(start: 6, end: 9), ligatures: false)]
+    let entries = [FeatureSetting(tag: tag("liga"), value: 0, range: .some(text.ByteRange(start: 6, end: 9)))]
+    let features = test.expect_ok(freeze_copy(core.read_span(entries)))
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl, WritingMode.vertical_lr] {
+        let original = text.literal("first\none two three بت words words words\nlast line\r\nend")
+        var session = test.expect_ok(layout_session(original, fonts: core.read_span(fonts), styles: core.read_span(styles),
+            inline_extent: 48.0, writing_mode: mode, size: 16.0, features: .some(features), justification: .arabic))
+        let saved = session.paragraph()
+        let _ = compare_edit(&session, text.ByteRange(start: 7, end: 8), "XYZ", core.read_span(fonts), mode)
+        assert(session.stats().itemized_bytes < text.byte_count(original) && session.stats().reused_lines > 0 && session.stats().reused_runs > 0)
+        test.expect_equal(session.styles()[0].range, text.ByteRange(start: 6, end: 11))
+        let settings = test.expect_some(session.features())
+        test.expect_equal(test.expect_some(settings[0].range), text.ByteRange(start: 6, end: 11))
+        let _ = compare_edit(&session, text.ByteRange(start: 6, end: 6), "َ", core.read_span(fonts), mode)
+        let _ = compare_edit(&session, text.ByteRange(start: 0, end: 6), "بت\r", core.read_span(fonts), mode)
+        let _ = compare_edit(&session, text.ByteRange(start: 5, end: 5), "\n", core.read_span(fonts), mode)
+        let end = session.source().byte_count()
+        let _ = compare_edit(&session, text.ByteRange(start: end, end: end), "\n", core.read_span(fonts), mode)
+        let before = session.source()
+        test.expect_equal(test.expect_err(session.replace(text.ByteRange(start: 1, end: 1), text.literal("x"))).kind, ErrorKind.unsupported_run)
+        test.expect_equal(session.source(), before)
+        let _ = compare_edit(&session, text.ByteRange(start: 0, end: before.byte_count()), "", core.read_span(fonts), mode)
+        let _ = compare_edit(&session, text.ByteRange(start: 0, end: 0), "بَت", core.read_span(fonts), mode)
+        let old = test.expect_ok(layout_paragraph(original, fonts: core.read_span(fonts), styles: core.read_span(styles),
+            inline_extent: 48.0, writing_mode: mode, size: 16.0, features: .some(features), justification: .arabic))
+        expect_layout(saved, old)
+    }
+}
+@test
+func edited_grapheme_owns_leading_scalar_style() {
+    let fonts = [edirne_face()]
+    let styles = [StyleSpan(range: text.ByteRange(start: 3, end: 5), ligatures: false)]
+    var editor = test.expect_ok(layout_session(text.literal("ب ب"), fonts: core.read_span(fonts),
+        styles: core.read_span(styles),
+        inline_extent: 48.0, size: 16.0, justification: .arabic))
+    let _ = compare_edit(&editor, text.ByteRange(start: 3, end: 3), "َ", core.read_span(fonts), .horizontal_tb)
+    test.expect_equal(editor.styles()[0].range.start, 5)
+    // Delete the separator before a combining mark. The new grapheme takes the base's style.
+    var merged = test.expect_ok(layout_session(text.literal("ب\nَ"), fonts: core.read_span(fonts),
+        styles: core.read_span(styles),
+        inline_extent: 48.0, size: 16.0, justification: .arabic))
+    let _ = compare_edit(&merged, text.ByteRange(start: 2, end: 3), "", core.read_span(fonts), .horizontal_tb)
+    test.expect_equal(merged.styles().count(), 0)
+}
+
+func paragraph_pixels(_ p: borrowing Paragraph) -> core.Buffer<u8> {
+    var cache = test.expect_ok(renderer())
+    let display = test.expect_ok(cache.display(p))
+    var pixels = core.buffer<u8>(capacity: 0)
+    assert(core.try_resize_buffer(&pixels, count: 128 * 160 * 4, fill: 0))
+    test.expect_ok(paint(display, into: pixels.mutable_span(), width: 128, height: 160, stride: 128 * 4))
+    return consume pixels
+}
+
+func naskh_test_face() -> FontFace {
+    let data = core.static_bytes(#embed_bytes("../tests/fonts/NotoNaskhArabic-Regular.ttf"))
+    return test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(data, allocator: core.system_allocator()))))
+}
+
+@test
+func justified_edits_preserve_clusters_carets_and_pixels() {
+    let fonts = [naskh_test_face(), variable_latin_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let input = text.literal("بسم الله بسم الله سلام عليكم\nLatin AV office\nبسم الله")
+    var editor = test.expect_ok(layout_session(input, fonts: core.read_span(fonts), styles: styles.span(),
+        inline_extent: 105.0, size: 28.0, justification: .arabic))
+    var seed = 197
+    for n in 0..<12 {
+        let old = editor.source()
+        seed = (seed * 251 + 97) % 65521
+        var at = seed % (old.byte_count() + 1)
+        while !text.is_scalar_boundary(old.view(), at: at) { at -= 1 }
+        var end = at
+        if n % 3 != 0 && at < old.byte_count() { end = test.expect_ok(text.scalar_at(old.view(), at: at)).next }
+        let choices = ["َ", "بت", "\n", "A", "", "ـ", "\u{2067}ت\u{2069}", "👩‍💻", "\r"]
+        let value = text.literal(choices[n % 9])
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: at, end: end), value))
+        let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 105.0, size: 28.0, justification: .arabic))
+        expect_layout(p, cold)
+        for run in p.runs.span() {
+            if let sites = run.tatweels {
+                for site in sites.span() {
+                    let pos = Caret(offset: run.source.start + site, affinity: .upstream)
+                    expect_rect(test.expect_some(caret_rect(p, pos)), test.expect_some(caret_rect(cold, pos)))
+                    let selection = text.ByteRange(start: run.source.start, end: pos.offset)
+                    let spans = test.expect_ok(selection_rects(p, selection))
+                    let expected = test.expect_ok(selection_rects(cold, selection))
+                    test.expect_equal(spans.count(), expected.count())
+                    for i in 0..<spans.count() { expect_rect(spans[i], expected[i]) }
+                }
+            }
+        }
+        if n == 0 || n == 11 {
+            let actual = paragraph_pixels(p)
+            let expected = paragraph_pixels(cold)
+            for j in 0..<actual.count() { assert(actual[j] == expected[j]) }
+        }
+    }
+}
+
+@test
+func fully_justified_edits_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl] {
+        var editor = test.expect_ok(layout_session(text.literal("بسم الله سلام عليكم بسم الله\n. . . . . . . . . . ."),
+            fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 70.0, writing_mode: mode, size: 24.0,
+            justification: .full))
+        let positions = [0, 9, 26, 52, 40]
+        let values = ["سلام ", " ", "ب", " .", "\n"]
+        for i in 0..<5 {
+            let at = text.ByteRange(start: positions[i], end: positions[i])
+            if !text.is_scalar_boundary(editor.source().view(), at: at.start) { continue }
+            let p = test.expect_ok(editor.replace(at, text.literal(values[i])))
+            let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+                styles: styles.span(), inline_extent: 70.0, writing_mode: mode, size: 24.0, justification: .full))
+            expect_layout(p, cold)
+        }
+        let end = editor.source().byte_count()
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: end, end: end), text.literal(" . . . . ...")))
+        expect_layout(p, test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 70.0, writing_mode: mode, size: 24.0, justification: .full)))
+    }
+}
+
+@test
+func hyphenated_edits_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var list = core.buffer<Hyphenation>(capacity: 1)
+    list.append(test.expect_ok(load_hyphenation(text.literal("hy3ph he2n hena4 hen5at 1na n2at 1tio 2io o2n"))))
+    let patterns = core.freeze(consume list)
+    var editor = test.expect_ok(layout_session(text.literal("hyphenation hyphenation\nhy\u{ad}phen hyphenation"),
+        fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 95.0, size: 20.0, justification: .full,
+        hyphenation: .some(patterns)))
+    var shown = 0
+    for edit in [0, 11, 5, 25, 1] {
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: edit, end: edit), text.literal(if edit == 25 { "\u{ad}" } else { "hy" })))
+        let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 95.0, size: 20.0, justification: .full, hyphenation: .some(patterns)))
+        expect_layout(p, cold)
+        for i in 0..<p.runs.count() {
+            assert(p.runs[i].hyphen == cold.runs[i].hyphen && p.runs[i].paint_at == cold.runs[i].paint_at)
+            if p.runs[i].hyphen { shown += 1 }
+        }
+    }
+    assert(shown > 0)
+}
+@test
+func thai_edits_match_cold_layout() {
+    let data = core.static_bytes(#embed_bytes("../tests/fonts/thai/NotoSansThai[wdth,wght].ttf"))
+    let fonts = [test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(data, allocator: core.system_allocator()))))]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var editor = test.expect_ok(layout_session(text.literal("ประเทศไทยมีอาหารอร่อยมากมาย\nน้ำใจ"),
+        fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 90.0, size: 20.0))
+    assert(editor.paragraph().lines.count() > 2)
+    for edit in [0, 27, 36, 81] {
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: edit, end: edit), text.literal(if edit == 27 { "ที่" } else { "กา" })))
+        let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 90.0, size: 20.0))
+        expect_layout(p, cold)
+    }
+}
+func expect_edits(_ face: FontFace, _ original: StaticString, _ inserted: StaticString, _ at: [Int; 4]) {
+    let fonts = [face]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var editor = test.expect_ok(layout_session(text.literal(original), fonts: core.read_span(fonts), styles: styles.span(),
+        inline_extent: 90.0, size: 20.0))
+    for edit in at {
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: edit, end: edit), text.literal(inserted)))
+        let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 90.0, size: 20.0))
+        expect_layout(p, cold)
+    }
+}
+@test
+func bengali_and_tamil_edits_match_cold_layout() {
+    let bengali = core.static_bytes(#embed_bytes("../tests/fonts/bengali/NotoSansBengali[wdth,wght].ttf"))
+    let tamil = core.static_bytes(#embed_bytes("../tests/fonts/tamil/NotoSansTamil[wdth,wght].ttf"))
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(bengali, allocator: core.system_allocator())))),
+        "আমার সোনার বাংলা\nআমি", "ক্", [0, 9, 21, 6])
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(tamil, allocator: core.system_allocator())))),
+        "யாதும் ஊரே யாவரும்\nகேளிர்", "கொ", [0, 9, 18, 6])
+}
+@test
+func telugu_and_malayalam_edits_match_cold_layout() {
+    let telugu = core.static_bytes(#embed_bytes("../tests/fonts/telugu/NotoSansTelugu[wdth,wght].ttf"))
+    let malayalam = core.static_bytes(#embed_bytes("../tests/fonts/malayalam/NotoSansMalayalam[wdth,wght].ttf"))
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(telugu, allocator: core.system_allocator())))),
+        "తెలుగు భాష\nకర్మ", "క్", [0, 9, 31, 6])
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(malayalam, allocator: core.system_allocator())))),
+        "മലയാളം ഭാഷ\nശ്രീ", "കൊ", [0, 9, 31, 6])
+}
+@test
+func khmer_and_burmese_edits_match_cold_layout() {
+    let khmer = core.static_bytes(#embed_bytes("../tests/fonts/khmer/NotoSansKhmer[wdth,wght].ttf"))
+    let burmese = core.static_bytes(#embed_bytes("../tests/fonts/myanmar/NotoSansMyanmar[wdth,wght].ttf"))
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(khmer, allocator: core.system_allocator())))),
+        "ភាសាខ្មែរ\nកម្ពុជា", "្រ", [0, 3, 15, 6])
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(burmese, allocator: core.system_allocator())))),
+        "မြန်မာဘာသာ\nစကား", "ေ", [0, 3, 18, 6])
+}
+@test
+func universal_edits_match_cold_layout() {
+    let sinhala = core.static_bytes(#embed_bytes("../tests/fonts/sinhala/NotoSansSinhala[wdth,wght].ttf"))
+    let adlam = core.static_bytes(#embed_bytes("../tests/fonts/adlam/NotoSansAdlam[wght].ttf"))
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(sinhala, allocator: core.system_allocator())))),
+        "සිංහල භාෂාව\nකොළඹ", "ෙ", [0, 3, 15, 6])
+    let syriac = core.static_bytes(#embed_bytes("../tests/fonts/syriac/NotoSansSyriac[wght].ttf"))
+    // Alaph depends on the letter before it, and the abbreviation line on the word after it.
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(syriac, allocator: core.system_allocator())))),
+        "܏ܫܠܡܐ ܣܘܪܝܝܐ\nܒܐ", "ܕ", [0, 2, 8, 12])
+    let thaana = core.static_bytes(#embed_bytes("../tests/fonts/thaana/NotoSansThaana[wght].ttf"))
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(thaana, allocator: core.system_allocator())))),
+        "ދިވެހި ބަސް\nމާލެ", "ި", [0, 2, 8, 4])
+    expect_edits(test.expect_ok(load_face(test.expect_some(core.try_copy_span_to_buffer(adlam, allocator: core.system_allocator())))),
+        "𞤀𞤣𞤤𞤢𞤥 𞤆𞤵𞤤\n𞤔𞤢𞤥", "𞤢", [0, 4, 8, 4])
+}
+@test
+func planned_edits_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var list = core.buffer<Hyphenation>(capacity: 1)
+    list.append(test.expect_ok(load_hyphenation(text.literal("hy3ph he2n hena4 hen5at 1na n2at 1tio 2io o2n"))))
+    let patterns = core.freeze(consume list)
+    var reused = 0
+    for n in 0..<4 {
+        let breaks: LineBreaking = if n == 2 { .balanced } else { .optimal }
+        let fill: Justification = if n == 0 || n == 3 { .full } else { .none }
+        let limit = if n == 3 { 5 } else { 0 }
+        var editor = test.expect_ok(layout_session(text.literal("a hyphen in an even line\nhyphenation is a nation of hyphens\nان بسم الله سلام"),
+            fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 110.0, size: 20.0, justification: fill,
+            max_lines: limit, hyphenation: .some(patterns), line_breaks: breaks))
+        // Edits near the end of a paragraph can move breaks in its first line.
+        for edit in [0, 23, 52, 30, 9] {
+            let p = test.expect_ok(editor.replace(text.ByteRange(start: edit, end: edit), text.literal(if edit == 30 { "\n" } else { " hen" })))
+            let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts), styles: styles.span(),
+                inline_extent: 110.0, size: 20.0, justification: fill, max_lines: limit, hyphenation: .some(patterns),
+                line_breaks: breaks))
+            expect_layout(p, cold)
+            reused += editor.stats().reused_lines
+        }
+    }
+    assert(reused > 0)
+}
+@test
+func ruby_edits_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let marked = test.expect_ok(parse_ruby(text.literal("a {bc|long reading} d {ef|g} hi\nj {kl|m|wide} \\{n|o} p {q}")))
+    assert(text.equal(marked.source.view(), text.literal("a bc d ef hi\nj kl {n|o} p {q}")))
+    assert(marked.ruby.count() == 4 && marked.ruby[3].range.start == 16 && marked.ruby[3].range.end == 17)
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_lr] {
+        for breaks in [LineBreaking.greedy, .balanced] {
+            var editor = test.expect_ok(layout_session(marked.source.view(), fonts: core.read_span(fonts), styles: styles.span(),
+                inline_extent: 90.0, writing_mode: mode, size: 20.0, line_breaks: breaks, ruby: .some(marked.ruby)))
+            let places = [4, 0, 12, 30]
+            let left = [4, 4, 3, 3]
+            for i in 0..<4 {
+                let at = places[i]
+                let p = test.expect_ok(editor.replace(text.ByteRange(start: at, end: at), text.literal("x ")))
+                let kept = test.expect_some(editor.ruby())
+                assert(kept.count() == left[i])
+                let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+                    styles: styles.span(), inline_extent: 90.0, writing_mode: mode, size: 20.0, line_breaks: breaks, ruby: .some(kept)))
+                expect_layout(p, cold)
+                var shown = 0
+                for n in 0..<p.runs.count() {
+                    if let base = p.runs[n].ruby {
+                        test.expect_equal(base, test.expect_some(cold.runs[n].ruby))
+                        assert(p.runs[n].paint_at == base.start)
+                        shown += 1
+                    }
+                }
+                assert(shown >= left[i])
+            }
+        }
+    }
+    let reading = marked.ruby[0].reading
+    for r in [text.ByteRange(start: 2, end: 2), text.ByteRange(start: 0, end: 99), text.ByteRange(start: 11, end: 14)] {
+        var bad = core.buffer<Ruby>(capacity: 1)
+        bad.append(Ruby(range: r, reading: reading))
+        test.expect_err(layout_paragraph(marked.source.view(), fonts: core.read_span(fonts), styles: styles.span(), width: 90.0,
+            size: 20.0, ruby: .some(core.freeze(consume bad))))
+    }
+    test.expect_err(parse_ruby(text.literal("{abc|x|y}")))
+    test.expect_err(parse_ruby(text.literal("{|x}")))
+}

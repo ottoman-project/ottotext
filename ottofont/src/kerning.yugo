@@ -1,0 +1,685 @@
+import core
+import ottotext
+import text
+
+// One side of a pair is a glyph of the document, or a group: -1 for the first group, -2 for the next.
+public struct KernPair: core.Equatable {
+    public let first: Int
+    public let second: Int
+    public let value: f64
+    public func equals(_ o: borrowing Self) -> Bool { return self.first == o.first && self.second == o.second && self.value == o.value }
+}
+public struct KernGroup: core.Equatable {
+    public let name: text.String
+    public let members: core.Array<Int>
+}
+// A glyph is in at most one group for each side of a pair.
+public struct Kerning: core.Equatable {
+    public var pairs: core.Array<KernPair>
+    public var first_groups: core.Array<KernGroup>
+    public var second_groups: core.Array<KernGroup>
+}
+const first_group_start: StaticString = "public.kern1."
+const second_group_start: StaticString = "public.kern2."
+// Pairs that name a glyph and a group are written out in full.
+const max_kern_pairs: Int = 1 << 20
+
+func starts_with(_ value: text.View, _ start: StaticString) -> Bool {
+    let b = text.bytes(value)
+    let s = core.string_bytes(start)
+    return b.count >= s.count && core.bytes_equal(b[0..<s.count], s)
+}
+func without_start(_ value: text.String, _ start: StaticString) -> text.String {
+    guard case .ok(let rest) = text.slice(value.view(), range: text.ByteRange(start: core.string_bytes(start).count, end: value.byte_count())) else { return value }
+    return own(rest)
+}
+func read_groups(_ bytes: core.Array<u8>?, _ start: StaticString, _ names: borrowing core.HashMap<text.String, Int>,
+    _ sides: inout core.HashMap<text.String, Int>) -> Result<core.Array<KernGroup>, Problem> {
+    var out = core.buffer<KernGroup>(capacity: 16)
+    guard let file = bytes else { return .ok(core.freeze(consume out)) }
+    let p = parse_plist(file)?
+    if !p.xml.named(p.root, "dict") { return .err(p.xml.fail(0, "A dictionary was expected here")) }
+    var used = core.hash_map<Int, Int>(capacity: 64)
+    var at = p.xml.nodes[p.root].child
+    while at >= 0 {
+        let list = p.xml.nodes[at].next
+        if !p.xml.named(at, "key") || list < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        let name = p.xml.text_of(at)?
+        if starts_with(name.view(), start) {
+            if !p.xml.named(list, "array") { return .err(p.xml.fail(p.xml.nodes[list].outer.first, "A list of glyphs was expected here")) }
+            var members = core.buffer<Int>(capacity: 8)
+            var item = p.xml.nodes[list].child
+            while item >= 0 {
+                // Groups may name glyphs that the font lacks.
+                if let id = names.get(p.string(item)?) {
+                    if core.is_none(used.get(id.pointee)) {
+                        _ = used.insert(id.pointee, 1)
+                        members.append(id.pointee)
+                    }
+                }
+                item = p.xml.nodes[item].next
+            }
+            _ = sides.insert(name, -1 - out.count())
+            out.append(KernGroup(name: without_start(name, start), members: core.freeze(consume members)))
+        }
+        at = p.xml.nodes[list].next
+    }
+    return .ok(core.freeze(consume out))
+}
+func side_of(_ name: text.String, _ names: borrowing core.HashMap<text.String, Int>, _ groups: borrowing core.HashMap<text.String, Int>) -> Int? {
+    if let g = groups.get(name) { return .some(g.pointee) }
+    if let id = names.get(name) { return .some(id.pointee) }
+    return .none
+}
+func read_kern_pairs(_ file: core.Array<u8>, _ names: borrowing core.HashMap<text.String, Int>, _ firsts: borrowing core.HashMap<text.String, Int>,
+    _ seconds: borrowing core.HashMap<text.String, Int>) -> Result<core.Array<KernPair>, Problem> {
+    let p = parse_plist(file)?
+    if !p.xml.named(p.root, "dict") { return .err(p.xml.fail(0, "A dictionary was expected here")) }
+    var out = core.buffer<KernPair>(capacity: 64)
+    var at = p.xml.nodes[p.root].child
+    while at >= 0 {
+        let row = p.xml.nodes[at].next
+        if !p.xml.named(at, "key") || row < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        if !p.xml.named(row, "dict") { return .err(p.xml.fail(p.xml.nodes[row].outer.first, "A dictionary was expected here")) }
+        let first = side_of(p.xml.text_of(at)?, names, firsts)
+        var item = p.xml.nodes[row].child
+        while item >= 0 {
+            let value = p.xml.nodes[item].next
+            if !p.xml.named(item, "key") || value < 0 { return .err(p.xml.fail(p.xml.nodes[item].outer.first, "A key and its value were expected here")) }
+            let amount = p.number(value)?
+            if let a = first, let b = side_of(p.xml.text_of(item)?, names, seconds) { out.append(KernPair(first: a, second: b, value: amount)) }
+            item = p.xml.nodes[value].next
+        }
+        at = p.xml.nodes[row].next
+    }
+    return .ok(core.freeze(consume out))
+}
+
+public func empty_kerning() -> Kerning {
+    return Kerning(pairs: empty_array<KernPair>(), first_groups: empty_array<KernGroup>(), second_groups: empty_array<KernGroup>())
+}
+extension Kerning {
+    public func groups(_ second: Bool) -> core.Array<KernGroup> { return if second { self.second_groups } else { self.first_groups } }
+    public func side(_ id: Int, _ second: Bool) -> Int {
+        let list = self.groups(second)
+        for g in 0..<list.count() { for m in list[g].members.span() { if m == id { return -1 - g } } }
+        return id
+    }
+    // The pair that decides about two glyphs, or -1. Exceptions for single glyphs come first.
+    public func rule(_ first: Int, _ second: Int) -> Int {
+        let a = self.side(first, false)
+        let b = self.side(second, true)
+        var best = -1
+        var rank = 4
+        for i in 0..<self.pairs.count() {
+            let p = self.pairs[i]
+            let r = if p.first == first && p.second == second { 0 } else if p.first == first && p.second == b { 1 }
+                else if p.first == a && p.second == second { 2 } else if p.first == a && p.second == b { 3 } else { 4 }
+            if r < rank { rank = r; best = i }
+        }
+        return best
+    }
+    public func value(_ first: Int, _ second: Int) -> f64 {
+        let i = self.rule(first, second)
+        return if i < 0 { 0.0 } else { self.pairs[i].value }
+    }
+    // Set one pair of sides. Without a value the pair goes away.
+    public func setting(_ first: Int, _ second: Int, _ value: f64?) -> Kerning {
+        var out = core.buffer<KernPair>(capacity: self.pairs.count() + 1)
+        var known = false
+        for p in self.pairs.span() {
+            if p.first != first || p.second != second { out.append(p); continue }
+            if let v = value, !known { out.append(KernPair(first: first, second: second, value: v)) }
+            known = true
+        }
+        if let v = value, !known { out.append(KernPair(first: first, second: second, value: v)) }
+        var next = self
+        next.pairs = core.freeze(consume out)
+        return next
+    }
+    // Put a glyph into a group, which may be new. An empty name takes it out of its group.
+    public func placing(_ id: Int, _ second: Bool, _ name: text.String) -> Kerning {
+        let old = self.groups(second)
+        var out = core.buffer<KernGroup>(capacity: old.count() + 1)
+        var known = false
+        for g in old.span() {
+            var members = core.buffer<Int>(capacity: g.members.count() + 1)
+            for m in g.members.span() { if m != id { members.append(m) } }
+            if g.name == name { members.append(id); known = true }
+            // A glyph that stays in its group keeps its place there.
+            let same_list = g.name == name && includes(g.members.span(), id)
+            out.append(if same_list { g } else { KernGroup(name: g.name, members: core.freeze(consume members)) })
+        }
+        if !known && name.byte_count() > 0 { out.append(KernGroup(name: name, members: one(id))) }
+        var next = self
+        if second { next.second_groups = core.freeze(consume out) } else { next.first_groups = core.freeze(consume out) }
+        return next
+    }
+    func side_name(_ d: borrowing Document, _ side: Int, _ second: Bool) -> text.String? {
+        if side >= 0 { return if let g = d.glyph(side) { .some(g.name) } else { .none } }
+        var out = make_text()
+        put_literal(&out, if second { second_group_start } else { first_group_start })
+        put_view(&out, self.groups(second)[-1 - side].name.view())
+        return .some(finish_text(consume out))
+    }
+}
+
+struct PairEdit {
+    let first: text.String
+    let second: text.String
+    let value: f64?
+}
+// Both names in one text. Names hold no control characters.
+func pair_key(_ first: text.String, _ second: text.String) -> text.String {
+    var out = make_text()
+    put_view(&out, first.view())
+    put_literal(&out, "\n")
+    put_view(&out, second.view())
+    return finish_text(consume out)
+}
+func pair_edits(_ d: borrowing Document, _ old: Kerning, _ new: Kerning) -> core.Buffer<PairEdit> {
+    var out = core.buffer<PairEdit>(capacity: 8)
+    var before = core.hash_map<text.String, f64>(capacity: old.pairs.count() + 16)
+    for p in old.pairs.span() { if let a = old.side_name(d, p.first, false), let b = old.side_name(d, p.second, true) { _ = before.insert(pair_key(a, b), p.value) } }
+    var present = core.hash_set<text.String>(capacity: new.pairs.count() + 16)
+    for p in new.pairs.span() {
+        guard let a = new.side_name(d, p.first, false), let b = new.side_name(d, p.second, true) else { continue }
+        let key = pair_key(a, b)
+        _ = present.insert(key)
+        if let was = before.get(key) { if was.pointee == p.value { continue } }
+        out.append(PairEdit(first: a, second: b, value: .some(p.value)))
+    }
+    for p in old.pairs.span() {
+        guard let a = old.side_name(d, p.first, false), let b = old.side_name(d, p.second, true) else { continue }
+        if !present.contains(pair_key(a, b)) { out.append(PairEdit(first: a, second: b, value: .none)) }
+    }
+    return consume out
+}
+func put_entry(_ out: inout text.MutableString, _ indent: StaticString, _ key: text.View, _ value: text.View) {
+    put_literal(&out, indent)
+    put_literal(&out, "<key>")
+    put_escaped(&out, key)
+    put_literal(&out, "</key>\n")
+    put_literal(&out, indent)
+    put_view(&out, value)
+    put_literal(&out, "\n")
+}
+// Add entries at the end of a dictionary, which may be a single empty tag.
+func append_entries(_ p: borrowing Plist, _ dictionary: Int, _ entries: text.String, _ edits: inout core.Buffer<Splice>) {
+    let whole = p.xml.nodes[dictionary].outer
+    let end = p.xml.nodes[dictionary].inner.end
+    if end == whole.end {
+        var filled = make_text()
+        put_literal(&filled, "<dict>\n")
+        put_view(&filled, entries.view())
+        put_literal(&filled, "</dict>")
+        edits.append(Splice(place: whole, value: finish_text(consume filled)))
+        return
+    }
+    let place = line_start(p.xml.bytes.span(), end)
+    var out = make_text()
+    if place.first == end && end > 0 && p.xml.bytes[end - 1] != 10 { put_literal(&out, "\n") }
+    put_view(&out, entries.view())
+    edits.append(Splice(place: place, value: finish_text(consume out)))
+}
+func no_entries() -> core.Array<u8> {
+    var file = make_text()
+    put_literal(&file, plist_start)
+    put_literal(&file, "<dict>\n</dict>\n</plist>\n")
+    return frozen(finish_text(consume file))
+}
+func new_kerning_file(_ bytes: core.Array<u8>?, _ d: borrowing Document, _ old: Kerning, _ new: Kerning) -> Result<core.Array<u8>?, Problem> {
+    if old == new { return .ok(bytes) }
+    let changes = pair_edits(d, old, new)
+    if changes.count() == 0 { return .ok(bytes) }
+    let file = bytes ?? no_entries()
+    let p = parse_plist(file)?
+    var wanted = core.hash_map<text.String, Int>(capacity: changes.count() + 16)
+    var heads = core.hash_map<text.String, Int>(capacity: changes.count() + 16)
+    var next = core.buffer<Int>(capacity: changes.count())
+    var done = core.buffer<Bool>(capacity: changes.count())
+    for i in 0..<changes.count() {
+        _ = wanted.insert(pair_key(changes[i].first, changes[i].second), i)
+        let before = if let h = heads.get(changes[i].first) { h.pointee } else { -1 }
+        next.append(before)
+        _ = heads.insert(changes[i].first, i)
+        done.append(false)
+    }
+    var edits = core.buffer<Splice>(capacity: 8)
+    var from = p.xml.nodes[p.root].inner.first
+    var at = p.xml.nodes[p.root].child
+    while at >= 0 {
+        let row = p.xml.nodes[at].next
+        if row < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        let row_from = from
+        from = p.xml.nodes[row].outer.end
+        let first = p.xml.text_of(at)?
+        at = p.xml.nodes[row].next
+        guard let head = heads.get(first) else { continue }
+        let start = head.pointee
+        var inner = core.buffer<Splice>(capacity: 4)
+        var left = 0
+        var item_from = p.xml.nodes[row].inner.first
+        var item = p.xml.nodes[row].child
+        while item >= 0 {
+            let value = p.xml.nodes[item].next
+            if value < 0 { return .err(p.xml.fail(p.xml.nodes[item].outer.first, "A key and its value were expected here")) }
+            let end = p.xml.nodes[value].outer.end
+            left += 1
+            if let i = wanted.get(pair_key(first, p.xml.text_of(item)?)) {
+                done[i.pointee] = true
+                if let v = changes[i.pointee].value { inner.append(Splice(place: p.xml.nodes[value].outer, value: number_value(v))) }
+                else { inner.append(Splice(place: Piece(first: item_from, end: end), value: named(""))); left -= 1 }
+            }
+            item_from = end
+            item = p.xml.nodes[value].next
+        }
+        var added = make_text()
+        var i = start
+        while i >= 0 {
+            if !done[i] { if let v = changes[i].value { put_entry(&added, "    ", changes[i].second.view(), number_value(v).view()); left += 1 } }
+            done[i] = true
+            i = next[i]
+        }
+        if left == 0 { edits.append(Splice(place: Piece(first: row_from, end: from), value: named(""))); continue }
+        for e in inner.span() { edits.append(e) }
+        if added.byte_count() > 0 { append_entries(p, row, finish_text(consume added), &edits) }
+    }
+    var rows = make_text()
+    for i in 0..<changes.count() {
+        if done[i] { continue }
+        var row = make_text()
+        put_literal(&row, "<dict>\n")
+        var any = false
+        var k = if let h = heads.get(changes[i].first) { h.pointee } else { -1 }
+        while k >= 0 {
+            if let v = changes[k].value { put_entry(&row, "    ", changes[k].second.view(), number_value(v).view()); any = true }
+            done[k] = true
+            k = next[k]
+        }
+        put_literal(&row, "  </dict>")
+        if any { put_entry(&rows, "  ", changes[i].first.view(), finish_text(consume row).view()) }
+    }
+    if rows.byte_count() > 0 { append_entries(p, p.root, finish_text(consume rows), &edits) }
+    return .ok(.some(splice(p.xml.bytes.span(), edits.span())))
+}
+// The groups file with the changed groups. Glyphs that the font lacks stay in them.
+func new_groups_file(_ bytes: core.Array<u8>?, _ d: borrowing Document, _ old: Kerning, _ new: Kerning) -> Result<core.Array<u8>?, Problem> {
+    var file = bytes
+    for second in [false, true] {
+        let before = old.groups(second)
+        let after = new.groups(second)
+        if before == after { continue }
+        for g in 0..<after.count() {
+            var known = false
+            for b in before.span() { if b == after[g] { known = true } }
+            if known { continue }
+            guard let name = new.side_name(d, -1 - g, second) else { continue }
+            file = .some(set_group(file ?? no_entries(), d, name, .some(after[g].members))?)
+        }
+        for g in 0..<before.count() {
+            var known = false
+            for a in after.span() { if a.name == before[g].name { known = true } }
+            if known { continue }
+            guard let name = old.side_name(d, -1 - g, second) else { continue }
+            file = .some(set_group(file ?? no_entries(), d, name, .none)?)
+        }
+    }
+    return .ok(file)
+}
+func set_group(_ bytes: core.Array<u8>, _ d: borrowing Document, _ name: text.String, _ members: core.Array<Int>?) -> Result<core.Array<u8>, Problem> {
+    let p = parse_plist(bytes)?
+    var edits = core.buffer<Splice>(capacity: 1)
+    var from = p.xml.nodes[p.root].inner.first
+    var at = p.xml.nodes[p.root].child
+    var place = -1
+    while at >= 0 {
+        let value = p.xml.nodes[at].next
+        if value < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        if p.xml.text_of(at)? == name { place = value; break }
+        from = p.xml.nodes[value].outer.end
+        at = p.xml.nodes[value].next
+    }
+    guard let list = members else {
+        if place < 0 { return .ok(bytes) }
+        edits.append(Splice(place: Piece(first: from, end: p.xml.nodes[place].outer.end), value: named("")))
+        return .ok(splice(bytes.span(), edits.span()))
+    }
+    var out = make_text()
+    put_literal(&out, "<array>\n")
+    if place >= 0 {
+        var item = p.xml.nodes[place].child
+        while item >= 0 {
+            let member = p.string(item)?
+            if core.is_none(d.find(member)) { put_literal(&out, "    "); put_view(&out, string_value(member).view()); put_literal(&out, "\n") }
+            item = p.xml.nodes[item].next
+        }
+    }
+    for id in list.span() { if let g = d.glyph(id) { put_literal(&out, "    "); put_view(&out, string_value(g.name).view()); put_literal(&out, "\n") } }
+    put_literal(&out, "  </array>")
+    let value = finish_text(consume out)
+    if place >= 0 { edits.append(Splice(place: p.xml.nodes[place].outer, value: value)) }
+    else {
+        var entry = make_text()
+        put_entry(&entry, "  ", name.view(), value.view())
+        append_entries(p, p.root, finish_text(consume entry), &edits)
+    }
+    return .ok(splice(bytes.span(), edits.span()))
+}
+
+struct RightScript {
+    let tag: StaticString
+    let first: Int
+    let last: Int
+}
+func right_scripts() -> [RightScript; 11] {
+    return [RightScript(tag: "adlm", first: 0x1E900, last: 0x1E95F), RightScript(tag: "arab", first: 0x620, last: 0x6FF),
+        RightScript(tag: "arab", first: 0x750, last: 0x77F), RightScript(tag: "arab", first: 0x870, last: 0x8FF),
+        RightScript(tag: "arab", first: 0xFB50, last: 0xFEFC), RightScript(tag: "hebr", first: 0x591, last: 0x5F4),
+        RightScript(tag: "hebr", first: 0xFB1D, last: 0xFB4F), RightScript(tag: "mand", first: 0x840, last: 0x85F),
+        RightScript(tag: "nko ", first: 0x7C0, last: 0x7FF), RightScript(tag: "syrc", first: 0x700, last: 0x74F),
+        RightScript(tag: "thaa", first: 0x780, last: 0x7BF)]
+}
+// Numbers run from left to right in Arabic and Hebrew too.
+func is_plain_digit(_ code: Int) -> Bool { return (code >= 48 && code <= 57) || (code >= 0x660 && code <= 0x669) || (code >= 0x6F0 && code <= 0x6F9) }
+
+struct Exception {
+    let first: Int
+    let second: Int
+    // Pairs of two glyphs win over a glyph and a group, and those over a group and a glyph.
+    let rank: Int
+    let value: Int
+}
+struct KernTables {
+    var firsts: core.Buffer<(Int, Int)>
+    var seconds: core.Buffer<(Int, Int)>
+    var exceptions: core.Buffer<Exception>
+    var groups: core.HashMap<Int, Int>
+    // Groups in at least one pair: the number of a first group, or -1 minus that of a second one.
+    var used: core.HashMap<Int, Int>
+    var second_count: Int
+}
+func too_much_kerning() -> Problem { return problem(.limit, "The font has too much kerning") }
+func group_members(_ groups: ReadSpan<KernGroup>, _ numbers: borrowing core.HashMap<Int, Int>) -> core.Buffer<(Int, Int)> {
+    var out = core.buffer<(Int, Int)>(capacity: 64)
+    for g in 0..<groups.count { for id in groups[g].members.span() { if let n = numbers.get(id) { out.append((n.pointee, g)) } } }
+    var earlier = { [] (a: borrowing (Int, Int), b: borrowing (Int, Int)) -> Bool in return a.0 < b.0 }
+    core.sort(out.mutable_span(), &earlier)
+    return consume out
+}
+func side_glyphs(_ side: Int, _ groups: ReadSpan<KernGroup>, _ numbers: borrowing core.HashMap<Int, Int>) -> core.Buffer<Int> {
+    var out = core.buffer<Int>(capacity: 4)
+    if side >= 0 { if let n = numbers.get(side) { out.append(n.pointee) } }
+    else { for id in groups[-1 - side].members.span() { if let n = numbers.get(id) { out.append(n.pointee) } } }
+    return consume out
+}
+func kern_tables(_ k: Kerning, _ order: ReadSpan<Int>) -> Result<KernTables, Problem> {
+    var numbers = core.hash_map<Int, Int>(capacity: order.count + 16)
+    for i in 0..<order.count { if order[i] >= 0 { _ = numbers.insert(order[i], i) } }
+    var found = core.buffer<Exception>(capacity: 64)
+    var groups = core.hash_map<Int, Int>(capacity: 64)
+    var used = core.hash_map<Int, Int>(capacity: 64)
+    for pair in k.pairs.span() {
+        let value = layout_metric(pair.value)
+        if pair.first < 0 && pair.second < 0 {
+            _ = groups.insert((-1 - pair.first) * 65536 + (-1 - pair.second), value)
+            _ = used.insert(-1 - pair.first, 1)
+            _ = used.insert(pair.second, 1)
+            continue
+        }
+        let rank = if pair.first >= 0 && pair.second >= 0 { 0 } else if pair.first >= 0 { 1 } else { 2 }
+        let a = side_glyphs(pair.first, k.first_groups.span(), numbers)
+        let b = side_glyphs(pair.second, k.second_groups.span(), numbers)
+        if found.count() + a.count() * b.count() > max_kern_pairs { return .err(too_much_kerning()) }
+        for x in a.span() { for y in b.span() { found.append(Exception(first: x, second: y, rank: rank, value: value)) } }
+    }
+    var earlier = { [] (a: borrowing Exception, b: borrowing Exception) -> Bool in
+        if a.first != b.first { return a.first < b.first }
+        return a.second < b.second || (a.second == b.second && a.rank < b.rank)
+    }
+    core.sort(found.mutable_span(), &earlier)
+    var kept = core.buffer<Exception>(capacity: found.count())
+    for e in found.span() {
+        let n = kept.count()
+        if n == 0 || kept[n - 1].first != e.first || kept[n - 1].second != e.second { kept.append(e) }
+    }
+    return .ok(KernTables(firsts: group_members(k.first_groups.span(), numbers), seconds: group_members(k.second_groups.span(), numbers),
+        exceptions: consume kept, groups: consume groups, used: consume used, second_count: k.second_groups.count()))
+}
+
+// In text from right to left, the first glyph also moves. Otherwise the space would change on its other side.
+// Where a value varies, the place of its variation follows, counted from the table around it.
+func put_kern(_ w: inout ottotext.TableWriter, _ value: Int, _ moves: Bool, _ varied: Bool, _ place: Int) {
+    let usual = usual_value(value)
+    if moves { w.half(usual) }
+    w.half(usual)
+    if !varied { return }
+    if moves { w.half(place) }
+    w.half(place)
+}
+func kern_format(_ moves: Bool, _ varied: Bool) -> Int { return (if moves { 5 } else { 4 }) * (if varied { 17 } else { 1 }) }
+func finished(_ w: inout ottotext.TableWriter) -> Result<core.Array<u8>, Problem> {
+    switch w.finish() { case .ok(let b): return .ok(b); case .err(_): return .err(problem(.limit, "Out of memory")) }
+}
+// Classes by ranges of glyphs. Class 0 needs no entry.
+func put_classes(_ w: inout ottotext.TableWriter, _ list: ReadSpan<(Int, Int)>) {
+    let start = w.count()
+    w.half(2)
+    w.half(0)
+    var count = 0
+    var at = 0
+    while at < list.count {
+        var end = at + 1
+        while end < list.count && list[end].0 == list[end - 1].0 + 1 && list[end].1 == list[at].1 { end += 1 }
+        if list[at].1 != 0 {
+            w.half(list[at].0)
+            w.half(list[end - 1].0)
+            w.half(list[at].1)
+            count += 1
+        }
+        at = end
+    }
+    w.set_half(start + 2, count)
+}
+// Pairs of glyphs, in as many tables as the 16-bit offsets need.
+func pair_tables(_ list: ReadSpan<Exception>, _ moves: Bool, _ out: inout core.Buffer<core.Array<u8>>) -> Result<(), Problem> {
+    var varied = false
+    for e in list { if varies(e.value) { varied = true } }
+    let record = (if moves { 6 } else { 4 }) + (if !varied { 0 } else if moves { 4 } else { 2 })
+    let size = record + (if varied { 6 } else { 0 })
+    var at = 0
+    while at < list.count {
+        var starts = core.buffer<Int>(capacity: 64)
+        var end = at
+        while end < list.count {
+            if 14 + 4 * (starts.count() + 1) + 2 * starts.count() + size * (end - at) > 65535 { break }
+            starts.append(end)
+            let glyph = list[end].first
+            while end < list.count && list[end].first == glyph { end += 1 }
+        }
+        var w = writer()?
+        let n = starts.count()
+        w.half(1)
+        w.half(10 + 2 * n)
+        w.half(kern_format(moves, varied))
+        w.half(0)
+        w.half(n)
+        for i in 0..<n { w.half(14 + 4 * n + 2 * i + size * (starts[i] - at)) }
+        w.half(1)
+        w.half(n)
+        for s in starts.span() { w.half(list[s].first) }
+        for i in 0..<n {
+            let last = if i + 1 < n { starts[i + 1] } else { end }
+            w.half(last - starts[i])
+            for k in starts[i]..<last {
+                w.half(list[k].second)
+                put_kern(&w, list[k].value, moves, varied, if varies(list[k].value) { 2 + record * (last - starts[i]) + 6 * (k - starts[i]) } else { 0 })
+            }
+            if varied { for e in list[starts[i]..<last] { put_variation(&w, e.value) } }
+        }
+        out.append(finished(&w)?)
+        at = end
+    }
+    return .ok(())
+}
+func class_tables(_ k: borrowing KernTables, _ firsts: ReadSpan<(Int, Int)>, _ seconds: ReadSpan<(Int, Int)>, _ moves: Bool, _ out: inout core.Buffer<core.Array<u8>>) -> Result<(), Problem> {
+    var columns = core.hash_map<Int, Int>(capacity: 64)
+    var column_groups = core.buffer<Int>(capacity: 64)
+    var rows = core.hash_map<Int, Int>(capacity: 64)
+    for g in 0..<k.second_count { if k.uses(g, true) { _ = columns.insert(g, column_groups.count() + 1); column_groups.append(g) } }
+    var row_groups = core.buffer<Int>(capacity: 64)
+    var sizes = core.buffer<Int>(capacity: 64)
+    for f in firsts {
+        if let r = rows.get(f.1) { sizes[r.pointee] += 1; continue }
+        if !k.uses(f.1, false) { continue }
+        _ = rows.insert(f.1, row_groups.count())
+        row_groups.append(f.1)
+        sizes.append(1)
+    }
+    var classes = core.buffer<(Int, Int)>(capacity: seconds.count)
+    for s in seconds { if let c = columns.get(s.1) { classes.append((s.0, c.pointee)) } }
+    if classes.count() == 0 { return .ok(()) }
+    var varied = false
+    for r in row_groups.span() { for g in column_groups.span() { if let v = k.groups.get(r * 65536 + g) { if varies(v.pointee) { varied = true } } } }
+    let cell = (if moves { 4 } else { 2 }) * (if varied { 2 } else { 1 })
+    let row_size = (column_groups.count() + 1) * (cell + (if varied { 6 } else { 0 }))
+    var at = 0
+    while at < row_groups.count() {
+        var end = at
+        var bytes = 24
+        while end < row_groups.count() && (end == at || bytes + row_size + 8 * sizes[end] <= 65535) { bytes += row_size + 8 * sizes[end]; end += 1 }
+        var own = core.buffer<(Int, Int)>(capacity: 64)
+        for f in firsts { if let r = rows.get(f.1) { if r.pointee >= at && r.pointee < end { own.append((f.0, r.pointee - at)) } } }
+        var w = writer()?
+        w.half(2)
+        w.half(0)
+        w.half(kern_format(moves, varied))
+        for _ in 0..<3 { w.half(0) }
+        w.half(end - at)
+        w.half(column_groups.count() + 1)
+        let after = 16 + (end - at) * (column_groups.count() + 1) * cell
+        var written = core.hash_map<Int, Int>(capacity: 64)
+        var varying_rows = core.buffer<Int>(capacity: 64)
+        for r in at..<end {
+            put_kern(&w, 0, moves, varied, 0)
+            for g in column_groups.span() {
+                let value = if let v = k.groups.get(row_groups[r] * 65536 + g) { v.pointee } else { 0 }
+                var place = 0
+                if varies(value) {
+                    let row = value / varying
+                    if let old = written.get(row) { place = old.pointee } else { place = after + 6 * varying_rows.count(); _ = written.insert(row, place); varying_rows.append(value) }
+                }
+                put_kern(&w, value, moves, varied, place)
+            }
+        }
+        for v in varying_rows.span() { put_variation(&w, v) }
+        w.set_half(2, w.count())
+        if w.count() > 65535 { return .err(too_much_kerning()) }
+        w.half(1)
+        w.half(own.count())
+        for o in own.span() { w.half(o.0) }
+        w.set_half(8, w.count())
+        if w.count() > 65535 { return .err(too_much_kerning()) }
+        put_classes(&w, own.span())
+        w.set_half(10, w.count())
+        if w.count() > 65535 { return .err(too_much_kerning()) }
+        put_classes(&w, classes.span())
+        out.append(finished(&w)?)
+        at = end
+    }
+    return .ok(())
+}
+extension KernTables {
+    func uses(_ group: Int, _ second: Bool) -> Bool { return core.is_some(self.used.get(if second { -1 - group } else { group })) }
+}
+func right_tags(_ codes: ReadSpan<ottotext.CodeMapping>) -> core.Buffer<StaticString> {
+    let scripts = right_scripts()
+    var tags = core.buffer<StaticString>(capacity: 8)
+    for i in 0..<11 {
+        if i > 0 && ottotext.font_tag(scripts[i].tag) == ottotext.font_tag(scripts[i - 1].tag) && tags.count() > 0 &&
+            ottotext.font_tag(tags[tags.count() - 1]) == ottotext.font_tag(scripts[i].tag) { continue }
+        for c in codes { if c.code >= scripts[i].first && c.code <= scripts[i].last { tags.append(scripts[i].tag); break } }
+    }
+    return consume tags
+}
+struct KernLookups {
+    let from_left: core.Array<Int>
+    let from_right: core.Array<Int>
+}
+func kern_subtables(_ t: borrowing KernTables, _ pairs: ReadSpan<Exception>, _ firsts: ReadSpan<(Int, Int)>, _ seconds: ReadSpan<(Int, Int)>,
+    _ more_firsts: ReadSpan<(Int, Int)>, _ more_seconds: ReadSpan<(Int, Int)>, _ digits: borrowing core.HashMap<Int, Int>, _ turned: Bool) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: 4)
+    if !turned {
+        pair_tables(pairs, false, &out)?
+        class_tables(t, firsts, seconds, false, &out)?
+        class_tables(t, more_firsts, more_seconds, false, &out)?
+        return .ok(core.freeze(consume out))
+    }
+    for moves in [false, true] {
+        var some = core.buffer<Exception>(capacity: 64)
+        for e in pairs { if core.is_none(digits.get(e.first)) == moves { some.append(e) } }
+        pair_tables(some.span(), moves, &out)?
+    }
+    for moves in [false, true] {
+        var some = core.buffer<(Int, Int)>(capacity: 64)
+        for f in firsts { if core.is_none(digits.get(f.0)) == moves { some.append(f) } }
+        class_tables(t, some.span(), seconds, moves, &out)?
+        var more = core.buffer<(Int, Int)>(capacity: 64)
+        for f in more_firsts { if core.is_none(digits.get(f.0)) == moves { more.append(f) } }
+        class_tables(t, more.span(), more_seconds, moves, &out)?
+    }
+    return .ok(core.freeze(consume out))
+}
+// Kerning skips zero-width marks. Pairs involving those marks need separate lookups that see every glyph.
+func kern_lookups(_ order: ReadSpan<Int>, _ k: Kerning, _ codes: ReadSpan<ottotext.CodeMapping>, _ turns: Bool, _ kinds: ReadSpan<Int>, _ passed: ReadSpan<Int>,
+    _ lookups: inout core.Buffer<LookupTable>, _ sets: inout core.Buffer<core.Array<Int>>) -> Result<KernLookups, Problem> {
+    let t = kern_tables(k, order)?
+    var digits = core.hash_map<Int, Int>(capacity: 32)
+    for c in codes { if is_plain_digit(c.code) { _ = digits.insert(c.glyph, 1) } }
+    var from_left = core.buffer<Int>(capacity: 2)
+    var from_right = core.buffer<Int>(capacity: 2)
+    let split = passed.count > 0
+    var pairs = core.buffer<Exception>(capacity: 64)
+    var mark_pairs = core.buffer<Exception>(capacity: 16)
+    for e in t.exceptions.span() { if split && (kinds[e.first] == mark_class || kinds[e.second] == mark_class) { mark_pairs.append(e) } else { pairs.append(e) } }
+    var firsts = core.buffer<(Int, Int)>(capacity: 64)
+    var mark_firsts = core.buffer<(Int, Int)>(capacity: 16)
+    for f in t.firsts.span() { if split && kinds[f.0] == mark_class { mark_firsts.append(f) } else { firsts.append(f) } }
+    var seconds = core.buffer<(Int, Int)>(capacity: 64)
+    var mark_seconds = core.buffer<(Int, Int)>(capacity: 16)
+    for f in t.seconds.span() { if split && kinds[f.0] == mark_class { mark_seconds.append(f) } else { seconds.append(f) } }
+    // Marks with a width stand between letters and keep them apart.
+    var flags = 0
+    var set = -1
+    if split {
+        var wide = core.buffer<Int>(capacity: 16)
+        var at = 0
+        for i in 0..<kinds.count {
+            if at < passed.count && passed[at] == i { at += 1; continue }
+            if kinds[i] == mark_class { wide.append(i) }
+        }
+        if wide.count() == 0 { flags = 8 }
+        else {
+            let wanted = core.freeze(consume wide)
+            set = 0
+            while set < sets.count() && sets[set] != wanted { set += 1 }
+            if set == sets.count() { sets.append(wanted) }
+        }
+    }
+    let nothing = core.buffer<(Int, Int)>(capacity: 0)
+    for turned in [false, true] {
+        if turned && !turns { continue }
+        let made = kern_subtables(t, pairs.span(), firsts.span(), seconds.span(), nothing.span(), nothing.span(), digits, turned)?
+        if made.count() > 0 {
+            if turned { from_right.append(lookups.count()) } else { from_left.append(lookups.count()) }
+            lookups.append(LookupTable(kind: 2, flags: flags, marks: set, subtables: made))
+        }
+        if !split { continue }
+        let marks = kern_subtables(t, mark_pairs.span(), mark_firsts.span(), t.seconds.span(), firsts.span(), mark_seconds.span(), digits, turned)?
+        if marks.count() > 0 {
+            if turned { from_right.append(lookups.count()) } else { from_left.append(lookups.count()) }
+            lookups.append(LookupTable(kind: 2, subtables: marks))
+        }
+    }
+    return .ok(KernLookups(from_left: core.freeze(consume from_left), from_right: core.freeze(consume from_right)))
+}

@@ -1,0 +1,63 @@
+import core
+import text
+
+const max_tab_stops: Int = 64
+const default_tab_spaces: f64 = 8.0
+
+// Pixels from the start of a line, separated by commas.
+public func parse_tab_stops(_ input: text.View) -> Result<core.Array<f64>, ShapeError> {
+    let bytes = text.bytes(input)
+    var out = allocate<f64>(4, core.system_allocator())?
+    var at = 0
+    while true {
+        let first = at
+        while at < bytes.count && bytes[at] != 44 { at += 1 }
+        guard let v = core.parse_float64(bytes[first..<at]) else { return .err(failure(.unsupported_run, first)) }
+        append(&out, v)?
+        if at == bytes.count { break }
+        at += 1
+    }
+    let stops = freeze(consume out)?
+    if !valid_tabs(0.0, .some(stops)) { return .err(failure(.unsupported_run, 0)) }
+    return .ok(stops)
+}
+func valid_tabs(_ width: f64, _ list: core.Array<f64>?) -> Bool {
+    if !(width >= 0.0 && width <= f64(max_surface_pixels)) { return false }
+    guard let stops = list else { return true }
+    if stops.count() > max_tab_stops { return false }
+    var last = 0.0
+    for stop in stops.span() {
+        if !(stop > last && stop <= f64(max_surface_pixels)) { return false }
+        last = stop
+    }
+    return true
+}
+func space_width(_ face: borrowing FontFace, _ size: f64) -> Result<f64, ShapeError> {
+    let id = face.nominal_glyph(' ')?
+    let advance = if id == 0 { 0.0 } else { f64(face.advance(id)?) * size / f64(face.units_per_em()) }
+    return .ok(if advance > 0.0 { advance } else { size * 0.25 })
+}
+
+func tab_unit(_ u: Unit) -> Bool { return u.code == 9 }
+
+// Stops are measured from the paragraph's start edge. A hanging indent overrides earlier regular stops.
+// Skip stops closer than half a space and wrap after the tab if the next stop lies beyond the line.
+func tab_advance(_ work: borrowing LayoutWork, _ position: f64) -> f64 {
+    let at = position + work.line_indent
+    let least = at + work.tab_gap
+    var next = -1.0
+    if let stops = work.tab_stops {
+        for stop in stops.span() { if stop >= least { next = stop; break } }
+    }
+    let hanging = -work.indent
+    if at < hanging && least <= hanging && (next < 0.0 || next > hanging) { next = hanging }
+    if next < 0.0 { next = core.ceil(least / work.tab_width) * work.tab_width }
+    return core.max(0.0, core.min(next - work.line_indent, work.extent) - position)
+}
+func place_tabs(_ work: inout LayoutWork, _ a: Int, _ b: Int) {
+    var position = 0.0
+    for k in a..<b {
+        if tab_unit(work.units[k]) { work.units[k].width = tab_advance(work, position) }
+        position += work.units[k].width
+    }
+}

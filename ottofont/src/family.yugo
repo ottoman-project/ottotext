@@ -1,0 +1,258 @@
+import core
+import io
+import system
+import text
+
+public struct MasterState {
+    public let glyphs: core.Array<Glyph>
+    let ids: core.Array<Int>
+    let info: FontInfo
+}
+public func master_state(_ d: borrowing Document) -> MasterState {
+    var glyphs = core.buffer<Glyph>(capacity: d.order().count())
+    for id in d.order().span() { if let g = d.glyph(id) { glyphs.append(g) } }
+    return MasterState(glyphs: core.freeze(consume glyphs), ids: d.order(), info: d.info())
+}
+struct Matches {
+    // For each master and each glyph of the main one, its number there, or -1.
+    let places: core.Array<core.Array<Int>>
+}
+func matches(_ states: ReadSpan<MasterState>, _ main: Int) -> Matches {
+    let n = states[main].glyphs.count()
+    var names = core.hash_map<text.String, Int>(capacity: n + 16)
+    for i in 0..<n { _ = names.insert(states[main].glyphs[i].name, i) }
+    var out = core.buffer<core.Array<Int>>(capacity: states.count)
+    for s in states {
+        var row = core.buffer_repeating<Int>(-1, count: n)
+        for i in 0..<s.glyphs.count() { if let at = names.get(s.glyphs[i].name) { row[at.pointee] = i } }
+        out.append(core.freeze(consume row))
+    }
+    return Matches(places: core.freeze(consume out))
+}
+public struct Between {
+    public let document: Document
+    // Glyphs whose masters do not match. They look as in the main master.
+    public let unmatched: Int
+}
+public func family_at(_ states: ReadSpan<MasterState>, _ places: ReadSpan<core.Array<f64>>, _ main: Int, _ at: ReadSpan<f64>) -> Result<Between, Problem> {
+    guard let whole = blend(places) else { return .err(problem(.invalid, "No master is at the default of every axis")) }
+    let same = matches(states, main)
+    let all = whole.weights(at)
+    let base = states[main]
+    let n = base.glyphs.count()
+    var glyphs = core.buffer<Glyph>(capacity: n)
+    var unmatched = 0
+    for i in 0..<n {
+        var list = core.buffer<Glyph>(capacity: states.count)
+        var used = core.buffer<core.Array<f64>>(capacity: states.count)
+        // The main master comes first, so that names and characters are its own.
+        list.append(base.glyphs[i])
+        used.append(places[main])
+        var fits = true
+        for m in 0..<states.count {
+            if m == main || same.places[m][i] < 0 { continue }
+            let g = states[m].glyphs[same.places[m][i]]
+            if core.is_some(mismatch(base.glyphs[i], g)) { fits = false; break }
+            list.append(g)
+            used.append(places[m])
+        }
+        if !fits { unmatched += 1; glyphs.append(base.glyphs[i]); continue }
+        var weights = core.buffer<f64>(capacity: list.count())
+        if list.count() == states.count {
+            weights.append(all[main])
+            for m in 0..<states.count { if m != main { weights.append(all[m]) } }
+        } else if let some = blend(used.span()) { weights = some.weights(at) } else { glyphs.append(base.glyphs[i]); continue }
+        glyphs.append(mixed(list.span(), weights.span()))
+    }
+    var info = base.info
+    info.ascender = 0.0
+    info.descender = 0.0
+    info.x_height = 0.0
+    info.cap_height = 0.0
+    for m in 0..<states.count {
+        let s = states[m].info
+        info.ascender += s.ascender * all[m]
+        info.descender += s.descender * all[m]
+        info.x_height += s.x_height * all[m]
+        info.cap_height += s.cap_height * all[m]
+    }
+    info.kerning = mixed_kerning(states, same, main, all.span())
+    return .ok(Between(document: new_document(consume glyphs, info: info)?, unmatched: unmatched))
+}
+func mixed_kerning(_ states: ReadSpan<MasterState>, _ same: Matches, _ main: Int, _ weights: ReadSpan<f64>) -> Kerning? {
+    var any = false
+    for s in states { if core.is_some(s.info.kerning) { any = true } }
+    if !any { return .none }
+    var lists = core.buffer<Kerning>(capacity: states.count)
+    for m in 0..<states.count { lists.append(renumbered(states[m], same.places[m], states[main].info.kern())) }
+    var known = core.hash_map<Int, Int>(capacity: 256)
+    var sides = core.buffer<(Int, Int)>(capacity: 256)
+    for k in lists.span() { for p in k.pairs.span() { if core.is_none(known.get(sides_key(p.first, p.second))) { _ = known.insert(sides_key(p.first, p.second), sides.count()); sides.append((p.first, p.second)) } } }
+    // One master can have an exception for the first glyph and another one for the second. Then the two glyphs need a pair of their own.
+    let base = lists[main]
+    for i in 0..<sides.count() {
+        let a = sides[i].0
+        if a < 0 || sides[i].1 >= 0 { continue }
+        let group = base.side(a, false)
+        if group >= 0 { continue }
+        for b in base.second_groups[-1 - sides[i].1].members.span() {
+            if core.is_none(known.get(sides_key(group, b))) || core.is_some(known.get(sides_key(a, b))) { continue }
+            _ = known.insert(sides_key(a, b), sides.count())
+            sides.append((a, b))
+        }
+    }
+    var values = core.buffer_repeating<f64>(0.0, count: sides.count())
+    for m in 0..<states.count {
+        var own = core.hash_map<Int, f64>(capacity: lists[m].pairs.count() + 16)
+        for p in lists[m].pairs.span() { _ = own.insert(sides_key(p.first, p.second), p.value) }
+        for i in 0..<sides.count() {
+            // Where a master lacks an exception, its groups decide.
+            let a = sides[i].0
+            let b = sides[i].1
+            let ga = if a >= 0 { lists[m].side(a, false) } else { a }
+            let gb = if b >= 0 { lists[m].side(b, true) } else { b }
+            for t in [(a, b), (a, gb), (ga, b), (ga, gb)] { if let v = own.get(sides_key(t.0, t.1)) { values[i] += v.pointee * weights[m]; break } }
+        }
+    }
+    var pairs = core.buffer<KernPair>(capacity: sides.count())
+    for i in 0..<sides.count() { pairs.append(KernPair(first: sides[i].0, second: sides[i].1, value: values[i])) }
+    return .some(Kerning(pairs: core.freeze(consume pairs), first_groups: lists[main].first_groups, second_groups: lists[main].second_groups))
+}
+func sides_key(_ a: Int, _ b: Int) -> Int { return (a + (1 << 24)) * (1 << 26) + b + (1 << 24) }
+func renumbered(_ s: MasterState, _ places: core.Array<Int>, _ main: Kerning) -> Kerning {
+    let k = s.info.kern()
+    var limit = 0
+    for id in s.ids.span() { limit = core.max(limit, id + 1) }
+    var by_place = core.buffer_repeating<Int>(-1, count: s.glyphs.count())
+    for i in 0..<places.count() { if places[i] >= 0 { by_place[places[i]] = i } }
+    var by_id = core.buffer_repeating<Int>(-1, count: limit)
+    for i in 0..<s.ids.count() { by_id[s.ids[i]] = by_place[i] }
+    var maps = core.buffer<core.Array<Int>>(capacity: 2)
+    var lists = core.buffer<core.Array<KernGroup>>(capacity: 2)
+    for second in [false, true] {
+        let wanted = main.groups(second)
+        var map = core.buffer<Int>(capacity: 8)
+        var groups = core.buffer<KernGroup>(capacity: 8)
+        // Every list has the groups of the main master in the same order.
+        for w in wanted.span() { groups.append(KernGroup(name: w.name, members: empty_array<Int>())) }
+        for g in k.groups(second).span() {
+            var at = -1
+            for i in 0..<wanted.count() { if wanted[i].name == g.name { at = i } }
+            map.append(at)
+            if at < 0 { continue }
+            var members = core.buffer<Int>(capacity: g.members.count())
+            for id in g.members.span() { if id < limit && by_id[id] >= 0 { members.append(by_id[id]) } }
+            groups[at] = KernGroup(name: g.name, members: core.freeze(consume members))
+        }
+        maps.append(core.freeze(consume map))
+        lists.append(core.freeze(consume groups))
+    }
+    var pairs = core.buffer<KernPair>(capacity: k.pairs.count())
+    for p in k.pairs.span() {
+        let a = if p.first < 0 { maps[0][-1 - p.first] } else if p.first < limit { by_id[p.first] } else { -1 }
+        let b = if p.second < 0 { maps[1][-1 - p.second] } else if p.second < limit { by_id[p.second] } else { -1 }
+        if a < 0 || b < 0 { continue }
+        pairs.append(KernPair(first: if p.first < 0 { -1 - a } else { a }, second: if p.second < 0 { -1 - b } else { b }, value: p.value))
+    }
+    return Kerning(pairs: core.freeze(consume pairs), first_groups: lists[0], second_groups: lists[1])
+}
+public struct Differences {
+    public let names: core.Array<text.String>
+    public let reason: text.String? = nil
+}
+public func differences(_ states: ReadSpan<MasterState>, _ labels: ReadSpan<text.String>, _ main: Int) -> Differences {
+    let same = matches(states, main)
+    var names = core.buffer<text.String>(capacity: 0)
+    var reason: text.String? = .none
+    for i in 0..<states[main].glyphs.count() {
+        let g = states[main].glyphs[i]
+        for m in 0..<states.count {
+            if same.places[m][i] < 0 { continue }
+            guard let why = mismatch(g, states[m].glyphs[same.places[m][i]]) else { continue }
+            if names.count() == 0 {
+                var out = make_text()
+                put_format(&out, "\(g.name) in \(labels[main]) and \(labels[m]): \(why)")
+                reason = .some(finish_text(consume out))
+            }
+            names.append(g.name)
+            break
+        }
+    }
+    return Differences(names: core.freeze(consume names), reason: reason)
+}
+public func reinterpolated(_ states: ReadSpan<MasterState>, _ places: ReadSpan<core.Array<f64>>, _ current: Int, _ name: text.String) -> Result<Glyph, Problem> {
+    var list = core.buffer<Glyph>(capacity: states.count)
+    var used = core.buffer<core.Array<f64>>(capacity: states.count)
+    var own_glyph: Glyph? = .none
+    for m in 0..<states.count {
+        for g in states[m].glyphs.span() {
+            if g.name != name { continue }
+            if m == current { own_glyph = .some(g) } else { list.append(g); used.append(places[m]) }
+        }
+    }
+    guard let old = own_glyph else { return .err(problem(.invalid, "This master does not have the glyph")) }
+    guard list.count() > 1, let some = blend(used.span()) else { return .err(problem(.invalid, "There are not enough other masters around this one")) }
+    for g in list.span() { if core.is_some(mismatch(list[0], g)) { return .err(problem(.invalid, "The other masters of this glyph do not match")) } }
+    let made = mixed(list.span(), some.weights(places[current].span()).span())
+    var out = old
+    out.width = core.floor(made.width + 0.5)
+    var contours = core.buffer<Contour>(capacity: made.contours.count())
+    for c in made.contours.span() { contours.append(Contour(nodes: rounded_nodes(c.nodes.span()), identifier: c.identifier)) }
+    out.contours = core.freeze(consume contours)
+    var parts = core.copy_to_buffer(made.components)
+    for i in 0..<parts.count() { parts[i].place.dx = core.floor(parts[i].place.dx + 0.5); parts[i].place.dy = core.floor(parts[i].place.dy + 0.5) }
+    out.components = core.freeze(consume parts)
+    var anchors = core.copy_to_buffer(made.anchors)
+    for i in 0..<anchors.count() { anchors[i].x = core.floor(anchors[i].x + 0.5); anchors[i].y = core.floor(anchors[i].y + 0.5) }
+    out.anchors = core.freeze(consume anchors)
+    return .ok(out)
+}
+
+extension Editor {
+    public mutating func exchange(_ other: inout Document) {
+        var name: text.String? = .none
+        if let g = self.open_glyph() { name = .some(g.name) }
+        var cells = core.buffer<text.String>(capacity: 4)
+        for id in self.cells.span() { if let g = self.document.glyph(id) { cells.append(g.name) } }
+        core.swap(&self.document, &other)
+        self.cells.clear()
+        for c in cells.span() { if let id = self.document.find(c) { self.cells.append(id) } }
+        self.gesture = .none
+        self.pen = -1
+        self.pending = .none
+        self.pair = .none
+        self.strip = empty_array<StripGlyph>()
+        self.others = empty_array<Contour>()
+        guard let n = name else { self.selection.clear(); return }
+        self.hosts.clear()
+        self.glyph = self.document.find(n)
+        guard let g = self.open_glyph() else { self.selection.clear(); return }
+        var kept = core.buffer<Item>(capacity: self.selection.count())
+        for item in self.selection.span() {
+            let there = switch item.kind {
+                case .node: item.contour < g.contours.count() && item.index < g.contours[item.contour].nodes.count()
+                case .component: item.index < g.components.count()
+                case .anchor: item.index < g.anchors.count()
+                case .image: core.is_some(g.image)
+                default: false
+            }
+            if there { kept.append(item) }
+        }
+        self.selection = consume kept
+    }
+    public mutating func set_others(_ list: core.Array<Contour>) { self.others = list }
+}
+public func outlines(_ d: borrowing Document, _ name: text.String) -> core.Buffer<Contour> {
+    var out = core.buffer<Contour>(capacity: 8)
+    if let id = d.find(name), let g = d.glyph(id) { flattened(d, g, Placement(), &out) }
+    return consume out
+}
+public func open_designspace(_ path: text.View) -> Result<Designspace, Problem> uses system.Files {
+    guard case .ok(let bytes) = io.read_file(path, max_bytes: 1 << 24, allocator: core.system_allocator()) else { return .err(Problem(kind: .missing, detail: "This file could not be read", file: .some(own(path)))) }
+    switch read_designspace(core.freeze(consume bytes)) { case .ok(let d): return .ok(d); case .err(let e): return .err(about(e, path)) }
+}
+// Files are named from the folder of the Designspace file.
+public func file_beside(_ path: text.View, _ file: text.String) -> text.String {
+    if file.byte_count() > 0 && text.bytes(file.view())[0] == b'/' { return file }
+    return joined(parent_folder(path).view(), file.view())
+}

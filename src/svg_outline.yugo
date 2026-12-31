@@ -1,0 +1,223 @@
+import core
+
+// The shapes of an SVG file as outlines, for editors. Colors only decide whether something is drawn at all.
+public enum SvgStepKind: core.Equatable { case move; case line; case curve; case close }
+// A curve goes past two control points. Coordinates have y down, in units of the page.
+public struct SvgStep {
+    public let kind: SvgStepKind
+    public let ax: f64
+    public let ay: f64
+    public let bx: f64
+    public let by: f64
+    public let x: f64
+    public let y: f64
+}
+public struct SvgShape {
+    public let steps: core.Array<SvgStep>
+    public let filled: Bool
+    public let even_odd: Bool
+    public let stroke: f64
+}
+public struct SvgOutlines {
+    public let shapes: core.Array<SvgShape>
+    // The size of the page, or 0 if the file states none.
+    public let width: f64
+    public let height: f64
+    public let skipped: Int
+}
+const max_svg_depth: Int = 64
+const max_svg_shapes: Int = 100000
+
+struct SvgLook {
+    var fill: Bool = true
+    var stroke: Bool = false
+    var fill_shown: Bool = true
+    var stroke_shown: Bool = true
+    var visible: Bool = true
+    var even_odd: Bool = false
+    var width: f64 = 1.0
+    var view: Point
+    var used: Bool = false
+}
+struct SvgWalk {
+    var shapes: core.Buffer<SvgShape>
+    let rules: core.Array<SvgRule>
+    let ids: core.HashMap<u64, Int>
+    var width: f64 = 0.0
+    var height: f64 = 0.0
+    var skipped: Int = 0
+    var steps: Int = 0
+    var depth: Int = 0
+}
+func svg_styled(_ d: ReadSpan<u8>, _ rules: ReadSpan<SvgRule>, _ at: Int, _ attributes: inout core.Buffer<SvgAttribute>) -> Result<SvgTag?, ShapeError> {
+    guard let found = svg_tag(d, at, &attributes)? else { return .ok(.none) }
+    var own: SvgText? = .none
+    var id: SvgText? = .none
+    var classes: SvgText? = .none
+    for a in attributes.span() {
+        if svg_is(d, a.name, "style") { own = .some(a.value) }
+        else if svg_is(d, a.name, "id") { id = .some(a.value) }
+        else if svg_is(d, a.name, "class") { classes = .some(a.value) }
+    }
+    if rules.count > 0 {
+        for kind in 0..<3 {
+            for rule in rules {
+                if Int(rule.kind) != kind { continue }
+                var matches = false
+                if kind == 0 { matches = svg_same(d, rule.name, found.name) }
+                else if kind == 2 { if let label = id { matches = svg_same(d, rule.name, label) } }
+                else if let list = classes {
+                    var p = list.first
+                    while p < list.end && !matches {
+                        let first = p
+                        while p < list.end && d[p] > 32 { p += 1 }
+                        matches = svg_same(d, rule.name, SvgText(first: first, end: p))
+                        p += 1
+                    }
+                }
+                if matches { svg_declarations(d, rule.body, &attributes)? }
+            }
+        }
+    }
+    if let body = own { svg_declarations(d, body, &attributes)? }
+    return .ok(.some(found))
+}
+func svg_link_name(_ d: ReadSpan<u8>, _ part: SvgText) -> SvgText? {
+    var a = part.first
+    while a < part.end && d[a] != 35 && d[a] != 41 { a += 1 }
+    if a >= part.end || d[a] != 35 { return .none }
+    var b = a + 1
+    while b < part.end && d[b] != 41 && d[b] != 34 && d[b] != 39 { b += 1 }
+    return .some(SvgText(first: a + 1, end: b))
+}
+extension SvgWalk {
+    func inherit(_ d: ReadSpan<u8>, _ look: inout SvgLook, _ attributes: ReadSpan<SvgAttribute>) {
+        let whole = core.sqrt((look.view[0] * look.view[0] + look.view[1] * look.view[1]) * 0.5)
+        for a in attributes {
+            let v = svg_trim(d, a.value)
+            if v.first >= v.end || svg_is(d, v, "inherit") { continue }
+            if svg_is(d, a.name, "fill") { look.fill = !svg_is(d, v, "none") && !svg_is(d, v, "transparent") }
+            else if svg_is(d, a.name, "stroke") { look.stroke = !svg_is(d, v, "none") && !svg_is(d, v, "transparent") }
+            else if svg_is(d, a.name, "fill-opacity") { if let n = svg_share(d, v) { look.fill_shown = n > 0.0 } }
+            else if svg_is(d, a.name, "stroke-opacity") { if let n = svg_share(d, v) { look.stroke_shown = n > 0.0 } }
+            else if svg_is(d, a.name, "stroke-width") { if let n = svg_length(d, .some(v), whole), n >= 0.0 { look.width = n } }
+            else if svg_is(d, a.name, "fill-rule") { look.even_odd = svg_is(d, v, "evenodd") }
+            else if svg_is(d, a.name, "visibility") { look.visible = svg_is(d, v, "visible") }
+        }
+    }
+    mutating func children(_ d: ReadSpan<u8>, _ from: Int, _ look: SvgLook, _ place: Transform) -> Result<Int, ShapeError> {
+        var scratch = allocate<SvgAttribute>(8, core.system_allocator())?
+        var p = from
+        while true {
+            guard let next = svg_tag(d, p, &scratch)? else { return .ok(d.count) }
+            if next.closing { return .ok(next.next) }
+            p = self.element(d, next.at, look, place)?
+        }
+    }
+    mutating func element(_ d: ReadSpan<u8>, _ at: Int, _ inherited: SvgLook, _ outer: Transform) -> Result<Int, ShapeError> {
+        var list = allocate<SvgAttribute>(16, core.system_allocator())?
+        guard let found = svg_styled(d, self.rules.span(), at, &list)? else { return .ok(d.count) }
+        let attributes = list.span()
+        let kind = svg_kind(d, found.name)
+        self.steps += 1
+        // Elements can use others that use more, which grows without end.
+        if self.steps > max_svg_shapes || self.depth >= max_svg_depth { return .err(failure(.limit, at)) }
+        if kind == element_image || svg_is(d, found.name, "text") { self.skipped += 1 }
+        if kind == element_other || kind == element_image || (kind == element_symbol && !inherited.used) { return svg_skip(d, found) }
+        if let display = svg_find(d, attributes, "display"), svg_is(d, display, "none") { return svg_skip(d, found) }
+        if let value = svg_find(d, attributes, "opacity"), let n = svg_share(d, value), n == 0.0 { return svg_skip(d, found) }
+        var look = inherited
+        look.used = false
+        self.inherit(d, &look, attributes)
+        var place = svg_transform(d, svg_find(d, attributes, "transform")).then(outer)
+        if kind == element_shape {
+            self.shape(d, found.name, attributes, look, place)?
+            return svg_skip(d, found)
+        }
+        if kind == element_view || kind == element_symbol {
+            let page = self.depth == 0
+            var size = look.view
+            if let w = svg_length(d, svg_find(d, attributes, "width"), look.view[0]), w > 0.0 { size[0] = w }
+            if let h = svg_length(d, svg_find(d, attributes, "height"), look.view[1]), h > 0.0 { size[1] = h }
+            let box = svg_box(d, svg_find(d, attributes, "viewBox"))
+            if page {
+                // The units of the view box are those of the drawing, whatever size it is shown at.
+                if let b = box { size = [b[2], b[3]]; place = Transform(tx: -b[0], ty: -b[1]).then(place) }
+                self.width = size[0]
+                self.height = size[1]
+                look.view = size
+            } else {
+                if kind == element_view {
+                    place = Transform(tx: svg_number(d, attributes, "x", look.view[0]), ty: svg_number(d, attributes, "y", look.view[1])).then(place)
+                }
+                look.view = size
+                if let b = box {
+                    place = svg_fit(d, b, size[0], size[1], svg_find(d, attributes, "preserveAspectRatio")).then(place)
+                    look.view = [b[2], b[3]]
+                }
+            }
+        }
+        self.depth += 1
+        var next = found.next
+        if kind == element_use {
+            if let link = svg_link(d, attributes), let name = svg_link_name(d, link), let target = self.ids.get(svg_hash(d, name)) {
+                let node = target.pointee
+                look.used = true
+                let shift = Transform(tx: svg_number(d, attributes, "x", look.view[0]), ty: svg_number(d, attributes, "y", look.view[1]))
+                _ = self.element(d, node, look, shift.then(place))?
+            }
+            next = svg_skip(d, found)?
+        } else if !found.empty { next = self.children(d, found.next, look, place)? }
+        self.depth -= 1
+        return .ok(next)
+    }
+    mutating func shape(_ d: ReadSpan<u8>, _ name: SvgText, _ attributes: ReadSpan<SvgAttribute>, _ look: SvgLook, _ place: Transform) -> Result<(), ShapeError> {
+        let filled = look.fill && look.fill_shown && !svg_is(d, name, "line")
+        let stroked = look.stroke && look.stroke_shown && look.width > 0.0
+        if !look.visible || (!filled && !stroked) { return .ok(()) }
+        let made = svg_figure(d, name, attributes, look.view)?
+        if made.commands.count() == 0 { return .ok(()) }
+        var steps = allocate<SvgStep>(made.commands.count(), core.system_allocator())?
+        for c in made.commands.span() {
+            let a = place.apply(c.a)
+            let b = place.apply(c.b)
+            let e = place.apply(c.end)
+            for v in [a[0], a[1], b[0], b[1], e[0], e[1]] { if !(core.abs(v) < 1.0e9) { return .err(failure(.limit, name.first)) } }
+            let kind: SvgStepKind = if c.kind == path_move { .move } else if c.kind == path_line { .line } else if c.kind == path_curve { .curve } else { .close }
+            append(&steps, SvgStep(kind: kind, ax: a[0], ay: a[1], bx: b[0], by: b[1], x: e[0], y: e[1]))?
+        }
+        let size = core.sqrt(core.abs(place.xx * place.yy - place.xy * place.yx))
+        append(&self.shapes, SvgShape(steps: freeze(consume steps)?, filled: filled, even_odd: look.even_odd, stroke: if stroked { look.width * size } else { 0.0 }))?
+        return .ok(())
+    }
+}
+public func svg_outlines(_ d: ReadSpan<u8>) -> Result<SvgOutlines, ShapeError> {
+    if d.count > max_svg_bytes { return .err(failure(.limit, 0)) }
+    let alloc = core.system_allocator()
+    var rules = allocate<SvgRule>(0, alloc)?
+    var ids = core.hash_map<u64, Int>(capacity: 64)
+    var attributes = allocate<SvgAttribute>(16, alloc)?
+    var root = -1
+    var p = 0
+    while true {
+        guard let next = svg_tag(d, p, &attributes)? else { break }
+        p = next.next
+        if next.closing { continue }
+        if root < 0 && svg_is(d, next.name, "svg") { root = next.at }
+        if !next.empty && svg_is(d, next.name, "style") {
+            while p < d.count && !svg_starts(d, p, "</") { p += 1 }
+            svg_rules(d, next.next, p, &rules)?
+        }
+        // The first element with an ID has it.
+        for a in attributes.span() {
+            if !svg_is(d, a.name, "id") { continue }
+            let hash = svg_hash(d, a.value)
+            if core.is_none(ids.get(hash)) { _ = ids.insert(hash, next.at) }
+        }
+    }
+    if root < 0 { return .err(failure(.invalid_font, 0)) }
+    var walk = SvgWalk(shapes: allocate<SvgShape>(16, alloc)?, rules: freeze(consume rules)?, ids: consume ids)
+    _ = walk.element(d, root, SvgLook(view: [0.0, 0.0]), Transform())?
+    let shapes = freeze(core.replace(&walk.shapes, allocate<SvgShape>(0, alloc)?))?
+    return .ok(SvgOutlines(shapes: shapes, width: walk.width, height: walk.height, skipped: walk.skipped))
+}

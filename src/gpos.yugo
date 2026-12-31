@@ -1,0 +1,294 @@
+import core
+
+struct Anchor {
+    let x: Int
+    let y: Int
+}
+
+func anchor(_ face: borrowing FontFace, _ data: Reader, _ base: Int, _ relative: Int) -> Result<Optional<Anchor>, ShapeError> {
+    if relative == 0 {
+        return .ok(.none)
+    }
+    let p = base + relative
+    let format = data.u16(p)?
+    if format < 1 || format > 3 {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    if format == 2 {
+        let _ = data.u16(p + 6)?
+    }
+    var x = data.i16(p + 2)?
+    var y = data.i16(p + 4)?
+    if format == 3 {
+        let dx = data.u16(p + 6)?
+        let dy = data.u16(p + 8)?
+        if dx != 0 { x += face.layout_delta(data, p + dx)? }
+        if dy != 0 { y += face.layout_delta(data, p + dy)? }
+    }
+    return .ok(.some(Anchor(x: x, y: y)))
+}
+
+func attach(_ buffer: inout ShapeBuffer, _ at: Int, _ parent: Int, _ mark: Anchor, _ base: Anchor) {
+    protect_join(&buffer, parent, at)
+    buffer.slots[at].parent = parent
+    buffer.slots[at].attachment = 1
+    buffer.slots[at].dx = base.x - mark.x
+    buffer.slots[at].dy = base.y - mark.y
+}
+
+func mark_parent(
+    _ face: borrowing FontFace,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ kind: Int,
+    _ bases: Int,
+    _ data: Reader
+) -> Result<Int, ShapeError> {
+    var cursor = at - 1
+    while cursor >= 0 {
+        spend(&buffer, 1)?
+        let item = buffer.slots[cursor]
+        if item.hidden && (item.scalar != 0x200D || !buffer.stops_at_joiner) {
+            cursor -= 1
+            continue
+        }
+        let category = glyph_class(face, item.glyph)?
+        if kind == 6 {
+            if !ignored(face, item.glyph, lookup)? {
+                if category != 3 {
+                    return .ok(-1)
+                }
+                let mark = buffer.slots[at]
+                let related = if mark.ligature == item.ligature {
+                    mark.ligature == 0 || (mark.fused && item.fused) || (!mark.fused && !item.fused && mark.component == item.component)
+                } else { mark.fused || item.fused }
+                if !related { return .ok(-1) }
+                return .ok(cursor)
+            }
+        } else if category != 3 {
+            // Marks go to the first of several glyphs for one letter, unless the font wants another.
+            if kind == 4 && item.trailing && cursor > 0 && buffer.slots[cursor - 1].parted && buffer.slots[cursor - 1].start == item.start &&
+                glyph_class(face, buffer.slots[cursor - 1].glyph)? != 3 && coverage(data, bases, item.glyph)? < 0 {
+                cursor -= 1
+                continue
+            }
+            return .ok(cursor)
+        }
+        cursor -= 1
+    }
+    return .ok(-1)
+}
+
+func gpos_mark(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ kind: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Bool, ShapeError> {
+    if data.u16(p)? != 1 {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    let mark_index = coverage(data, p + data.u16(p + 2)?, buffer.slots[at].glyph)?
+    if mark_index < 0 {
+        return .ok(false)
+    }
+    let parent = mark_parent(face, lookup, &buffer, at, kind, p + data.u16(p + 4)?, data)?
+    if parent < 0 {
+        return .ok(false)
+    }
+    let base_index = coverage(data, p + data.u16(p + 4)?, buffer.slots[parent].glyph)?
+    if base_index < 0 {
+        return .ok(false)
+    }
+    let classes = data.u16(p + 6)?
+    let mark_array = p + data.u16(p + 8)?
+    let base_array = p + data.u16(p + 10)?
+    if mark_index >= data.u16(mark_array)? || base_index >= data.u16(base_array)? {
+        return .err(failure(.invalid_font, p))
+    }
+    let mark_record = mark_array + 2 + mark_index * 4
+    let mark_class = data.u16(mark_record)?
+    if mark_class >= classes {
+        return .err(failure(.invalid_font, mark_record))
+    }
+    let mark_anchor = anchor(face, data, mark_array, data.u16(mark_record + 2)?)?
+    var target_base = base_array
+    var target = base_array + 2 + (base_index * classes + mark_class) * 2
+    if kind == 5 {
+        target_base = base_array + data.u16(base_array + 2 + base_index * 2)?
+        let components = data.u16(target_base)?
+        if components == 0 {
+            return .err(failure(.invalid_font, target_base))
+        }
+        var component = components - 1
+        let item = buffer.slots[at]
+        if item.ligature != 0 && item.ligature == buffer.slots[parent].ligature {
+            component = item.component
+            if component >= components {
+                component = components - 1
+            }
+        }
+        target = target_base + 2 + (component * classes + mark_class) * 2
+    }
+    let base_anchor = anchor(face, data, target_base, data.u16(target)?)?
+    if let a = mark_anchor {
+        if let b = base_anchor {
+            attach(&buffer, at, parent, a, b)
+            return .ok(true)
+        }
+    }
+    return .ok(false)
+}
+
+// A letter that hung from another one by an earlier rule now hangs from a new one. Turn its old chain around, as HarfBuzz does.
+func release_join(_ buffer: inout ShapeBuffer, _ child: Int, _ parent: Int) -> Result<(), ShapeError> {
+    var i = child
+    var next = buffer.slots[i].parent
+    if next < 0 || buffer.slots[i].attachment != 2 { return .ok(()) }
+    var height = buffer.slots[i].dy
+    buffer.slots[i].parent = -1
+    while next != parent {
+        spend(&buffer, 1)?
+        let old = buffer.slots[next]
+        buffer.slots[next].dy = -height
+        buffer.slots[next].parent = i
+        buffer.slots[next].attachment = 2
+        if old.parent < 0 || old.attachment != 2 { break }
+        height = old.dy
+        i = next
+        next = old.parent
+    }
+    return .ok(())
+}
+func gpos_cursive(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Bool, ShapeError> {
+    if data.u16(p)? != 1 {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    let coverage_offset = p + data.u16(p + 2)?
+    let first = coverage(data, coverage_offset, buffer.slots[at].glyph)?
+    if first < 0 {
+        return .ok(false)
+    }
+    let after = next_slot(face, &buffer, lookup, at, 1)?
+    if after < 0 {
+        return .ok(false)
+    }
+    let second = coverage(data, coverage_offset, buffer.slots[after].glyph)?
+    if second < 0 {
+        return .ok(false)
+    }
+    let count = data.u16(p + 4)?
+    if first >= count || second >= count {
+        return .err(failure(.invalid_font, p))
+    }
+    let exit_anchor = anchor(face, data, p, data.u16(p + 8 + first * 4)?)?
+    let entry_anchor = anchor(face, data, p, data.u16(p + 6 + second * 4)?)?
+    if let exit = exit_anchor {
+        if let entry = entry_anchor {
+            protect_join(&buffer, at, after)
+            // Horizontal RTL: the next logical glyph is painted to the left.
+            let adjustment = exit.x + buffer.slots[at].dx
+            if buffer.rtl || buffer.vertical {
+                buffer.slots[at].advance -= adjustment
+                buffer.slots[at].dx -= adjustment
+                buffer.slots[after].advance = entry.x + buffer.slots[after].dx
+                if buffer.vertical { buffer.slots[after].dx = 0 }
+            } else {
+                let back = entry.x + buffer.slots[after].dx
+                buffer.slots[at].advance = adjustment
+                buffer.slots[after].advance -= back
+                buffer.slots[after].dx -= back
+            }
+            let turned = (lookup.flags & 1) != 0
+            let child = if turned { at } else { after }
+            let parent = if turned { after } else { at }
+            release_join(&buffer, child, parent)?
+            buffer.slots[child].parent = parent
+            buffer.slots[child].attachment = 2
+            buffer.slots[child].dy = if turned { entry.y - exit.y } else { exit.y - entry.y }
+            if buffer.slots[parent].parent == child { buffer.slots[parent].parent = -1; buffer.slots[parent].dy = 0 }
+            return .ok(true)
+        }
+    }
+    return .ok(false)
+}
+
+func gpos_subtable(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ kind: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Int, ShapeError> {
+    if kind == 1 || kind == 2 {
+        return gpos_values(face, data, p, kind, lookup, &buffer, at)
+    }
+    if kind >= 4 && kind <= 6 {
+        return .ok(if gpos_mark(face, data, p, kind, lookup, &buffer, at)? { at + 1 } else { -1 })
+    }
+    if kind == 3 {
+        return .ok(if gpos_cursive(face, data, p, lookup, &buffer, at)? { at + 1 } else { -1 })
+    }
+    return .err(failure(.unsupported_lookup, p))
+}
+
+func position_at(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ entry: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int
+) -> Result<Applied, ShapeError> {
+    if depth >= max_lookup_depth {
+        return .err(failure(.limit, entry.offset))
+    }
+    spend(&buffer, 1)?
+    if buffer.slots[at].hidden || ignored(face, buffer.slots[at].glyph, entry)? {
+        return .ok(no_match(at))
+    }
+    if entry.count >= min_indexed_context_subtables {
+        if let result = indexed_context_at(face, data, entry, &buffer, at, depth)? {
+            return .ok(result)
+        }
+    }
+    for i in 0..<entry.count {
+        spend(&buffer, 1)?
+        var p = entry.offset + data.u16(entry.offset + 6 + i * 2)?
+        var kind = entry.kind
+        if kind == 9 {
+            if data.u16(p)? != 1 {
+                return .err(failure(.invalid_font, p))
+            }
+            kind = data.u16(p + 2)?
+            p += data.u32(p + 4)?
+        }
+        if kind == 7 || kind == 8 {
+            let format = data.u16(p)?
+            let result = if format == 3 {
+                gsub_context3(face, data, p, kind ==
+                        8, entry, &buffer, at, depth)?
+            } else { context_rules(face, data, p, entry, &buffer, at, depth, kind == 8, format)? }
+            if result.matched {
+                return .ok(result)
+            }
+        } else {
+            let next = gpos_subtable(face, data, p, kind, entry, &buffer, at)?
+            if next >= 0 { return .ok(Applied(matched: true, next: next, delta: 0)) }
+        }
+    }
+    return .ok(no_match(at))
+}

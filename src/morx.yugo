@@ -1,0 +1,440 @@
+import core
+import text
+
+const morx_mark: Int = 0x8000
+const morx_perform: Int = 0x2000
+const morx_all_directions: Int = 0x20000000
+const morx_backwards: Int = 0x40000000
+const morx_logical: Int = 0x10000000
+// The matched component stack wraps at this depth, as in HarfBuzz.
+const morx_depth: Int = 64
+const max_morx_features: Int = 4096
+
+func morx_replace(_ buffer: inout ShapeBuffer, _ at: Int, _ glyph: Int) -> Result<(), ShapeError> {
+    if glyph == buffer.slots[at].glyph { return .ok(()) }
+    buffer.slots[at].glyph = glyph
+    buffer.slots[at].missing = false
+    return .ok(())
+}
+
+// A ligature owns the source of all its components, and of anything skipped between them.
+func merge_sources(_ buffer: inout ShapeBuffer, _ a: Int, _ b: Int) -> Result<(), ShapeError> {
+    var first = a
+    var last = b
+    var start = buffer.slots[a].start
+    var end = buffer.slots[a].end
+    for i in a..<b {
+        start = core.min(start, buffer.slots[i].start)
+        end = core.max(end, buffer.slots[i].end)
+    }
+    while first > 0 && buffer.slots[first - 1].start < end && buffer.slots[first - 1].end > start { first -= 1 }
+    while last < buffer.slots.count() && buffer.slots[last].start < end && buffer.slots[last].end > start { last += 1 }
+    spend(&buffer, last - first)?
+    for i in first..<last {
+        buffer.slots[i].start = start
+        buffer.slots[i].end = end
+    }
+    return .ok(())
+}
+
+// Apple's name for an OpenType feature: its type, and the settings that turn it on and off.
+struct AppleFeature {
+    let kind: Int
+    let on: Int
+    let off: Int
+}
+func apple_feature(_ name: Int) -> AppleFeature? {
+    // Stylistic sets.
+    if (name >> 16) == 0x7373 {
+        let set = (((name >> 8) & 255) - 48) * 10 + (name & 255) - 48
+        return if set >= 1 && set <= 20 && (name & 255) <= 57 { .some(AppleFeature(kind: 35, on: set * 2, off: set * 2 + 1)) } else { .none }
+    }
+    switch name {
+        case 0x61667263: return .some(AppleFeature(kind: 11, on: 1, off: 0)) // afrc
+        case 0x63327063: return .some(AppleFeature(kind: 38, on: 2, off: 0)) // c2pc
+        case 0x63327363: return .some(AppleFeature(kind: 38, on: 1, off: 0)) // c2sc
+        case 0x63616c74: return .some(AppleFeature(kind: 36, on: 0, off: 1)) // calt
+        case 0x63617365: return .some(AppleFeature(kind: 33, on: 0, off: 1)) // case
+        case 0x636c6967: return .some(AppleFeature(kind: 1, on: 18, off: 19)) // clig
+        case 0x63707370: return .some(AppleFeature(kind: 33, on: 2, off: 3)) // cpsp
+        case 0x63737768: return .some(AppleFeature(kind: 36, on: 4, off: 5)) // cswh
+        case 0x646c6967: return .some(AppleFeature(kind: 1, on: 4, off: 5)) // dlig
+        case 0x65787074: return .some(AppleFeature(kind: 20, on: 10, off: 16)) // expt
+        case 0x66726163: return .some(AppleFeature(kind: 11, on: 2, off: 0)) // frac
+        case 0x66776964: return .some(AppleFeature(kind: 22, on: 1, off: 7)) // fwid
+        case 0x68616c74: return .some(AppleFeature(kind: 22, on: 6, off: 7)) // halt
+        case 0x68697374: return .some(AppleFeature(kind: 40, on: 0, off: 1)) // hist
+        case 0x686b6e61: return .some(AppleFeature(kind: 34, on: 0, off: 1)) // hkna
+        case 0x686c6967: return .some(AppleFeature(kind: 1, on: 20, off: 21)) // hlig
+        case 0x686e676c: return .some(AppleFeature(kind: 23, on: 1, off: 0)) // hngl
+        case 0x686f6a6f: return .some(AppleFeature(kind: 20, on: 12, off: 16)) // hojo
+        case 0x68776964: return .some(AppleFeature(kind: 22, on: 2, off: 7)) // hwid
+        case 0x6974616c: return .some(AppleFeature(kind: 32, on: 2, off: 3)) // ital
+        case 0x6a703034: return .some(AppleFeature(kind: 20, on: 11, off: 16)) // jp04
+        case 0x6a703738: return .some(AppleFeature(kind: 20, on: 2, off: 16)) // jp78
+        case 0x6a703833: return .some(AppleFeature(kind: 20, on: 3, off: 16)) // jp83
+        case 0x6a703930: return .some(AppleFeature(kind: 20, on: 4, off: 16)) // jp90
+        case 0x6c696761: return .some(AppleFeature(kind: 1, on: 2, off: 3)) // liga
+        case 0x6c6e756d: return .some(AppleFeature(kind: 21, on: 1, off: 2)) // lnum
+        case 0x6d67726b: return .some(AppleFeature(kind: 15, on: 10, off: 11)) // mgrk
+        case 0x6e6c636b: return .some(AppleFeature(kind: 20, on: 13, off: 16)) // nlck
+        case 0x6f6e756d: return .some(AppleFeature(kind: 21, on: 0, off: 2)) // onum
+        case 0x6f72646e: return .some(AppleFeature(kind: 10, on: 3, off: 0)) // ordn
+        case 0x70616c74: return .some(AppleFeature(kind: 22, on: 5, off: 7)) // palt
+        case 0x70636170: return .some(AppleFeature(kind: 37, on: 2, off: 0)) // pcap
+        case 0x706b6e61: return .some(AppleFeature(kind: 22, on: 0, off: 7)) // pkna
+        case 0x706e756d: return .some(AppleFeature(kind: 6, on: 1, off: 4)) // pnum
+        case 0x70776964: return .some(AppleFeature(kind: 22, on: 0, off: 7)) // pwid
+        case 0x71776964: return .some(AppleFeature(kind: 22, on: 4, off: 7)) // qwid
+        case 0x726c6967: return .some(AppleFeature(kind: 1, on: 0, off: 1)) // rlig
+        case 0x72756279: return .some(AppleFeature(kind: 28, on: 2, off: 3)) // ruby
+        case 0x73696e66: return .some(AppleFeature(kind: 10, on: 4, off: 0)) // sinf
+        case 0x736d6370: return .some(AppleFeature(kind: 37, on: 1, off: 0)) // smcp
+        case 0x736d706c: return .some(AppleFeature(kind: 20, on: 1, off: 16)) // smpl
+        case 0x73756273: return .some(AppleFeature(kind: 10, on: 2, off: 0)) // subs
+        case 0x73757073: return .some(AppleFeature(kind: 10, on: 1, off: 0)) // sups
+        case 0x73777368: return .some(AppleFeature(kind: 36, on: 2, off: 3)) // swsh
+        case 0x7469746c: return .some(AppleFeature(kind: 19, on: 4, off: 0)) // titl
+        case 0x746e616d: return .some(AppleFeature(kind: 20, on: 14, off: 16)) // tnam
+        case 0x746e756d: return .some(AppleFeature(kind: 6, on: 0, off: 4)) // tnum
+        case 0x74726164: return .some(AppleFeature(kind: 20, on: 0, off: 16)) // trad
+        case 0x74776964: return .some(AppleFeature(kind: 22, on: 3, off: 7)) // twid
+        case 0x756e6963: return .some(AppleFeature(kind: 3, on: 14, off: 15)) // unic
+        case 0x76616c74: return .some(AppleFeature(kind: 22, on: 5, off: 7)) // valt
+        case 0x76657274: return .some(AppleFeature(kind: 4, on: 0, off: 1)) // vert
+        case 0x7668616c: return .some(AppleFeature(kind: 22, on: 6, off: 7)) // vhal
+        case 0x766b6e61: return .some(AppleFeature(kind: 34, on: 2, off: 3)) // vkna
+        case 0x7670616c: return .some(AppleFeature(kind: 22, on: 5, off: 7)) // vpal
+        case 0x76727432: return .some(AppleFeature(kind: 4, on: 0, off: 1)) // vrt2
+        case 0x76727472: return .some(AppleFeature(kind: 4, on: 2, off: 3)) // vrtr
+        case 0x7a65726f: return .some(AppleFeature(kind: 14, on: 4, off: 5)) // zero
+        default: return .none
+    }
+}
+
+struct AppleSetting {
+    let kind: Int
+    let setting: Int
+    // Only one setting of this kind can be on at a time.
+    let exclusive: Bool
+    let start: Int
+    let end: Int
+}
+struct AppleSettings {
+    var list: core.Buffer<AppleSetting>
+    var starts: core.Buffer<Int>
+    var flags: core.Buffer<Int>
+
+    func enabled(_ slot: borrowing Slot, _ offset: Int, _ mask: Int) -> Bool {
+        var i = self.starts.count() - 1
+        while i > 0 && self.starts[i] > slot.start + offset { i -= 1 }
+        return (self.flags[i] & mask) != 0
+    }
+    func anywhere(_ mask: Int) -> Bool {
+        for flags in self.flags.span() { if (flags & mask) != 0 { return true } }
+        return false
+    }
+    // The last request for a kind of setting counts.
+    func asked(_ kind: Int, _ setting: Int, _ at: Int) -> Bool {
+        var i = self.list.count()
+        while i > 0 {
+            i -= 1
+            let one = self.list[i]
+            if one.kind != kind || at < one.start || at >= one.end || (!one.exclusive && (one.setting >> 1) != (setting >> 1)) { continue }
+            return one.setting == setting
+        }
+        return false
+    }
+}
+func apple_settings(_ plan: borrowing ShapePlan, _ alloc: borrowing Allocator) -> Result<AppleSettings, ShapeError> {
+    var out = AppleSettings(list: allocate<AppleSetting>(2, alloc)?, starts: allocate<Int>(1, alloc)?, flags: allocate<Int>(1, alloc)?)
+    append(&out.starts, 0)?
+    if !plan.face.has_table(tag("feat")) { return .ok(consume out) }
+    let feat = plan.face.table(tag("feat"))?
+    if !plan.options.standard_ligatures {
+        for name in [tag("liga"), tag("clig")] { ask_apple(feat, name, 0, 0, Int.max_value, &out)? }
+    }
+    if let settings = plan.features {
+        for entry in settings.span() {
+            if let r = entry.range { ask_apple(feat, entry.tag, Int(entry.value), r.start, r.end, &out)? }
+            else { ask_apple(feat, entry.tag, Int(entry.value), 0, Int.max_value, &out)? }
+        }
+    }
+    var ascending = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(out.starts.mutable_span(), &ascending)
+    return .ok(consume out)
+}
+func ask_apple(_ feat: Reader, _ name: Int, _ value: Int, _ start: Int, _ end: Int, _ out: inout AppleSettings) -> Result<(), ShapeError> {
+    if start >= end { return .ok(()) }
+    var kind = 17
+    var setting = value
+    if name != tag("aalt") {
+        guard let known = apple_feature(name) else { return .ok(()) }
+        kind = known.kind
+        setting = if value != 0 { known.on } else { known.off }
+    }
+    var found = false
+    var exclusive = name == tag("aalt")
+    for i in 0..<feat.u16(4)? {
+        let p = 12 + i * 12
+        let here = feat.u16(p)?
+        // Older fonts file small capitals under letter case.
+        if (here == kind || (kind == 37 && setting == 1 && here == 3)) && feat.u16(p + 2)? > 0 {
+            found = true
+            if (feat.u16(p + 8)? & 0x8000) != 0 { exclusive = true }
+        }
+    }
+    if !found { return .ok(()) }
+    append(&out.list, AppleSetting(kind: kind, setting: setting, exclusive: exclusive, start: start, end: end))?
+    if start > 0 { append(&out.starts, start)? }
+    if end < Int.max_value { append(&out.starts, end)? }
+    return .ok(())
+}
+
+// Some features turn on for a language, which the font names in another table.
+func apple_language(_ plan: borrowing ShapePlan, _ index: Int) -> Result<Bool, ShapeError> {
+    if plan.options.language_tag == 0 || !plan.face.has_table(tag("ltag")) { return .ok(false) }
+    let names = plan.face.table(tag("ltag"))?
+    if index >= names.u32(8)? { return .ok(false) }
+    let start = names.u16(12 + index * 4)?
+    let count = names.u16(14 + index * 4)?
+    if !names.contains(start, count) { return .err(failure(.invalid_font, 0)) }
+    let bytes = core.system_allocator()
+    guard case .ok(let name) = text.from_utf8(names.data[start..<(start + count)], allocator: bytes) else { return .ok(false) }
+    return .ok(language_tag(name.view()) == plan.options.language_tag)
+}
+
+// Rearrangement (0), contextual (1), ligature (2) and insertion (5) subtables share one state machine.
+func morx_machine(_ r: Reader, _ kind: Int, _ buffer: inout ShapeBuffer, _ settings: borrowing AppleSettings, _ mask: Int)
+    -> Result<(), ShapeError> {
+    let machine = open_machine(r, 0, if kind == 0 { 4 } else if kind == 2 { 6 } else { 8 })?
+    let machine_kind = if kind == 0 { MachineKind.rearrange } else if kind == 1 { .replace } else if kind == 2 { .ligate } else { .insert }
+    if !machine.begins(r, &buffer, machine_kind)? { return .ok(()) }
+    let extra = if kind == 0 { 0 } else { r.u32(16)? }
+    let ranged = settings.starts.count() > 1
+    var patience = machine_patience(buffer.slots.count())
+    var stack = [0; 64]
+    var depth = 0
+    var mark = -1
+    var last = 0
+    var state = 0
+    var at = 0
+    while true {
+        spend(&buffer, 1)?
+        let count = buffer.slots.count()
+        var cls = 0
+        if at < count { cls = machine.class_of(r, buffer.slots[at].glyph)? }
+        if ranged && count > 0 && !settings.enabled(buffer.slots[core.min(at, count - 1)], buffer.feature_offset, mask) {
+            if at >= count { return .ok(()) }
+            state = 0
+            at += 1
+            continue
+        }
+        let entry = machine.entry(r, state, cls)?
+        state = machine.next(r, entry)?
+        let flags = r.u16(entry + 2)?
+        switch kind {
+            case 0:
+                if (flags & morx_mark) != 0 { mark = at }
+                if (flags & morx_perform) != 0 { last = core.min(at + 1, count) }
+                if (flags & 15) != 0 && core.max(mark, 0) < last { rearrange(&buffer, core.max(mark, 0), last, core.min(at + 1, count), flags & 15)? }
+            case 1:
+                if count > 0 && (at < count || mark >= 0) {
+                    let targets = [core.max(mark, 0), core.min(at, count - 1)]
+                    for n in 0..<2 {
+                        let index = r.u16(entry + 4 + n * 2)?
+                        if index == 0xffff || targets[n] >= count { continue }
+                        let value = morx_lookup(r, extra + r.u32(extra + index * 4)?, buffer.slots[targets[n]].glyph)?
+                        if value >= 0 { morx_replace(&buffer, targets[n], value)? }
+                    }
+                    if (flags & morx_mark) != 0 { mark = at }
+                }
+            case 2:
+                if (flags & morx_mark) != 0 && at < count {
+                    if depth > 0 && stack[(depth - 1) % morx_depth] == at { depth -= 1 }
+                    stack[depth % morx_depth] = at
+                    depth += 1
+                }
+                if (flags & morx_perform) != 0 && depth > 0 && at < count {
+                    morx_ligature(r, r.u16(entry + 4)?, &buffer, &stack, &depth)?
+                }
+            default:
+                let here = at
+                let marked = r.u16(entry + 6)?
+                if marked != 0xffff && count > 0 {
+                    let added = insert_glyphs(r, extra + marked * 2, flags & 31, core.max(mark, 0), (flags & 0x400) != 0, &buffer)?
+                    at += added
+                }
+                if (flags & morx_mark) != 0 { mark = here }
+                let current = r.u16(entry + 4)?
+                if current != 0xffff && count > 0 {
+                    let added = insert_glyphs(r, extra + current * 2, (flags >> 5) & 31, at, (flags & 0x800) != 0, &buffer)?
+                    // A machine that stays reads the new glyphs next.
+                    if (flags & machine_stay) == 0 { at += added }
+                }
+        }
+        if at >= buffer.slots.count() { return .ok(()) }
+        if (flags & machine_stay) == 0 || patience <= 0 { at += 1 } else { patience -= 1 }
+    }
+}
+
+func insert_glyphs(_ r: Reader, _ list: Int, _ wanted: Int, _ at: Int, _ before: Bool, _ buffer: inout ShapeBuffer)
+    -> Result<Int, ShapeError> {
+    if wanted == 0 || !r.contains(list, wanted * 2) { return .ok(0) }
+    let count = buffer.slots.count()
+    let near = core.min(at, count - 1)
+    let original = buffer.slots[near]
+    expand_slots(&buffer, near, wanted, original)?
+    let first = if at >= count { count } else if before { near } else { near + 1 }
+    if first == near { buffer.slots[near + wanted] = original }
+    for i in 0..<wanted {
+        buffer.slots[first + i] = original
+        morx_replace(&buffer, first + i, r.u16(list + i * 2)?)?
+    }
+    return .ok(wanted)
+}
+
+// Move up to two glyphs from each end of a range to the other end. A nibble of 3 moves two and flips them.
+func rearrange(_ buffer: inout ShapeBuffer, _ start: Int, _ end: Int, _ reached: Int, _ verb: Int) -> Result<(), ShapeError> {
+    let moves = [0x00, 0x10, 0x01, 0x11, 0x20, 0x30, 0x02, 0x03, 0x12, 0x13, 0x21, 0x31, 0x22, 0x32, 0x23, 0x33]
+    let left = core.min(2, moves[verb] >> 4)
+    let right = core.min(2, moves[verb] & 15)
+    if end - start < left + right || end - start > morx_depth { return .ok(()) }
+    if reached > start { merge_sources(&buffer, start, reached)? }
+    merge_sources(&buffer, start, end)?
+    var moved = allocate<Slot>(end - start, buffer.slots.allocator())?
+    for i in 0..<right { append(&moved, buffer.slots[if (moves[verb] & 15) == 3 { end - 1 - i } else { end - right + i }])? }
+    for i in (start + left)..<(end - right) { append(&moved, buffer.slots[i])? }
+    for i in 0..<left { append(&moved, buffer.slots[if (moves[verb] >> 4) == 3 { start + left - 1 - i } else { start + i }])? }
+    for i in 0..<moved.count() { buffer.slots[start + i] = moved[i] }
+    return .ok(())
+}
+
+func morx_ligature(_ r: Reader, _ first: Int, _ buffer: inout ShapeBuffer, _ stack: inout [Int; 64],
+    _ depth: inout Int) -> Result<(), ShapeError> {
+    let actions = r.u32(16)?
+    let components = r.u32(20)?
+    let ligatures = r.u32(24)?
+    var cursor = depth
+    var action = first
+    var sum = 0
+    while true {
+        spend(&buffer, 1)?
+        if cursor == 0 || depth - cursor >= morx_depth { depth = 0; return .ok(()) }
+        cursor -= 1
+        let place = stack[cursor % morx_depth]
+        if !r.contains(actions + action * 4, 4) { return .ok(()) }
+        let word = r.u32(actions + action * 4)?
+        var offset = word & 0x3fffffff
+        if (offset & 0x20000000) != 0 { offset -= 0x40000000 }
+        let component = components + (buffer.slots[place].glyph + offset) * 2
+        // Fonts can reach past the end here for glyphs that never form a ligature.
+        if !r.contains(component, 2) { return .ok(()) }
+        sum += r.u16(component)?
+        if (word & 0xc0000000) != 0 {
+            let end = stack[(depth - 1) % morx_depth] + 1
+            if !r.contains(ligatures + sum * 2, 2) { return .ok(()) }
+            morx_replace(&buffer, place, r.u16(ligatures + sum * 2)?)?
+            while depth - 1 > cursor {
+                depth -= 1
+                morx_replace(&buffer, stack[depth % morx_depth], deleted_glyph)?
+            }
+            if end > place { merge_sources(&buffer, place, end)? }
+        }
+        if (word & 0x80000000) != 0 { return .ok(()) }
+        action += 1
+    }
+}
+
+func reverse_slots(_ buffer: inout ShapeBuffer) {
+    let count = buffer.slots.count()
+    for i in 0..<(count / 2) {
+        let saved = buffer.slots[i]
+        buffer.slots[i] = buffer.slots[count - 1 - i]
+        buffer.slots[count - 1 - i] = saved
+    }
+}
+
+func shape_morx(_ plan: borrowing ShapePlan, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let table = plan.face.table(tag("morx"))?
+    // Emoji sequences keep their meaning in right-to-left text, so their rules always read in source order.
+    let backward = buffer.rtl && !plan.face.has_bitmaps()
+    var settings = apple_settings(plan, buffer.slots.allocator())?
+    var p = 8
+    for _ in 0..<table.u32(4)? {
+        let length = table.u32(p + 4)?
+        let features = table.u32(p + 8)?
+        if length < 16 || features > max_morx_features { return .err(failure(.invalid_font, p)) }
+        spend(&buffer, 1 + features)?
+        settings.flags.clear()
+        for s in 0..<settings.starts.count() {
+            var flags = table.u32(p)?
+            for i in 0..<features {
+                let f = p + 16 + i * 12
+                let kind = table.u16(f)?
+                let setting = table.u16(f + 2)?
+                let start = settings.starts[s]
+                if settings.asked(kind, setting, start) || (kind == 3 && setting == 3 && settings.asked(37, 1, start)) ||
+                    (kind == 39 && setting > 0 && apple_language(plan, setting - 1)?) {
+                    flags = (flags & table.u32(f + 8)?) | table.u32(f + 4)?
+                }
+            }
+            append(&settings.flags, flags)?
+        }
+        var at = p + 16 + features * 12
+        for _ in 0..<table.u32(p + 12)? {
+            spend(&buffer, 1)?
+            let size = table.u32(at)?
+            let coverage = table.u32(at + 4)?
+            let mask = table.u32(at + 8)?
+            if size < 12 || !table.contains(at, size) { return .err(failure(.invalid_font, at)) }
+            // Some fonts share data past the end of a subtable.
+            let part = table.slice(at + 12, table.data.count - at - 12)?
+            let kind = coverage & 255
+            let directed = (coverage & morx_all_directions) != 0 || ((coverage & 0x80000000) != 0) == buffer.vertical
+            if directed && settings.anywhere(mask) {
+                let back = (coverage & morx_backwards) != 0
+                let reversed = if (coverage & morx_logical) != 0 { back } else { back != backward }
+                if reversed { reverse_slots(&buffer) }
+                if kind == 0 || kind == 1 || kind == 2 || kind == 5 { morx_machine(part, kind, &buffer, settings, mask)? }
+                else if kind == 4 {
+                    spend(&buffer, buffer.slots.count())?
+                    for i in 0..<buffer.slots.count() {
+                        if buffer.slots[i].glyph == deleted_glyph || !settings.enabled(buffer.slots[i], buffer.feature_offset, mask) { continue }
+                        let value = morx_lookup(part, 0, buffer.slots[i].glyph)?
+                        if value >= 0 { morx_replace(&buffer, i, value)? }
+                    }
+                }
+                if reversed { reverse_slots(&buffer) }
+            }
+            at += size
+        }
+        p += length
+    }
+    // Between subtables, fonts also use numbers that no glyph has.
+    let limit = plan.face.glyph_count()
+    for i in 0..<buffer.slots.count() {
+        if buffer.slots[i].glyph >= limit && buffer.slots[i].glyph != deleted_glyph { buffer.slots[i].glyph = 0 }
+    }
+    return .ok(())
+}
+
+// Deleted glyphs leave their source bytes to a neighbor.
+func drop_deleted(_ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let count = buffer.slots.count()
+    spend(&buffer, count)?
+    var kept = 0
+    for i in 0..<count {
+        let gone = buffer.slots[i]
+        if gone.glyph != deleted_glyph {
+            buffer.slots[kept] = gone
+            kept += 1
+            continue
+        }
+        if i + 1 < count && buffer.slots[i + 1].start == gone.start { continue }
+        if kept > 0 { join_removed(buffer.slots.mutable_span(), kept - 1, -1, gone) }
+        else if i + 1 < count { join_removed(buffer.slots.mutable_span(), i + 1, 1, gone) }
+    }
+    buffer.slots.truncate(count: kept)
+    return .ok(())
+}

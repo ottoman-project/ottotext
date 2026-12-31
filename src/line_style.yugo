@@ -1,0 +1,131 @@
+import core
+import math
+import text
+
+public enum LineStyle: core.Equatable {
+    case solid
+    case double
+    case dotted
+    case dashed
+    case wavy
+}
+public func parse_line_style(_ name: text.View) -> LineStyle? {
+    if text.equal(name, text.literal("solid")) { return .some(.solid) }
+    if text.equal(name, text.literal("double")) { return .some(.double) }
+    if text.equal(name, text.literal("dotted")) { return .some(.dotted) }
+    if text.equal(name, text.literal("dashed")) { return .some(.dashed) }
+    if text.equal(name, text.literal("wavy")) { return .some(.wavy) }
+    return .none
+}
+
+// One stretch of an underline or strikethrough. The next cluster continues the pattern of the last one.
+struct LineStroke {
+    var style: LineStyle = .solid
+    var origin: f64 = 0.0
+    var end: f64 = 0.0
+    var cross: f64 = 0.0
+    var thickness: f64 = 0.0
+
+    func continues(_ from: f64, _ cross: f64, _ thickness: f64, _ style: LineStyle, _ slack: f64) -> Bool {
+        return self.thickness > 0.0 && self.style == style && self.cross == cross && self.thickness == thickness &&
+            core.abs(self.end - from) <= slack
+    }
+}
+// Underlines keep the height and weight of the surrounding text beneath raised or lowered letters.
+func line_across(_ run: borrowing VisualRun, _ vertical: Bool, _ strike: Bool) -> (f64, f64) {
+    let size = if strike { run.size } else { run.line_size }
+    // Sideways letters sit left of a column's center, but lines follow the center.
+    let base = if vertical { run.x - run.shift + (if strike { run.raise } else { 0.0 }) }
+        else { run.y + (if strike { 0.0 } else { run.raise }) }
+    let offset = if vertical { if strike { 0.0 } else { 0.55 } } else if strike { -0.3 } else { 0.1 }
+    // Adding a raise back can leave the baseline just below a whole pixel.
+    return (core.floor(base + size * offset + 1.0e-6), core.max(1.0, core.floor(size / 16.0 + 0.5)))
+}
+
+struct StrokePath {
+    var commands: core.Buffer<PathCommand>
+    let vertical: Bool
+
+    func place(_ along: f64, _ across: f64) -> Point {
+        return if self.vertical { [across, along] } else { [along, across] }
+    }
+    mutating func move(_ along: f64, _ across: f64) -> Result<(), ShapeError> {
+        let p = self.place(along, across)
+        return append(&self.commands, PathCommand(kind: path_move, end: p))
+    }
+    mutating func line(_ along: f64, _ across: f64) -> Result<(), ShapeError> {
+        let p = self.place(along, across)
+        return append(&self.commands, PathCommand(kind: path_line, end: p))
+    }
+    mutating func bar(_ a: f64, _ b: f64, _ top: f64, _ bottom: f64) -> Result<(), ShapeError> {
+        self.move(a, top)?
+        self.line(b, top)?
+        self.line(b, bottom)?
+        return self.line(a, bottom)
+    }
+    mutating func dot(_ x: f64, _ y: f64, _ r: f64) -> Result<(), ShapeError> {
+        let k = r * 0.5523
+        self.move(x + r, y)?
+        var from: Point = [1.0, 0.0]
+        for to in [[0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]] {
+            let next: Point = [to[0], to[1]]
+            let a = self.place(x + from[0] * r + next[0] * k, y + from[1] * r + next[1] * k)
+            let b = self.place(x + next[0] * r + from[0] * k, y + next[1] * r + from[1] * k)
+            let end = self.place(x + next[0] * r, y + next[1] * r)
+            append(&self.commands, PathCommand(kind: path_curve, a: a, b: b, end: end))?
+            from = next
+        }
+        return .ok(())
+    }
+}
+
+// Draw the part of a line between two places. Whole dots and dashes go to the part that holds their center.
+func stroke_path(_ stroke: LineStroke, _ from: f64, _ to: f64, _ vertical: Bool) -> Result<core.Buffer<PathCommand>, ShapeError> {
+    var path = StrokePath(commands: allocate<PathCommand>(8, core.system_allocator())?, vertical: vertical)
+    let w = stroke.thickness
+    let y = stroke.cross
+    if stroke.style == .double {
+        path.bar(from, to, y, y + w)?
+        path.bar(from, to, y + 2.0 * w, y + 3.0 * w)?
+    } else if stroke.style == .dotted || stroke.style == .dashed {
+        let length = if stroke.style == .dotted { w } else { 3.0 * w }
+        let period = length + (if stroke.style == .dotted { w } else { 2.0 * w })
+        var n = core.max(0.0, core.ceil((from - stroke.origin - length * 0.5) / period))
+        while true {
+            let start = stroke.origin + n * period
+            if start + length * 0.5 >= to { break }
+            // A round dot of one or two pixels would only look faint.
+            if stroke.style == .dotted && w > 2.0 { path.dot(start + w * 0.5, y + w * 0.5, w * 0.5)? }
+            else { path.bar(start, start + length, y, y + w)? }
+            n += 1.0
+        }
+    } else if stroke.style == .wavy {
+        let height = 1.25 * w
+        let turn = 6.283185307179586 / (6.0 * w)
+        let middle = y + w * 0.5 + height
+        let count = core.max(1, Int(core.ceil((to - from) / (w * 0.375))))
+        for side in [-1.0, 1.0] {
+            for n in 0..<(count + 1) {
+                // Down one side and back along the other. The ends are upright, so neighboring parts meet.
+                let along = from + (to - from) * f64(if side < 0.0 { n } else { count - n }) / f64(count)
+                let angle = (along - stroke.origin) * turn
+                let slope = height * turn * math.cos(angle)
+                let across = middle + height * math.sin(angle) + side * w * 0.5 * core.sqrt(1.0 + slope * slope)
+                if side < 0.0 && n == 0 { path.move(along, across)? } else { path.line(along, across)? }
+            }
+        }
+    } else { path.bar(from, to, y, y + w)? }
+    return .ok(core.replace(&path.commands, allocate<PathCommand>(0, core.system_allocator())?))
+}
+func stroke_mask(_ stroke: LineStroke, _ from: f64, _ to: f64, _ vertical: Bool, _ transform: Transform,
+    _ guide: PathGuide? = .none, _ local: Transform = Transform()) -> Result<GlyphMask, ShapeError> {
+    var path = vector_path(transform: transform)?
+    var commands = stroke_path(stroke, from, to, vertical)?
+    if let curve = guide { commands = curve.bend(commands.span(), local, stroke.thickness * 4.0)? }
+    for c in commands.span() {
+        if c.kind == path_move { path.move(c.end[0], c.end[1])? }
+        else if c.kind == path_line { path.line(c.end[0], c.end[1])? }
+        else { path.curve(c.a[0], c.a[1], c.b[0], c.b[1], c.end[0], c.end[1])? }
+    }
+    return path.fill()
+}

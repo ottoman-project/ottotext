@@ -1,0 +1,36 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+func main() -> Int {
+    let a = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: a) else {
+        return 2
+    }
+    if args.count() != 5 && args.count() != 6 {
+        return 2
+    }
+    guard case .ok(let font) = text.validate(args[1].span()),
+        case .ok(let gid) = text.validate(args[2].span()),
+        case .ok(let px) = text.validate(args[3].span()),
+        case .ok(let out) = text.validate(args[4].span()),
+        case .ok(let id) = text.parse_integer<Int>(gid),
+        case .ok(let size) = text.parse_integer<Int>(px),
+        case .ok(let bytes) = io.read_file(font, max_bytes: ottotext.max_font_bytes, allocator: a),
+        case .ok(let loaded) = ottotext.load_face(consume bytes) else { return 1 }
+    var face = loaded
+    if args.count() == 6 {
+        guard case .ok(let v) = text.validate(args[5].span()), case .ok(let axes) = ottotext.parse_variations(v),
+            case .ok(let instance) = loaded.instance(axes.span()) else { return 1 }
+        face = instance
+    }
+    guard
+        case .ok(let mask) = ottotext.rasterize(face, id, size: f64(size)),
+        case .ok(_) = io.write_file(out, mask.coverage.span(), mode: .truncate, allocator: a) else {
+        return 1
+    }
+    io.print_line("[\(mask.left),\(mask.top),\(mask.width),\(mask.height)]")
+    return 0
+}

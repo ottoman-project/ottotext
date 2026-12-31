@@ -1,0 +1,161 @@
+import core
+
+public enum SourcePointKind: core.Equatable {
+    case on_curve
+    // Any number of these in a row, with points on the curve halfway between them.
+    case quadratic
+    // Always two in a row.
+    case cubic
+}
+public struct SourcePoint {
+    public let x: f64
+    public let y: f64
+    public let kind: SourcePointKind
+    public let last: Bool = false
+}
+// Another glyph as a part of this one: x' = xx * x + yx * y + dx.
+public struct SourcePart {
+    public let glyph: Int
+    public let xx: f64
+    public let xy: f64
+    public let yx: f64
+    public let yy: f64
+    public let dx: f64
+    public let dy: f64
+}
+public struct GlyphSource {
+    public let points: core.Array<SourcePoint>
+    public let parts: core.Array<SourcePart>
+}
+public enum OutlineFormat: core.Equatable {
+    case truetype
+    case cff
+    case other
+}
+extension FontFace {
+    public func outline_format() -> OutlineFormat {
+        if self.has_table(tag("glyf")) { return .truetype }
+        return if self.has_table(tag("CFF ")) { .cff } else { .other }
+    }
+    public func is_variable() -> Bool { return self.axis_count_ > 0 }
+    public func is_cid_keyed() -> Result<Bool, ShapeError> {
+        if !self.has_table(tag("CFF ")) { return .ok(false) }
+        return .ok(cff_parts(self.table(tag("CFF "))?)?.cid)
+    }
+    public func contains_table(_ tag: Int) -> Bool { return self.has_table(tag) }
+    public func font_tables() -> Result<core.Array<FontTable>, ShapeError> {
+        var out = allocate<FontTable>(self.tables_.count(), core.system_allocator())?
+        for t in self.tables_.span() { append(&out, FontTable(tag: t.tag, bytes: freeze_copy(self.table(t.tag)?.data)?))? }
+        return freeze(consume out)
+    }
+    // The outline at the default settings of a variable font.
+    public func glyph_source(_ glyph: Int) -> Result<GlyphSource, ShapeError> {
+        if glyph < 0 || glyph >= self.glyph_count() { return .err(failure(.invalid_font, glyph)) }
+        var points = allocate<SourcePoint>(16, core.system_allocator())?
+        var parts = allocate<SourcePart>(0, core.system_allocator())?
+        if self.has_table(tag("glyf")) { self.quadratic_source(glyph, &points, &parts)? }
+        else if self.has_table(tag("CFF ")) || self.has_table(tag("CFF2")) { self.cubic_source(glyph, &points)? }
+        return .ok(GlyphSource(points: freeze(consume points)?, parts: freeze(consume parts)?))
+    }
+    private func quadratic_source(_ glyph: Int, _ out: inout core.Buffer<SourcePoint>, _ parts: inout core.Buffer<SourcePart>) -> Result<(), ShapeError> {
+        let data = self.glyph_header(glyph)?
+        if data.data.count == 0 { return .ok(()) }
+        let contours = data.i16(0)?
+        var points = allocate<TTPoint>(16, core.system_allocator())?
+        if contours >= 0 {
+            simple_points(data, contours, &points)?
+            for p in points.span() { append(&out, SourcePoint(x: p.xy[0], y: p.xy[1], kind: if (p.flags & on_curve) != 0 { .on_curve } else { .quadratic }, last: p.last))? }
+            return .ok(())
+        }
+        // Some parts are placed so that two points meet, which takes the points of all parts before.
+        var p = 10
+        var budget = max_outline_elements
+        var more = true
+        while more {
+            let part = read_component(data, &p)?
+            more = (part.flags & more_components) != 0
+            let base = points.count()
+            _ = tt_points(self, part.glyph, &points, 1, &budget)?
+            for i in base..<points.count() { let q = points[i].xy; points[i].xy = part.right * q[0] + part.up * q[1] }
+            var offset: Point = [f64(part.x), f64(part.y)]
+            if (part.flags & component_xy) == 0 {
+                if part.x >= base || part.y >= points.count() - base { return .err(failure(.invalid_font, p)) }
+                offset = points[part.x].xy - points[base + part.y].xy
+            } else if (part.flags & scaled_component_offset) != 0 { offset = part.right * offset[0] + part.up * offset[1] }
+            for i in base..<points.count() { points[i].xy = points[i].xy + offset }
+            append(&parts, SourcePart(glyph: part.glyph, xx: part.right[0], xy: part.right[1], yx: part.up[0], yy: part.up[1], dx: offset[0], dy: offset[1]))?
+        }
+        return .ok(())
+    }
+    private func cubic_source(_ glyph: Int, _ out: inout core.Buffer<SourcePoint>) -> Result<(), ShapeError> {
+        var path = Outline(edges: allocate<Edge>(0, core.system_allocator())?, tolerance: 0.0, recording: true)
+        cff_outline(self, glyph, &path)?
+        guard let list = core.replace(&path.commands, .none) else { return .ok(()) }
+        var first = 0
+        var start: Point = [0.0, 0.0]
+        for i in 0...list.count() {
+            if i == list.count() || list[i].kind == path_move {
+                // Closing leads back to the first point, which is there already.
+                if out.count() > first {
+                    let end = out[out.count() - 1]
+                    if out.count() - first > 1 && end.kind == .on_curve && end.x == start[0] && end.y == start[1] { out.truncate(count: out.count() - 1) }
+                    let last = out[out.count() - 1]
+                    out[out.count() - 1] = SourcePoint(x: last.x, y: last.y, kind: last.kind, last: true)
+                }
+                if i == list.count() { break }
+                first = out.count()
+                start = list[i].end
+            }
+            let c = list[i]
+            if c.kind == path_curve {
+                append(&out, SourcePoint(x: c.a[0], y: c.a[1], kind: .cubic))?
+                append(&out, SourcePoint(x: c.b[0], y: c.b[1], kind: .cubic))?
+            }
+            append(&out, SourcePoint(x: c.end[0], y: c.end[1], kind: .on_curve))?
+        }
+        return .ok(())
+    }
+    public func variation_sequences() -> Result<core.Array<u8>?, ShapeError> {
+        let r = self.table(tag("cmap"))?
+        for i in 0..<r.u16(2)? {
+            let at = r.u32(8 + i * 8)?
+            if r.u16(at)? == 14 { return .ok(.some(freeze_copy(r.slice(at, r.u32(at + 2)?)?.data)?)) }
+        }
+        return .ok(.none)
+    }
+    public func has_symbol_map() -> Result<Bool, ShapeError> {
+        let r = self.table(tag("cmap"))?
+        let (offset, _) = self.character_table()
+        for i in 0..<r.u16(2)? {
+            if r.u32(8 + i * 8)? == offset && !(r.u16(4 + i * 8)? == 3 && r.u16(6 + i * 8)? == 0) { return .ok(false) }
+        }
+        return .ok(true)
+    }
+    public func code_mappings() -> Result<core.Array<CodeMapping>, ShapeError> {
+        var out = allocate<CodeMapping>(256, core.system_allocator())?
+        let (offset, long) = self.character_table()
+        let data = self.table(tag("cmap"))?
+        if !long {
+            for code in 0..<0xFFFF {
+                let glyph = cmap4(data, offset, code)?
+                if glyph > 0 && glyph < self.glyph_count() { append(&out, CodeMapping(code: code, glyph: glyph))? }
+            }
+            return freeze(consume out)
+        }
+        var after = 0
+        for i in 0..<data.u32(offset + 12)? {
+            let p = offset + 16 + i * 12
+            let first = data.u32(p)?
+            let last = data.u32(p + 4)?
+            let glyph = data.u32(p + 8)?
+            // Sorted groups also keep damaged fonts from listing characters again and again.
+            if first < after || last < first || last > 0x10FFFF { return .err(failure(.invalid_font, p)) }
+            for code in first...last {
+                let number = glyph + code - first
+                if number > 0 && number < self.glyph_count() { append(&out, CodeMapping(code: code, glyph: number))? }
+            }
+            after = last + 1
+        }
+        return freeze(consume out)
+    }
+}

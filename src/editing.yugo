@@ -1,0 +1,168 @@
+import core
+import text
+
+func edge_caret(_ c: Cell, _ left: Bool) -> Caret {
+    let first = left != c.rtl
+    return Caret(
+        offset: if first { c.start } else { c.end },
+        affinity: if first { .downstream } else { .upstream }
+    )
+}
+func line_rect(_ line: Line, _ x: f64) -> Rect {
+    return Rect(x: x, y: line.top, width: 1.0, height: line.bottom - line.top)
+}
+func logical_caret_rect(_ p: borrowing Paragraph, _ caret: Caret) -> Optional<Rect> {
+    var other: Optional<Rect> = .none
+    for line in p.lines.span() {
+        if line.source.start == line.source.end && caret.offset == line.source.start {
+            let rect = line_rect(line, line.inset)
+            if caret.affinity == .downstream {
+                return .some(rect)
+            }
+            other = .some(rect)
+        }
+    }
+    for cell in p.cells.span() {
+        for edge in 0..<2 {
+            let position = edge_caret(cell, edge == 0)
+            if position.offset == caret.offset {
+                let rect = line_rect(
+                    p.lines[cell.line],
+                    if edge == 0 { cell.left } else { cell.right }
+                )
+                if position.affinity == caret.affinity {
+                    return .some(rect)
+                }
+                other = .some(rect)
+            }
+        }
+    }
+    return other
+}
+func physical_rect(_ p: borrowing Paragraph, _ rect: Rect) -> Rect {
+    if p.writing_mode == .horizontal_tb { return rect }
+    let x = if p.writing_mode == .vertical_rl {
+        p.lines[p.lines.count() - 1].bottom - rect.y - rect.height
+    } else { rect.y }
+    return Rect(x: x, y: rect.x, width: rect.height, height: rect.width)
+}
+public func caret_rect(_ p: borrowing Paragraph, _ caret: Caret) -> Rect? {
+    if let r = logical_caret_rect(p, caret) { return .some(physical_rect(p, r)) }
+    return .none
+}
+public func hit_test(_ p: borrowing Paragraph, x: f64, y: f64) -> Caret {
+    if p.writing_mode == .horizontal_tb { return logical_hit_test(p, x, y) }
+    let cross = if p.writing_mode == .vertical_rl { p.lines[p.lines.count() - 1].bottom - x } else { x }
+    return logical_hit_test(p, y, cross)
+}
+func logical_hit_test(_ p: borrowing Paragraph, _ x: f64, _ y: f64) -> Caret {
+    var line = 0
+    while line + 1 < p.lines.count() && y >= (p.lines[line].bottom + p.lines[line + 1].top) * 0.5 {
+        line += 1
+    }
+    return hit_line(p, x, line)
+}
+func hit_line(_ p: borrowing Paragraph, _ x: f64, _ line: Int) -> Caret {
+    var result = Caret(offset: p.lines[line].source.start, affinity: .downstream)
+    var distance = f64.infinity
+    for c in p.cells.span() {
+        if c.line != line {
+            continue
+        }
+        for k in 0..<2 {
+            let d = core.abs(x - (if k == 0 { c.left } else { c.right }))
+            if d < distance {
+                distance = d
+                result = edge_caret(c, k == 0)
+            }
+        }
+    }
+    return result
+}
+public func move_caret(_ p: borrowing Paragraph, _ caret: Caret, right: Bool) -> Caret {
+    guard let here = logical_caret_rect(p, caret) else {
+        return caret
+    }
+    var result = caret
+    var best_y = f64.infinity
+    var best_x = f64.infinity
+    for c in p.cells.span() {
+        let line = p.lines[c.line]
+        for j in 0..<2 {
+            let x = if j == 0 { c.left } else { c.right }
+            let dy = if right { line.top - here.y } else { here.y - line.top }
+            let dx = if right { x - here.x } else { here.x - x }
+            if dy < 0.0 || (dy == 0.0 && dx <= 0.0) {
+                continue
+            }
+            if dy < best_y || (dy == best_y && dx < best_x) {
+                best_y = dy
+                best_x = dx
+                result = edge_caret(c, j == 0)
+            }
+        }
+    }
+    let last = p.lines[p.lines.count() - 1]
+    if right && best_y == f64.infinity && last.source.start == last.source.end {
+        return Caret(offset: last.source.start, affinity: .downstream)
+    }
+    return result
+}
+public enum CaretMovement: core.Equatable {
+    case left
+    case right
+    case up
+    case down
+}
+public func move_caret_visually(_ p: borrowing Paragraph, _ caret: Caret, movement: CaretMovement) -> Caret {
+    let vertical = p.writing_mode != .horizontal_tb
+    let along = movement == .up || movement == .down
+    if along == vertical {
+        return move_caret(p, caret, right: movement == .right || movement == .down)
+    }
+    guard let here = logical_caret_rect(p, caret) else { return caret }
+    var line = 0
+    while line + 1 < p.lines.count() && p.lines[line].top < here.y { line += 1 }
+    let forward = if vertical { (movement == .right) == (p.writing_mode == .vertical_lr) } else { movement == .down }
+    let next = line + (if forward { 1 } else { -1 })
+    if next < 0 || next >= p.lines.count() { return caret }
+    return hit_line(p, here.x, next)
+}
+public func selection_rects(_ p: borrowing Paragraph, _ range: text.ByteRange)
+    -> Result<core.Array<Rect>, ShapeError> {
+    var rects = allocate<Rect>(p.lines.count(), core.system_allocator())?
+    if range.start < 0 || range.end < range.start || range.end > p.lines[p.lines.count() -
+            1].source.end {
+        return .err(failure(.unsupported_run, range.start))
+    }
+    var active = false
+    var last_line = -1
+    for c in p.cells.span() {
+        if range.start == range.end || c.end <= range.start || c.start >= range.end {
+            active = false
+            continue
+        }
+        let line = p.lines[c.line]
+        if active && last_line == c.line {
+            let i = rects.count() - 1
+            let r = rects[i]
+            rects[i] = Rect(x: r.x, y: r.y, width: c.right - r.x, height: r.height)
+        } else {
+            append(
+                &rects,
+                Rect(
+                    x: c.left,
+                    y: line.top,
+                    width: c.right - c.left,
+                    height: line.bottom - line.top
+                )
+            )?
+        }
+        active = true
+        last_line = c.line
+    }
+    if p.writing_mode != .horizontal_tb {
+        for i in 0..<rects.count() { rects[i] = physical_rect(p, rects[i]) }
+    }
+    return freeze(consume rects)
+}

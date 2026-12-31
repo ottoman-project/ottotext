@@ -1,0 +1,260 @@
+import core
+
+const min_indexed_context_subtables: Int = 12
+// One preparation unit per subtable, coverage record and emitted range.
+// At eight bytes per range this caps the plan's range payload at 256 KiB.
+const max_context_index_units: Int = 32 * 1024
+
+struct IndexedContext {
+    let key: Int
+    // Direction of the first neighbor inspected by every subtable, or zero
+    // when the rules disagree or can succeed on the current glyph alone.
+    let first_neighbor: Int = 0
+    // Each u64 sorts by glyph ID, first subtable, then exclusive end. All
+    // three fit in uint16 because OpenType stores glyph and subtable counts
+    // in that width. Within each glyph, ranges are disjoint and in file order.
+    let ranges: core.Array<u64>
+}
+
+func context_lookup_key(_ offset: Int, _ positioning: Bool) -> Int {
+    return offset * 2 + (if positioning { 1 } else { 0 })
+}
+
+// Check the entire Coverage before relying on it for dispatch. A malformed
+// or unsorted nested Coverage is left to the ordinary matcher, which reads it
+// only if shaping reaches that subtable.
+func append_context_range(
+    _ data: Reader,
+    _ cover: Int,
+    _ first_sub: Int,
+    _ end_sub: Int,
+    _ ranges: inout core.Buffer<u64>,
+    _ remaining: inout Int
+) -> Result<Bool, ShapeError> {
+    if cover == 0 || !data.contains(cover, 4) {
+        return .ok(false)
+    }
+    let format = data.u16(cover)?
+    if format != 1 && format != 2 {
+        return .ok(false)
+    }
+    let records = data.u16(cover + 2)?
+    let stride = if format == 1 { 2 } else { 6 }
+    if records > remaining || !data.contains(cover + 4, records * stride) {
+        return .ok(false)
+    }
+    remaining -= records
+    var previous = -1
+    let interval = (u64(first_sub) << 16) | u64(end_sub)
+    for i in 0..<records {
+        let p = cover + 4 + i * stride
+        let first = data.u16(p)?
+        let last = if format == 1 { first } else { data.u16(p + 2)? }
+        if first <= previous || first > last || last - first + 1 > remaining {
+            return .ok(false)
+        }
+        previous = last
+        remaining -= last - first + 1
+        for glyph in first..<(last + 1) {
+            append(&ranges, (u64(glyph) << 32) | interval)?
+        }
+    }
+    return .ok(true)
+}
+
+func compile_context_index(
+    _ data: Reader,
+    _ entry: Lookup,
+    _ positioning: Bool,
+    _ remaining: inout Int,
+    _ allocator: borrowing Allocator
+) -> Result<IndexedContext?, ShapeError> {
+    if entry.count > remaining {
+        return .ok(.none)
+    }
+    remaining -= entry.count
+    let context_kind = if positioning { 7 } else { 5 }
+    var ranges = allocate<u64>(0, allocator)?
+    var cover = -1
+    var start = 0
+    var first_neighbor = 0
+    for i in 0..<entry.count {
+        var p = entry.offset + data.u16(entry.offset + 6 + i * 2)?
+        var kind = entry.kind
+        if kind == context_kind + 2 {
+            kind = data.u16(p + 2)?
+            p += data.u32(p + 4)?
+        }
+        if (kind != context_kind && kind != context_kind + 1) || data.u16(p)? != 3 {
+            return .ok(.none)
+        }
+        let chained = kind != context_kind
+        let back = if chained { data.u16(p + 2)? } else { 0 }
+        let input = data.u16(if chained { p + 4 + 2 * back } else { p + 2 })?
+        let field = p + 6 + 2 * back
+        var direction = 0
+        if back > 0 {
+            direction = -1
+        } else if input > 1 || (chained && input == 1 && data.u16(field + 2)? > 0) {
+            direction = 1
+        }
+        if i == 0 {
+            first_neighbor = direction
+        } else if direction != first_neighbor {
+            first_neighbor = 0
+        }
+        let relative = data.u16(field)?
+        if relative == 0 {
+            return .ok(.none)
+        }
+        let next = p + relative
+        if next != cover {
+            if i > 0 && !append_context_range(data, cover, start, i, &ranges, &remaining)? {
+                return .ok(.none)
+            }
+            cover = next
+            start = i
+        }
+    }
+    if !append_context_range(data, cover, start, entry.count, &ranges, &remaining)? {
+        return .ok(.none)
+    }
+    var ascending = { [] (a: borrowing u64, b: borrowing u64) -> Bool in return a < b }
+    core.sort(ranges.mutable_span(), &ascending)
+    return .ok(
+        .some(
+            IndexedContext(
+                key: context_lookup_key(entry.offset, positioning),
+                first_neighbor: first_neighbor,
+                ranges: freeze(consume ranges)?
+            )
+        )
+    )
+}
+
+func prepare_context_index(_ face: borrowing FontFace, _ keys: inout core.Buffer<Int>)
+    -> Result<Optional<core.Array<IndexedContext>>, ShapeError> {
+    if keys.count() == 0 {
+        return .ok(.none)
+    }
+    var ascending = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(keys.mutable_span(), &ascending)
+    var contexts = allocate<IndexedContext>(0, keys.allocator())?
+    var previous = -1
+    var remaining = max_context_index_units
+    for key in keys.span() {
+        if previous == key {
+            continue
+        }
+        previous = key
+        let positioning = (key & 1) != 0
+        let data = face.table(if positioning { tag("GPOS") } else { tag("GSUB") })?
+        if let index = compile_context_index(
+            data,
+            lookup_at(data, key / 2)?,
+            positioning,
+            &remaining,
+            keys.allocator()
+        )? {
+            append(&contexts, index)?
+        }
+    }
+    if contexts.count() == 0 {
+        return .ok(.none)
+    }
+    return .ok(.some(freeze(consume contexts)?))
+}
+
+// Skipped subtables would each spend one unit before missing the first glyph.
+func skip_context_subtables(_ buffer: inout ShapeBuffer, _ count: Int) -> Result<(), ShapeError> {
+    if count > buffer.work {
+        buffer.work = 0
+        return .err(failure(.limit, 0))
+    }
+    buffer.work -= count
+    return .ok(())
+}
+
+func indexed_context_at(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ entry: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int
+) -> Result<Applied?, ShapeError> {
+    guard let contexts = buffer.contexts else {
+        return .ok(.none)
+    }
+    let key = context_lookup_key(entry.offset, buffer.positioning)
+    var low = 0
+    var high = contexts.count()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if contexts[mid].key < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == contexts.count() || contexts[low].key != key {
+        return .ok(.none)
+    }
+    let direction = contexts[low].first_neighbor
+    if (direction < 0 && at == 0) || (direction > 0 && at + 1 == buffer.slots.count()) {
+        // next_slot reaches the edge before visiting or charging any glyph.
+        skip_context_subtables(&buffer, entry.count)?
+        return .ok(.some(no_match(at)))
+    }
+    let ranges = contexts[low].ranges.span()
+    let glyph = u64(buffer.slots[at].glyph)
+    low = 0
+    high = ranges.count
+    while low < high {
+        let mid = low + (high - low) / 2
+        if (ranges[mid] >> 32) < glyph {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let context_kind = if buffer.positioning { 7 } else { 5 }
+    let extended = entry.kind == context_kind + 2
+    // ExtensionSubst consumes a recursion level. ExtensionPos unwraps at the
+    // current level, just as it does in position_at.
+    let inner_depth = depth + (if extended && !buffer.positioning { 1 } else { 0 })
+    var next = 0
+    while low < ranges.count && (ranges[low] >> 32) == glyph {
+        let interval = ranges[low]
+        let start = Int((interval >> 16) & 0xffff)
+        let end = Int(interval & 0xffff)
+        skip_context_subtables(&buffer, start - next)?
+        for i in start..<end {
+            spend(&buffer, 1)?
+            var p = entry.offset + data.u16(entry.offset + 6 + i * 2)?
+            var kind = entry.kind
+            if extended {
+                kind = data.u16(p + 2)?
+                p += data.u32(p + 4)?
+            }
+            let result = gsub_context3(
+                face,
+                data,
+                p,
+                kind == context_kind + 1,
+                entry,
+                &buffer,
+                at,
+                inner_depth,
+                first_covered: true
+            )?
+            if result.matched {
+                return .ok(.some(result))
+            }
+        }
+        next = end
+        low += 1
+    }
+    skip_context_subtables(&buffer, entry.count - next)?
+    return .ok(.some(no_match(at)))
+}

@@ -1,0 +1,182 @@
+import core
+import test
+
+@test
+func class_rule_candidates_preserve_priority_and_each_work_limit() {
+    compare_rule_work(2)
+}
+
+@test
+func glyph_rule_candidates_preserve_priority_and_each_work_limit() {
+    compare_rule_work(1)
+}
+
+func compare_rule_work(_ format: Int) {
+    // Format 1 compares glyph IDs. Format 2 maps glyph 1 to class zero
+    // and glyph 2 to class two. Both lookups skip mark glyph 3.
+    let coverage = if format == 2 { 10 } else { 8 }
+    let classes = coverage + 6
+    let set = classes + 12
+    let count = min_indexed_neighbor_rules
+    var words = core.buffer<Int>(capacity: 32)
+    words.append(format)
+    words.append(coverage)
+    if format == 2 {
+        words.append(classes)
+    }
+    for word in [1, set, 1, 1, 1, 1, 1, 3, 0, 2, 1, count] {
+        words.append(word)
+    }
+    let miss = 2 + count * 2
+    let partial = miss + 6
+    let winner = partial + 8
+    for i in 0..<count {
+        words.append(if i == 2 { partial } else if i == count - 2 { winner } else { miss })
+    }
+    // Candidate value two has a deeper mismatch before the winning rule.
+    // Every other rule aliases the same first-neighbor mismatch.
+    for word in [2, 0, 4, 3, 0, 2, 2, 2, 0, 2] {
+        words.append(word)
+    }
+    var bytes = core.buffer<u8>(capacity: words.count() * 2)
+    for word in words.span() {
+        bytes.append(u8(word >> 8))
+        bytes.append(u8(word & 255))
+    }
+    let data = Reader(data: bytes.span(), memo: nil)
+    let face = edirne_face()
+    let lookup = Lookup(offset: 0, kind: 5, flags: 8, filter: 0, count: 1)
+    let key = rule_set_key(set, false, false)
+    var states = core.buffer<Int>(capacity: 0)
+    var checks = PlanChecks(
+        budget: ShapeBuffer(slots: core.buffer<Slot>(capacity: 0)),
+        rule_sets: core.buffer<IndexedRuleSet>(capacity: 1),
+        context_keys: core.buffer<Int>(capacity: 0),
+        preparation: .classes,
+        remaining_sets: 1,
+        remaining_rules: count
+    )
+    let _ = test.expect_ok(check_rules(data, 0, format, false, &states, &checks, 0))
+    if format == 1 {
+        // The long one-shot path can index classes but spends no admission
+        // budget on raw glyph rules. A reusable plan admits the same set.
+        test.expect_equal(checks.rule_sets.count(), 0)
+        test.expect_equal(checks.remaining_rules, count)
+        test.expect_equal(checks.remaining_sets, 1)
+        checks.preparation = .glyphs_and_classes
+        let _ = test.expect_ok(check_rules(data, 0, format, false, &states, &checks, 0))
+    }
+    test.expect_equal(checks.rule_sets.count(), 1)
+    test.expect_equal(checks.remaining_sets, 0)
+    test.expect_equal(checks.remaining_rules, 0)
+    let compiled = test.expect_ok(
+        compile_rule_set(data, checks.rule_sets[0], bytes.allocator())
+    )
+    test.expect_equal(compiled.key, key)
+    test.expect_equal(compiled.headers.count(), count)
+    test.expect_equal(test.expect_some(compiled.by_neighbor).postings.count(), count)
+    // Active sets are still validated when directory admission is exhausted.
+    checks.remaining_rules = count
+    let _ = test.expect_ok(check_rules(data, 0, format, false, &states, &checks, 0))
+    test.expect_equal(checks.rule_sets.count(), 1)
+    test.expect_equal(checks.remaining_rules, count)
+    var sets = core.buffer<IndexedRuleSet>(capacity: 2)
+    sets.append(compiled)
+    let pos_key = rule_set_key(set, false, true)
+    sets.append(IndexedRuleSet(key: pos_key, headers: compiled.headers))
+    let index = test.expect_ok(freeze(consume sets))
+    // The same byte offset in GSUB and GPOS shares a cache slot. The missing
+    // chained interpretation must also search using the complete key.
+    var probe = ShapeBuffer(slots: core.buffer<Slot>(capacity: 0))
+    test.expect_equal(indexed_rule_set(index.span(), pos_key, &probe), 1)
+    test.expect_equal(indexed_rule_set(index.span(), key, &probe), 0)
+    test.expect_equal(
+        indexed_rule_set(index.span(), rule_set_key(set, true, false), &probe),
+        -1
+    )
+    test.expect_equal(indexed_rule_set(index.span(), pos_key, &probe), 1)
+    for next_glyph in [2, 1, -1] {
+        let hit = next_glyph == 2
+        let cost = if hit {
+            (count - 1) * 3 + 1
+        } else if next_glyph < 0 { count * 2 } else { count * 3 }
+        for budget in 0..<(cost + 2) {
+            var plain = ShapeBuffer(slots: core.buffer<Slot>(capacity: 4), work: budget)
+            var indexed = ShapeBuffer(
+                slots: core.buffer<Slot>(capacity: 4),
+                work: budget,
+                rule_sets: .some(PreparedRuleSets(sets: index, includes_glyphs: format == 1))
+            )
+            for id in [1, 3, next_glyph, 1] {
+                if id < 0 {
+                    break
+                }
+                plain.slots.append(Slot(glyph: id))
+                indexed.slots.append(Slot(glyph: id))
+            }
+            let reference = context_rules(face, data, 0, lookup, &plain, 0, 0, false, format)
+            let actual = context_rules(face, data, 0, lookup, &indexed, 0, 0, false, format)
+            test.expect_equal(indexed.work, plain.work)
+            if budget < cost {
+                test.expect_equal(test.expect_err(actual), test.expect_err(reference))
+            } else {
+                let expected = test.expect_ok(reference)
+                let got = test.expect_ok(actual)
+                test.expect_equal(got.matched, hit)
+                test.expect_equal(got.next, expected.next)
+                test.expect_equal(indexed.work, budget - cost)
+            }
+        }
+    }
+}
+
+@test
+func chained_rule_header_preserves_word_counts_and_error_offsets() {
+    // The uint16 record count can exceed the byte-sized context limit. A
+    // nonzero relative offset also exercises addressing from the set base.
+    let back = max_context_glyphs
+    let extra = max_context_glyphs - 1
+    let ahead = max_context_glyphs
+    let records = Int(u8.max_value) + 1
+    let relative = 6
+    var bytes = core.buffer<u8>(capacity: relative + 2 * (back + extra + ahead + 4))
+    for _ in 0..<relative {
+        bytes.append(0)
+    }
+    let lengths = [back, extra, ahead]
+    for section in 0..<3 {
+        let words = lengths[section]
+        bytes.append(0)
+        // The input count includes the covered glyph.
+        bytes.append(u8(if section == 1 { words + 1 } else { words }))
+        for _ in 0..<words {
+            bytes.append(0)
+            bytes.append(0)
+        }
+    }
+    bytes.append(u8(records >> 8))
+    bytes.append(u8(records & 255))
+    let end = bytes.count()
+    let header = test.expect_ok(
+        rule_header(Reader(data: bytes.span(), memo: nil), 0, relative, true)
+    )
+    test.expect_equal(Int(header.back), back)
+    test.expect_equal(Int(header.extra_input), extra)
+    test.expect_equal(Int(header.ahead), ahead)
+    test.expect_equal(Int(header.records), records)
+    test.expect_equal(header.records_at(0, true), end)
+    bytes.truncate(count: end - 1)
+    test.expect_equal(
+        test.expect_err(
+            rule_header(Reader(data: bytes.span(), memo: nil), 0, relative, true)
+        ),
+        failure(.invalid_font, end - 2)
+    )
+    bytes[relative + 1] = u8(max_context_glyphs + 1)
+    test.expect_equal(
+        test.expect_err(
+            rule_header(Reader(data: bytes.span(), memo: nil), 0, relative, true)
+        ),
+        failure(.limit, relative)
+    )
+}

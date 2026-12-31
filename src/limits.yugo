@@ -1,0 +1,21 @@
+public const max_font_bytes: Int = 256 * 1024 * 1024
+const max_collection_faces: Int = 4096
+const max_sfnt_tables: Int = 256
+
+const max_shape_operations: Int = 10_000_000
+const max_run_bytes: Int = 64 * 1024
+// Text in one layout. Longer runs inside it are measured in parts.
+public const max_text_bytes: Int = 1024 * 1024
+const max_output_glyphs: Int = 256 * 1024
+const max_substitution_glyphs: Int = 256
+const max_cluster_scalars: Int = 256
+const max_lookup_depth: Int = 32
+
+// The normalized buffer may expand a UTF-8 run during canonical decomposition.
+const max_normalized_bytes: Int = 4 * max_run_bytes
+const max_attachment_depth: Int = 256
+const min_units_per_em: Int = 16
+const max_units_per_em: Int = 1 << 14
+const sfnt_head_magic: Int = 0x5F0F3CF5
+
+const max_context_glyphs: Int = 64

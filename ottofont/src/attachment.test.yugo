@@ -1,0 +1,28 @@
+import core
+import test
+import text
+
+func split(_ name: StaticString) -> (StaticString, Bool, Int) {
+    guard let n = anchor_name(named(name)) else { return ("none", false, 0) }
+    let known: [StaticString; 5] = ["top", "a1", "top_100", "", "top_0"]
+    for k in known { if same(n.stem.view(), k) { return (k, n.mark, n.part) } }
+    return ("other", n.mark, n.part)
+}
+@test
+func anchor_names_say_what_they_are_for() {
+    let cases: [(StaticString, StaticString, Bool, Int); 9] = [("top", "top", false, 0), ("_top", "top", true, 0), ("top_2", "top", false, 2), ("a1", "a1", false, 0),
+        ("_3", "", false, 3), ("top_100", "top_100", false, 0), ("top_0", "top_0", false, 0), ("_", "none", false, 0), ("", "none", false, 0)]
+    for c in cases {
+        let got = split(c.0)
+        assert(text.equal(text.literal(got.0), text.literal(c.1)) && got.1 == c.2 && got.2 == c.3)
+    }
+}
+@test
+func joining_anchors_have_names_of_their_own() {
+    let cases: [(StaticString, StaticString, Bool, Bool); 6] = [("entry", "", true, true), ("exit", "", true, false), ("exit.alt", ".alt", true, false),
+        ("entry.RTL", ".RTL", true, true), ("entrymark", "", false, false), ("_exit", "", false, false)]
+    for c in cases {
+        guard let got = cursive_name(named(c.0)) else { assert(!c.2); continue }
+        assert(c.2 && same(got.0.view(), c.1) && got.1 == c.3)
+    }
+}

@@ -1,0 +1,115 @@
+import core
+
+func arabic_rules(_ script: Script) -> Bool { return script == .arabic || script == .syriac }
+
+// Syriac joins as Arabic does, but alaph also changes after letters that do not join, and most
+// of all after dalath and rish. Columns: does not join, joins ahead, joins behind, joins both
+// ways, alaph, dalath or rish. Each entry holds the form of the letter before, the form of this
+// letter and the next row. Forms are 1 isol, 2 fina, 3 medi, 4 init, 5 fin2, 6 fin3 and 7 med2.
+func syriac_row(_ row: Int) -> StaticString {
+    switch row {
+        case 0: return "000 012 011 012 011 016"
+        case 1: return "000 012 011 012 055 016"
+        case 2: return "000 012 421 423 424 426"
+        case 3: return "000 012 321 323 324 326"
+        case 4: return "000 012 711 712 755 716"
+        case 5: return "000 012 111 112 155 116"
+        default: return "000 012 011 012 065 016"
+    }
+}
+
+func assign_syriac_joining(_ buffer: inout ShapeBuffer) {
+    var previous = -1
+    var row = 0
+    for i in 0..<buffer.slots.count() {
+        let code = buffer.slots[i].scalar
+        let kind = properties(code).joining
+        if kind == 5 { continue }
+        let column = if code == 0x710 { 4 } else if code == 0x715 || code == 0x716 || code == 0x72a || code == 0x72f { 5 }
+            else if kind == 1 { 2 } else if kind == 2 { 1 } else if kind != 0 { 3 } else { 0 }
+        let cells = core.string_bytes(syriac_row(row))
+        let entry = column * 4
+        let before = Int(cells[entry]) - 48
+        if before != 0 && previous >= 0 { buffer.slots[previous].form = before }
+        buffer.slots[i].form = Int(cells[entry + 1]) - 48
+        row = Int(cells[entry + 2]) - 48
+        previous = i
+    }
+}
+
+// The stch feature takes a sign apart into fixed pieces with repeating ones between them.
+const stretch_fixed: u8 = 1
+const stretch_repeats: u8 = 2
+const max_stretch_glyphs: Int = 256
+
+func stretched_word(_ s: Slot) -> Bool {
+    if s.hidden { return true }
+    let props = properties(s.scalar)
+    let line = scalar_props(s.scalar).line
+    return (props.flags & 1) != 0 || (props.joining > 0 && props.joining < 5) || s.scalar == 0x621 || line == lb_nu
+}
+
+// Repeat those pieces until the sign, such as the Syriac abbreviation line, covers the word after it.
+func stretch_signs(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    var stretches = false
+    for s in buffer.slots.span() { if s.stretch != 0 { stretches = true; break } }
+    if !stretches { return .ok(()) }
+    let count = buffer.slots.count()
+    spend(&buffer, count)?
+    var out = allocate<Slot>(count, buffer.slots.allocator())?
+    var i = 0
+    while i < count {
+        if buffer.slots[i].stretch == 0 {
+            append(&out, buffer.slots[i])?
+            i += 1
+            continue
+        }
+        let first = i
+        var fixed = 0
+        var repeating = 0
+        var repeated = 0
+        while i < count && buffer.slots[i].stretch != 0 {
+            let width = face.advance(buffer.slots[i].glyph)?
+            if buffer.slots[i].stretch == stretch_fixed { fixed += width }
+            else { repeating += width; repeated += 1 }
+            i += 1
+        }
+        var total = 0
+        var word = i
+        while word < count && buffer.slots[word].stretch == 0 && stretched_word(buffer.slots[word]) {
+            total += buffer.slots[word].advance
+            word += 1
+        }
+        spend(&buffer, word - i)?
+        var remaining = total - fixed
+        var copies = if remaining > repeating && repeating > 0 { remaining / repeating - 1 } else { 0 }
+        var overlap = 0
+        if remaining - repeating * (copies + 1) > 0 && repeated > 0 {
+            copies += 1
+            let excess = (copies + 1) * repeating - remaining
+            if excess > 0 {
+                // One more piece fits when all of them overlap a little.
+                overlap = excess / (copies * repeated)
+                remaining = 0
+            }
+        }
+        if repeated > 0 { copies = core.min(copies, core.max(0, (max_stretch_glyphs - (i - first)) / repeated)) }
+        spend(&buffer, copies * repeated)?
+        if out.count() + (count - first) + copies * repeated > max_output_glyphs { return .err(failure(.limit, buffer.slots[first].start)) }
+        var x = remaining / 2
+        for k in first..<i {
+            var piece = buffer.slots[k]
+            let width = face.advance(piece.glyph)?
+            piece.advance = 0
+            for n in 0..<(if piece.stretch == stretch_repeats { copies + 1 } else { 1 }) {
+                let step = width - (if n > 0 { overlap } else { 0 })
+                if buffer.rtl { x -= step }
+                piece.dx = x
+                append(&out, piece)?
+                if !buffer.rtl { x += step }
+            }
+        }
+    }
+    core.swap(&buffer.slots, &out)
+    return .ok(())
+}

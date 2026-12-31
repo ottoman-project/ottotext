@@ -1,0 +1,56 @@
+import core
+
+public enum ErrorKind: core.Equatable, core.Format {
+    case allocation
+    case invalid_font
+    case unsupported_font
+    case unsupported_lookup
+    case unsupported_run
+    case limit
+}
+
+public struct ShapeError: core.Equatable, core.Format {
+    public let kind: ErrorKind
+    public let offset: Int
+}
+
+func failure(_ kind: ErrorKind, _ offset: Int) -> ShapeError {
+    return ShapeError(kind: kind, offset: offset)
+}
+
+func allocate<T>(_ capacity: Int, _ allocator: borrowing Allocator) -> Result<core.Buffer<T>,
+    ShapeError> {
+    switch core.try_buffer<T>(capacity: capacity, allocator: allocator) {
+        case .some(let buffer):
+            return .ok(consume buffer)
+        case .none:
+            return .err(failure(.allocation, 0))
+    }
+}
+
+func append<T>(_ buffer: inout core.Buffer<T>, _ value: T) -> Result<(), ShapeError> {
+    switch buffer.try_append(consume value) {
+        case .ok(_):
+            return .ok(())
+        case .err(let original):
+            drop(original)
+            return .err(failure(.allocation, 0))
+    }
+}
+
+func freeze<T>(_ buffer: core.Buffer<T>) -> Result<core.Array<T>, ShapeError> {
+    switch core.try_freeze<T>(consume buffer) {
+        case .ok(let array):
+            return .ok(consume array)
+        case .err(let original):
+            drop(original)
+            return .err(failure(.allocation, 0))
+    }
+}
+
+func freeze_copy<T: Copyable>(_ input: ReadSpan<T>) -> Result<core.Array<T>, ShapeError> {
+    guard let copy = core.try_copy_span_to_buffer(input, allocator: core.system_allocator()) else {
+        return .err(failure(.allocation, 0))
+    }
+    return freeze(consume copy)
+}

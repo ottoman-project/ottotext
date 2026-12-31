@@ -1,0 +1,31 @@
+import core
+import test
+import text
+
+@test
+func glyph_origins_follow_runs_and_name_their_bytes() {
+    let fonts = [naskh_test_face()]
+    let none = core.buffer<StyleSpan>(capacity: 0)
+    let source = text.literal("ab سلام\ncd efgh ijkl")
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl] {
+        let p = test.expect_ok(layout_paragraph(source, fonts: core.read_span(fonts), styles: none.span(),
+            inline_extent: 90.0, writing_mode: mode, size: 20.0, max_lines: 2))
+        let list = test.expect_ok(p.glyph_origins())
+        var at = 0
+        var generated = 0
+        for run in p.runs.span() {
+            let first = run.shape.glyphs[0]
+            if first.x_offset == 0 && first.y_offset == 0 {
+                assert(core.abs(list[at].x - run.x) < 0.001 && core.abs(list[at].y - run.y) < 0.001)
+            }
+            for g in run.shape.glyphs.span() {
+                test.expect_equal(list[at].glyph, g.id)
+                if list[at].source.start == list[at].source.end { generated += 1 }
+                assert(list[at].source.end <= text.byte_count(source))
+                at += 1
+            }
+        }
+        test.expect_equal(at, list.count())
+        assert(generated >= 1 && generated <= 3)
+    }
+}

@@ -1,0 +1,267 @@
+import core
+import raw
+import text
+
+public enum Script: core.Equatable, core.Format {
+    case arabic
+    case latin
+    case cyrillic
+    case han
+    case kana
+    case hangul
+    case devanagari
+    case hebrew
+    case thai
+    case bengali
+    case tamil
+    case gujarati
+    case gurmukhi
+    case telugu
+    case kannada
+    case malayalam
+    case khmer
+    case myanmar
+    case lao
+    case odia
+    case syriac
+    case thaana
+    case universal(Int)
+}
+func right_to_left(_ script: Script) -> Bool {
+    let i = universal_index(script)
+    return script == .arabic || script == .hebrew || script == .syriac || script == .thaana || (i >= 0 && (core.static_bytes(universal_flags())[i] & 2) != 0)
+}
+public enum Direction: core.Equatable, core.Format {
+    case rtl
+    case ltr
+    case ttb
+}
+public enum ShapingMode: core.Equatable, core.Format {
+    case cpu
+    case gpu
+}
+public enum ShapingBackend: core.Equatable, core.Format {
+    case cpu
+    case metal
+    case gpu
+}
+public struct ShapeOptions {
+    public var shaping: ShapingMode = .cpu
+    public var script: Script = .arabic
+    public var direction: Direction = .rtl
+    public var language_tag: Int = 0
+    public var itemized: Bool = false
+    public var standard_ligatures: Bool = true
+    public var sideways: Bool = false
+}
+public struct Glyph: core.Equatable, core.Format {
+    public let id: Int
+    public let cluster: text.ByteRange
+    public var x_advance: Int
+    public var y_advance: Int
+    public var x_offset: Int
+    public var y_offset: Int
+    public let missing: Bool
+    public let tatweel_before: Bool = false
+}
+public struct ShapedRun {
+    public let backend: ShapingBackend = .cpu
+    public let face: FontFace
+    public let glyphs: core.Array<Glyph>
+    public let advance: Int
+}
+
+struct Slot {
+    var tatweel: Bool = false
+    var feature_source: Int = 0
+    var fraction: Int = 0
+    var glyph: Int = 0
+    var scalar: Int = 0
+    var start: Int = 0
+    var end: Int = 0
+    var form: Int = 0
+    var ligature: Int = 0
+    var component: Int = 0
+    var components: Int = 1
+    // This glyph is itself a ligature, not a mark over one part of a ligature.
+    var fused: Bool = false
+    // The font took this glyph apart after its last ligature.
+    var parted: Bool = false
+    var advance: Int = 0
+    var dx: Int = 0
+    var dy: Int = 0
+    var parent: Int = -1
+    var attachment: Int = 0
+    var hidden: Bool = false
+    var missing: Bool = false
+    // Marks take no room, whatever advance GPOS gives them.
+    var weightless: Bool = false
+    // The original scalar category follows its slot through substitutions.
+    var indic_category: u8 = 0
+    var indic_position: u8 = 0
+    var mirror: Bool = false
+    var changed: Bool = false
+    var trailing: Bool = false
+    var joined: u8 = 0
+    var stretch: u8 = 0
+}
+struct ShapeBuffer {
+    var track_joins: Bool = false
+    var aliases: core.Array<FeatureDefault>? = .none
+    var controlled: Bool = false
+    var has_fraction_slash: Bool = false
+    var active_feature: Int = 0
+    // The mark and mkmk features stop at a zero width joiner. Others look past it.
+    var stops_at_joiner: Bool = false
+    var feature_default: Int = 1
+    var alternate: Int = 1
+    var feature_offset: Int = 0
+    var settings: core.Array<FeatureSetting>? = .none
+    var slots: core.Buffer<Slot>
+    // Apple's rules shape the text. They give each mark its width themselves, except in the simplest scripts.
+    var apple: Bool = false
+    var bare_marks: Bool = false
+    var wide_marks: Bool = false
+    var script_tag: Int = 0x61726162 // OpenType 'arab'
+    var indic: Bool = false
+    // Marks lose their advance before positioning rather than after it.
+    var early_marks: Bool = false
+    // Within a syllable, a zero width non-joiner keeps neighbors apart in context rules.
+    var manual_joiners: Bool = false
+    // Matching sequences can hold a zero width joiner that is not part of them. Emoji ligatures name theirs.
+    var loose_joiners: Bool = false
+    // Context rules look past joiners that they do not mention.
+    var transparent: Bool = false
+    var indic_mask: Int = 0
+    var indic_following_cluster: Int = -1
+    var positioning: Bool = false
+    var strict_arabic: Bool = true
+    var vertical: Bool = false
+    var rtl: Bool = true
+    var work: Int = max_shape_operations
+    var next_ligature: Int = 1
+    var sub_index: Optional<core.Array<u64>> = .none
+    var rule_sets: PreparedRuleSets? = .none
+    var recent_sets: [u16; rule_set_cache_slots] = [0; rule_set_cache_slots]
+    var contexts: Optional<core.Array<IndexedContext>> = .none
+    var present: u64 = 0
+}
+
+func spend(_ buffer: inout ShapeBuffer, _ amount: Int) -> Result<(), ShapeError> {
+    if amount < 0 || amount > buffer.work {
+        return .err(failure(.limit, 0))
+    }
+    buffer.work -= amount
+    return .ok(())
+}
+
+// Both ranges are inside the initialized span and may overlap. An owning
+// field added to Slot would make this byte move fail its element constraint.
+func move_within<T: BitwiseCopyable>(
+    _ slots: WriteSpan<T>, from source: Int,
+    to destination: Int,
+    count: Int
+) {
+    assert(count >= 0 && source >= 0 && source <= slots.count - count)
+    assert(destination >= 0 && destination <= slots.count - count)
+    if count > 0 {
+        unsafe {
+            let bytes = raw.cast_const<T, u8>(raw.as_const<T>(&slots[source]))
+            let target = raw.cast<T, u8>(&slots[destination])
+            raw.move_bytes(target, from: bytes, count: count * raw.stride_of<T>())
+        }
+    }
+}
+
+// Charge an expansion at its position in the logical run. Streaming and
+// in-place lookups must enforce the same output length and work budget.
+func charge_expansion(_ buffer: inout ShapeBuffer, _ count: Int, _ at: Int, _ extra: Int)
+    -> Result<(), ShapeError> {
+    if extra > max_output_glyphs - count {
+        return .err(failure(.limit, at + 1 + max_output_glyphs - count))
+    }
+    return spend(&buffer, extra * (count - at))
+}
+
+func reserve_expansion(_ slots: inout core.Buffer<Slot>, _ count: Int, _ extra: Int) -> Result<(),
+    ShapeError> {
+    let needed = count + extra
+    if needed > slots.capacity() {
+        let capacity = core.min(max_output_glyphs, core.max(needed, count * 2))
+        if !slots.try_reserve(capacity: capacity) {
+            return .err(failure(.allocation, 0))
+        }
+    }
+    return .ok(())
+}
+
+func expand_slots(_ buffer: inout ShapeBuffer, _ at: Int, _ extra: Int, _ original: Slot)
+    -> Result<(), ShapeError> {
+    let count = buffer.slots.count()
+    charge_expansion(&buffer, count, at, extra)?
+    reserve_expansion(&buffer.slots, count, extra)?
+    for _ in 0..<extra {
+        buffer.slots.append(original)
+    }
+    let tail = at + 1
+    move_within<Slot>(
+        buffer.slots.mutable_span(), from: tail,
+        to: tail + extra,
+        count: count - tail
+    )
+    return .ok(())
+}
+
+// Remove a glyph, and leave its source bytes to a neighbor. The last glyph of all stays, unseen.
+func delete_slot(_ buffer: inout ShapeBuffer, _ at: Int) -> Result<Bool, ShapeError> {
+    let count = buffer.slots.count()
+    if count == 1 { buffer.slots[at].hidden = true; return .ok(false) }
+    spend(&buffer, count - at)?
+    let gone = buffer.slots[at]
+    if at > 0 { join_removed(buffer.slots.mutable_span(), at - 1, -1, gone) }
+    else { join_removed(buffer.slots.mutable_span(), 1, 1, gone) }
+    move_within<Slot>(buffer.slots.mutable_span(), from: at + 1, to: at, count: count - at - 1)
+    buffer.slots.truncate(count: count - 1)
+    return .ok(true)
+}
+func join_removed(_ slots: WriteSpan<Slot>, _ first: Int, _ step: Int, _ gone: Slot) {
+    let start = slots[first].start
+    if start == gone.start { return }
+    var i = first
+    while i >= 0 && i < slots.count && slots[i].start == start {
+        slots[i].start = core.min(start, gone.start)
+        slots[i].end = core.max(slots[i].end, gone.end)
+        i += step
+    }
+}
+
+func looks_past(_ buffer: borrowing ShapeBuffer) -> Bool { return buffer.indic || buffer.transparent }
+func passes_over(_ buffer: borrowing ShapeBuffer, _ at: Int) -> Bool {
+    return buffer.slots[at].hidden && !(buffer.manual_joiners && buffer.slots[at].scalar == 0x200C)
+}
+@inline(.always)
+func next_slot(
+    _ face: borrowing FontFace,
+    _ buffer: inout ShapeBuffer,
+    _ lookup: Lookup,
+    _ start: Int,
+    _ step: Int,
+    context: Bool = false,
+    wanted: Int = -1
+) -> Result<Int, ShapeError> {
+    var i = start + step
+    while i >= 0 && i < buffer.slots.count() {
+        spend(&buffer, 1)?
+        if !(buffer.positioning && buffer.slots[i].hidden && !(context && buffer.indic)) &&
+            !(buffer.loose_joiners && !context && buffer.slots[i].glyph != wanted && buffer.slots[i].hidden && buffer.slots[i].scalar == 0x200D) &&
+            !ignored(face, buffer.slots[i].glyph, lookup)? {
+            if buffer.controlled && !context && !component_enabled(&buffer, i) { return .ok(-1) }
+            if !context && buffer.indic_mask != 0 && (buffer.slots[i].form & buffer.indic_mask) == 0 {
+                return .ok(-1)
+            }
+            return .ok(i)
+        }
+        i += step
+    }
+    return .ok(-1)
+}

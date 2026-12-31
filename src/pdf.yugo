@@ -1,0 +1,472 @@
+import core
+import text
+
+struct PdfWriter {
+    var out: core.Buffer<u8>
+    // Byte offsets of objects, numbered from 1. Zero marks a reserved number.
+    var offsets: core.Buffer<Int>
+
+    mutating func reserve() -> Result<Int, ShapeError> {
+        append(&self.offsets, 0)?
+        return .ok(self.offsets.count())
+    }
+    mutating func begin(_ id: Int) -> Result<(), ShapeError> {
+        self.offsets[id - 1] = self.out.count()
+        put_integer(&self.out, id)?
+        return put(&self.out, " 0 obj\n")
+    }
+    mutating func reference(_ id: Int) -> Result<(), ShapeError> {
+        put_integer(&self.out, id)?
+        return put(&self.out, " 0 R")
+    }
+    mutating func stream(_ body: ReadSpan<u8>) -> Result<(), ShapeError> {
+        put(&self.out, " /Length ")?
+        put_integer(&self.out, body.count)?
+        put(&self.out, " >>\nstream\n")?
+        for b in body { append(&self.out, b)? }
+        return put(&self.out, "\nendstream\nendobj\n")
+    }
+}
+func pdf_path(_ out: inout core.Buffer<u8>, _ commands: ReadSpan<PathCommand>) -> Result<(), ShapeError> {
+    for k in 0..<commands.count {
+        let c = commands[k]
+        if c.kind == path_move && k > 0 { put(&out, "h\n")? }
+        if c.kind == path_curve {
+            let values = [c.a[0], c.a[1], c.b[0], c.b[1]]
+            put_numbers(&out, core.read_span(values))?
+            append(&out, 32)?
+        }
+        let values = [c.end[0], c.end[1]]
+        put_numbers(&out, core.read_span(values))?
+        put(&out, if c.kind == path_move { " m\n" } else if c.kind == path_line { " l\n" } else { " c\n" })?
+    }
+    return put(&out, "h\n")
+}
+func pdf_color(_ out: inout core.Buffer<u8>, _ ink: Ink) -> Result<(), ShapeError> {
+    let values = [f64(ink.red) / 255.0, f64(ink.green) / 255.0, f64(ink.blue) / 255.0]
+    put_numbers(&out, core.read_span(values))?
+    put(&out, " rg ")?
+    put_numbers(&out, core.read_span(values))?
+    return put(&out, " RG\n")
+}
+// Shapes come in two forms: G only fills, and S also draws a line around itself.
+func pdf_mark(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene, _ mark: VectorMark, _ stroke: f64) -> Result<(), ShapeError> {
+    put(&out, "q ")?
+    if mark.clip >= 0 {
+        for n in 0..<4 {
+            let values = [scene.clips[mark.clip].corners[n][0], scene.clips[mark.clip].corners[n][1]]
+            put_numbers(&out, core.read_span(values))?
+            put(&out, if n == 0 { " m " } else { " l " })?
+        }
+        put(&out, "h W n ")?
+    }
+    var place = mark.place
+    if mark.image >= 0 {
+        // Images fill a unit square with their first row at the top.
+        let image = scene.images[mark.image]
+        place = Transform(xx: f64(image.width), yy: -f64(image.height), ty: f64(image.height)).then(place)
+    }
+    put_transform(&out, place)?
+    put(&out, " cm ")?
+    if stroke > 0.0 { put_number(&out, stroke)?; put(&out, " w ")? }
+    put(&out, if mark.image >= 0 { "/I" } else if stroke > 0.0 { "/S" } else { "/G" })?
+    put_integer(&out, if mark.image >= 0 { mark.image } else { mark.shape })?
+    return put(&out, " Do Q\n")
+}
+func pdf_shading(_ out: inout core.Buffer<u8>, _ g: Gradient, _ line: GradientLine, _ opacity: Bool) -> Result<(), ShapeError> {
+    put(&out, "<< /ShadingType 2 /ColorSpace ")?
+    put(&out, if opacity { "/DeviceGray" } else { "/DeviceRGB" })?
+    put(&out, " /Extend [true true] /Coords [")?
+    let ends = [line.from[0], line.from[1], line.to[0], line.to[1]]
+    put_numbers(&out, core.read_span(ends))?
+    put(&out, "] /Function << /FunctionType 3 /Domain [0 1] /Functions [")?
+    for i in 0..<(g.count + 1) {
+        put(&out, "\n<< /FunctionType 2 /N 1 /Domain [0 1]")?
+        for side in 0..<2 {
+            put(&out, if side == 0 { " /C0 [" } else { " /C1 [" })?
+            let ink = g.stops[core.min(g.count - 1, core.max(0, i - 1 + side))].ink
+            if opacity { put_number(&out, f64(ink.alpha) / 255.0)? }
+            else {
+                let values = [f64(ink.red) / 255.0, f64(ink.green) / 255.0, f64(ink.blue) / 255.0]
+                put_numbers(&out, core.read_span(values))?
+            }
+            append(&out, 93)?
+        }
+        put(&out, " >>")?
+    }
+    // Bounds must increase, so keep every stop a small step from the others.
+    put(&out, "] /Bounds [")?
+    var last = 0.0
+    for i in 0..<g.count {
+        let at = core.min(1.0 - f64(g.count - i) * 0.00001, core.max(last + 0.00001, g.stops[i].at))
+        put_number(&out, at)?
+        append(&out, 32)?
+        last = at
+    }
+    put(&out, "] /Encode [")?
+    for _ in 0..<(g.count + 1) { put(&out, "0 1 ")? }
+    return put(&out, "] >> >>")
+}
+func pdf_alpha(_ out: inout core.Buffer<u8>, _ used: inout [Bool; 256], _ alpha: u8) -> Result<(), ShapeError> {
+    used[Int(alpha)] = true
+    put(&out, "/A")?
+    put_integer(&out, Int(alpha))?
+    return put(&out, " gs ")
+}
+// Glyphs are outlines. An invisible text layer preserves selection and search without embedding fonts.
+public func encode_pdf(_ p: borrowing Paragraph, source: text.View, width: Int, height: Int, x: Int = 0, y: Int = 0,
+    ink: Ink = Ink(), effects: Effects = Effects(), transform: Transform = Transform(), highlights: core.Array<Highlight>? = .none,
+    path: TextPath? = .none)
+    -> Result<core.Buffer<u8>, ShapeError> {
+    if effects.blur > 0 { return .err(failure(.unsupported_run, 0)) }
+    if let s = effects.shadow, s.blur > 0 && s.ink.alpha > 0 { return .err(failure(.unsupported_run, 0)) }
+    if let g = effects.glow, g.ink.alpha > 0 { return .err(failure(.unsupported_run, 0)) }
+    let scene = vector_scene(p, width, height, x, y, ink, transform, highlights, effects, path)?
+    let alloc = core.system_allocator()
+    var pdf = PdfWriter(out: allocate<u8>(4096, alloc)?, offsets: allocate<Int>(16, alloc)?)
+    put(&pdf.out, "%PDF-1.5\n%")?
+    for _ in 0..<4 { append(&pdf.out, 0xe2)? }
+    put(&pdf.out, "\n")?
+    let catalog = pdf.reserve()?
+    let pages = pdf.reserve()?
+    let sheet = pdf.reserve()?
+    let contents = pdf.reserve()?
+    let resources = pdf.reserve()?
+    var alphas = [false; 256]
+    var body = allocate<u8>(4096, alloc)?
+
+    pdf.begin(catalog)?
+    put(&pdf.out, "<< /Type /Catalog /Pages ")?
+    pdf.reference(pages)?
+    put(&pdf.out, " >>\nendobj\n")?
+    pdf.begin(pages)?
+    put(&pdf.out, "<< /Type /Pages /Count 1 /Kids [")?
+    pdf.reference(sheet)?
+    put(&pdf.out, "] >>\nendobj\n")?
+    pdf.begin(sheet)?
+    put(&pdf.out, "<< /Type /Page /Parent ")?
+    pdf.reference(pages)?
+    put(&pdf.out, " /MediaBox [0 0 ")?
+    put_integer(&pdf.out, width)?
+    append(&pdf.out, 32)?
+    put_integer(&pdf.out, height)?
+    put(&pdf.out, "] /Group << /S /Transparency /CS /DeviceRGB >> /Contents ")?
+    pdf.reference(contents)?
+    put(&pdf.out, " /Resources ")?
+    pdf.reference(resources)?
+    put(&pdf.out, " >>\nendobj\n")?
+
+    var objects = allocate<u8>(1024, alloc)?
+    for i in 0..<scene.shapes.count() {
+        let shape = scene.shapes[i]
+        if shape.first == shape.end { continue }
+        for lined in [false, true] {
+            if lined && shape.reach == 0.0 { continue }
+            body.clear()
+            let commands = scene.commands.span()
+            pdf_path(&body, commands[shape.first..<shape.end])?
+            put(&body, if lined { "B" } else { "f" })?
+            let id = pdf.reserve()?
+            pdf.begin(id)?
+            put(&pdf.out, "<< /Type /XObject /Subtype /Form /BBox [")?
+            let room = 1.0 + (if lined { shape.reach } else { 0.0 })
+            let box = [shape.low[0] - room, shape.low[1] - room, shape.high[0] + room, shape.high[1] + room]
+            put_numbers(&pdf.out, core.read_span(box))?
+            // Alone, a filled shape and its line would each darken a translucent color.
+            put(&pdf.out, if lined { "] /Group << /S /Transparency >> /Resources << >>" } else { "] /Resources << >>" })?
+            pdf.stream(body.span())?
+            put(&objects, if lined { "/S" } else { "/G" })?
+            put_integer(&objects, i)?
+            append(&objects, 32)?
+            put_integer(&objects, id)?
+            put(&objects, " 0 R\n")?
+        }
+    }
+    for i in 0..<scene.images.count() {
+        let image = scene.images[i]
+        let png = scene.picture(i)?
+        let pixels = decode_png(Reader(data: png.span(), memo: nil))?
+        let mask = pdf.reserve()?
+        let id = pdf.reserve()?
+        for channel in 0..<2 {
+            body.clear()
+            for n in 0..<(image.width * image.height) {
+                let a = Int(pixels.rgba[n * 4 + 3])
+                if channel == 0 { append(&body, u8(a))?; continue }
+                // The decoder premultiplies, and PDF keeps plain color beside its mask.
+                for c in 0..<3 {
+                    append(&body, if a == 0 { u8(0) } else { u8(core.min(255, (Int(pixels.rgba[n * 4 + c]) * 255 + a / 2) / a)) })?
+                }
+            }
+            pdf.begin(if channel == 0 { mask } else { id })?
+            put(&pdf.out, "<< /Type /XObject /Subtype /Image /BitsPerComponent 8 /Interpolate true /Width ")?
+            put_integer(&pdf.out, image.width)?
+            put(&pdf.out, " /Height ")?
+            put_integer(&pdf.out, image.height)?
+            put(&pdf.out, if channel == 0 { " /ColorSpace /DeviceGray" } else { " /ColorSpace /DeviceRGB /SMask " })?
+            if channel == 1 { pdf.reference(mask)? }
+            pdf.stream(body.span())?
+        }
+        put(&objects, "/I")?
+        put_integer(&objects, i)?
+        append(&objects, 32)?
+        put_integer(&objects, id)?
+        put(&objects, " 0 R\n")?
+    }
+
+    var content = allocate<u8>(4096, alloc)?
+    // Page coordinates run downward, like the layout's.
+    put(&content, "1 0 0 -1 0 ")?
+    put_integer(&content, height)?
+    put(&content, " cm 1 j\n")?
+    let page = transform.then(Transform(tx: f64(x), ty: f64(y)))
+    if let panel = effects.panel, panel.ink.alpha > 0 {
+        put(&content, "q ")?
+        pdf_alpha(&content, &alphas, panel.ink.alpha)?
+        pdf_color(&content, panel.ink)?
+        put_transform(&content, page)?
+        put(&content, " cm\n")?
+        let boxes = panel_boxes(panel, if let _ = path { .none } else { .some(p) }, scene.ink)?
+        for box in boxes.span() {
+            let outline = rounded_box(box, panel.radius)?
+            pdf_path(&content, outline.span())?
+        }
+        if boxes.count() > 0 { put(&content, "f ")? }
+        put(&content, "Q\n")?
+    }
+    // Shadows and outlines are groups, so that overlapping letters do not darken a translucent color.
+    for outlined in [false, true] {
+        var color = effects.outline_ink
+        var shift = Transform()
+        if outlined { if effects.outline == 0.0 { continue } }
+        else {
+            guard let s = effects.shadow else { continue }
+            color = s.ink
+            shift = Transform(tx: f64(s.x), ty: f64(s.y))
+        }
+        if color.alpha == 0 { continue }
+        body.clear()
+        put(&body, "1 j ")?
+        pdf_color(&body, color)?
+        for mark in scene.marks.span() {
+            if mark.shape >= 0 { pdf_mark(&body, scene, mark, scene.stroke(mark, effects.outline))? }
+        }
+        let id = pdf.reserve()?
+        pdf.begin(id)?
+        // The form's own space is shifted, so its bounds are shifted back to cover the page.
+        put(&pdf.out, "<< /Type /XObject /Subtype /Form /Group << /S /Transparency /CS /DeviceRGB >> /BBox [")?
+        let box = [-shift.tx, -shift.ty, scene.width - shift.tx, scene.height - shift.ty]
+        put_numbers(&pdf.out, core.read_span(box))?
+        put(&pdf.out, "] /Resources ")?
+        pdf.reference(resources)?
+        pdf.stream(body.span())?
+        put(&objects, if outlined { "/Outline " } else { "/Shadow " })?
+        put_integer(&objects, id)?
+        put(&objects, " 0 R\n")?
+        put(&content, "q ")?
+        pdf_alpha(&content, &alphas, color.alpha)?
+        put_transform(&content, shift)?
+        put(&content, if outlined { " cm /Outline Do Q\n" } else { " cm /Shadow Do Q\n" })?
+    }
+    var shadings = allocate<u8>(0, alloc)?
+    var masks = allocate<u8>(0, alloc)?
+    var faded = false
+    if let g = effects.gradient {
+        faded = true
+        let line = gradient_line(g, scene.ink)
+        var varied = false
+        for i in 1..<g.count { if g.stops[i].ink.alpha != g.stops[0].ink.alpha { varied = true } }
+        put(&shadings, "/Fade ")?
+        pdf_shading(&shadings, g, line, false)?
+        if varied { put(&shadings, "\n/Veil ")?; pdf_shading(&shadings, g, line, true)? }
+        // The text is a mask that lets the gradient through. A second mask adds changing opacity.
+        for veil in [false, true] {
+            if veil && !varied { continue }
+            body.clear()
+            if veil {
+                put(&body, "/Text gs ")?
+                put_transform(&body, page)?
+                put(&body, " cm /Veil sh")?
+            } else {
+                put(&body, "1 j ")?
+                pdf_color(&body, Ink(red: 255, green: 255, blue: 255))?
+                for mark in scene.marks.span() {
+                    if mark.plain { pdf_mark(&body, scene, mark, scene.stroke(mark, 0.0))? }
+                }
+            }
+            let id = pdf.reserve()?
+            pdf.begin(id)?
+            put(&pdf.out, "<< /Type /XObject /Subtype /Form /Group << /S /Transparency /CS /DeviceRGB >> /BBox [0 0 ")?
+            put_integer(&pdf.out, width)?
+            append(&pdf.out, 32)?
+            put_integer(&pdf.out, height)?
+            put(&pdf.out, "] /Resources ")?
+            pdf.reference(resources)?
+            pdf.stream(body.span())?
+            put(&masks, if veil { "/Clear" } else { "/Text" })?
+            put(&masks, " << /SMask << /Type /Mask /S /Luminosity /G ")?
+            put_integer(&masks, id)?
+            put(&masks, " 0 R >> >>\n")?
+        }
+        put(&content, "q ")?
+        pdf_alpha(&content, &alphas, if varied { 255 } else { g.stops[0].ink.alpha })?
+        put(&content, if varied { "/Clear gs " } else { "/Text gs " })?
+        put_transform(&content, page)?
+        put(&content, " cm /Fade sh Q\n")?
+    }
+    var last: Ink? = .none
+    for mark in scene.marks.span() {
+        if mark.ink.alpha == 0 || (faded && mark.plain) { continue }
+        var same = false
+        if let prior = last { same = prior == mark.ink }
+        if !same {
+            pdf_alpha(&content, &alphas, mark.ink.alpha)?
+            pdf_color(&content, mark.ink)?
+            last = .some(mark.ink)
+        }
+        pdf_mark(&content, scene, mark, scene.stroke(mark, 0.0))?
+    }
+
+    // One character code for each distinct cluster of source text, in fonts of up to 255 codes.
+    var words = allocate<text.ByteRange>(64, alloc)?
+    guard var slots = core.try_hash_map<Int, Int>(capacity: 0, allocator: alloc) else { return .err(failure(.allocation, 0)) }
+    let bytes = text.bytes(source)
+    var open = false
+    if scene.texts.count() > 0 { put(&content, "3 Tr\n")? }
+    for item in scene.texts.span() {
+        let r = item.source
+        if r.start < 0 || r.end > bytes.count || r.end <= r.start { return .err(failure(.unsupported_run, r.start)) }
+        var hash = 5381
+        for k in r.start..<r.end { hash = (hash * 33 + Int(bytes[k])) & 0xffffffff }
+        var code = -1
+        while code < 0 {
+            if let hit = slots.get(hash) {
+                let found = hit.pointee
+                let w = words[found]
+                var equal = w.end - w.start == r.end - r.start
+                if equal { for k in 0..<(r.end - r.start) { if bytes[w.start + k] != bytes[r.start + k] { equal = false; break } } }
+                if equal { code = found } else { hash += 1 }
+            } else {
+                append(&words, r)?
+                code = words.count() - 1
+                if case .err(_) = slots.try_insert(hash, code) { return .err(failure(.allocation, 0)) }
+            }
+        }
+        if item.first {
+            if open { put(&content, "ET\n")? }
+            open = true
+            put(&content, "BT ")?
+            put_transform(&content, item.place)?
+            put(&content, " Tm\n")?
+        }
+        // Every code is one unit wide, so its horizontal scale is the advance.
+        put(&content, "/F")?
+        put_integer(&content, code / 255)?
+        put(&content, " 1 Tf ")?
+        put_number(&content, item.width * 100.0)?
+        put(&content, " Tz <")?
+        put_hex(&content, code % 255 + 1)?
+        put(&content, "> Tj\n")?
+    }
+    if open { put(&content, "ET\n")? }
+    pdf.begin(contents)?
+    put(&pdf.out, "<<")?
+    pdf.stream(content.span())?
+
+    var fonts = allocate<u8>(64, alloc)?
+    if words.count() > 0 {
+        for n in 0..<((words.count() + 254) / 255) {
+            let first = n * 255
+            let count = core.min(255, words.count() - first)
+            let map = pdf.reserve()?
+            let id = pdf.reserve()?
+            body.clear()
+            put(&body, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /OttoText def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")?
+            for k in 0..<count {
+                // Tables hold at most 100 entries each.
+                if k % 100 == 0 { put_integer(&body, core.min(100, count - k))?; put(&body, " beginbfchar\n")? }
+                append(&body, 60)?
+                put_hex(&body, k + 1)?
+                put(&body, "> <")?
+                let r = words[first + k]
+                var at = r.start
+                while at < r.end {
+                    let c = core.map_error(text.scalar_at(source, at: at), text_error)?
+                    let value = Int(c.value)
+                    if value > 0xffff {
+                        let high = 0xd800 + ((value - 0x10000) >> 10)
+                        let low = 0xdc00 + ((value - 0x10000) & 0x3ff)
+                        for unit in [high, low] { put_hex(&body, unit >> 8)?; put_hex(&body, unit & 255)? }
+                    } else { put_hex(&body, value >> 8)?; put_hex(&body, value & 255)? }
+                    at = c.next
+                }
+                put(&body, ">\n")?
+                if k % 100 == 99 || k + 1 == count { put(&body, "endbfchar\n")? }
+            }
+            put(&body, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")?
+            pdf.begin(map)?
+            put(&pdf.out, "<<")?
+            pdf.stream(body.span())?
+            pdf.begin(id)?
+            // Text drawn in mode 3 is invisible, so readers never load this font's glyphs.
+            put(&pdf.out, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica")?
+            // Readers order turned text by the boxes of its glyphs, so every code names one with an ordinary box.
+            put(&pdf.out, " /Encoding << /Type /Encoding /Differences [1")?
+            for _ in 0..<count { put(&pdf.out, " /H")? }
+            put(&pdf.out, "] >> /FirstChar 1 /LastChar ")?
+            put_integer(&pdf.out, count)?
+            put(&pdf.out, " /Widths [")?
+            for _ in 0..<count { put(&pdf.out, "1000 ")? }
+            put(&pdf.out, "] /ToUnicode ")?
+            pdf.reference(map)?
+            put(&pdf.out, " >>\nendobj\n")?
+            put(&fonts, "/F")?
+            put_integer(&fonts, n)?
+            append(&fonts, 32)?
+            put_integer(&fonts, id)?
+            put(&fonts, " 0 R\n")?
+        }
+    }
+    pdf.begin(resources)?
+    put(&pdf.out, "<< /XObject <<\n")?
+    for b in objects.span() { append(&pdf.out, b)? }
+    put(&pdf.out, ">> /Font <<\n")?
+    for b in fonts.span() { append(&pdf.out, b)? }
+    put(&pdf.out, ">> /Shading <<\n")?
+    for b in shadings.span() { append(&pdf.out, b)? }
+    put(&pdf.out, "\n>> /ExtGState <<\n")?
+    for b in masks.span() { append(&pdf.out, b)? }
+    for a in 0..<256 {
+        if !alphas[a] { continue }
+        put(&pdf.out, "/A")?
+        put_integer(&pdf.out, a)?
+        put(&pdf.out, " << /ca ")?
+        put_number(&pdf.out, f64(a) / 255.0)?
+        put(&pdf.out, " /CA ")?
+        put_number(&pdf.out, f64(a) / 255.0)?
+        put(&pdf.out, " >>\n")?
+    }
+    put(&pdf.out, ">> >>\nendobj\n")?
+
+    let start = pdf.out.count()
+    put(&pdf.out, "xref\n0 ")?
+    put_integer(&pdf.out, pdf.offsets.count() + 1)?
+    put(&pdf.out, "\n0000000000 65535 f \n")?
+    for i in 0..<pdf.offsets.count() {
+        var place = 1_000_000_000
+        while place > 0 {
+            append(&pdf.out, u8(48 + pdf.offsets[i] / place % 10))?
+            place = place / 10
+        }
+        put(&pdf.out, " 00000 n \n")?
+    }
+    put(&pdf.out, "trailer\n<< /Size ")?
+    put_integer(&pdf.out, pdf.offsets.count() + 1)?
+    put(&pdf.out, " /Root ")?
+    pdf.reference(catalog)?
+    put(&pdf.out, " >>\nstartxref\n")?
+    put_integer(&pdf.out, start)?
+    put(&pdf.out, "\n%%EOF\n")?
+    var file = consume pdf
+    return .ok(core.replace(&file.out, allocate<u8>(0, alloc)?))
+}

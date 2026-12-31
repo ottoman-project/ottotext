@@ -1,0 +1,129 @@
+import core
+import text
+
+// Glyph names that fonts refer to by number: first in TrueType post tables, then in CFF fonts.
+const post_names: StaticString = """
+    .notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen
+    period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T
+    U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar
+    braceright asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave acircumflex adieresis atilde aring ccedilla eacute
+    egrave ecircumflex edieresis iacute igrave icircumflex idieresis ntilde oacute ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis
+    dagger degree cent sterling section bullet paragraph germandbls registered copyright trademark acute dieresis notequal AE Oslash infinity plusminus
+    lessequal greaterequal yen mu partialdiff summation product pi integral ordfeminine ordmasculine Omega ae oslash questiondown exclamdown logicalnot
+    radical florin approxequal Delta guillemotleft guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE oe endash emdash quotedblleft
+    quotedblright quoteleft quoteright divide lozenge ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl daggerdbl periodcentered
+    quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave Iacute Icircumflex Idieresis Igrave Oacute Ocircumflex apple
+    Ograve Uacute Ucircumflex Ugrave dotlessi circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash Scaron scaron
+    Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior twosuperior threesuperior onehalf onequarter threequarters franc
+    Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron dcroat
+    """
+const cff_names: StaticString = """
+    .notdef space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright asterisk plus comma hyphen period slash zero one two
+    three four five six seven eight nine colon semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft
+    backslash bracketright asciicircum underscore quoteleft a b c d e f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde
+    exclamdown cent sterling fraction yen florin section currency quotesingle quotedblleft guillemotleft guilsinglleft guilsinglright fi fl endash dagger
+    daggerdbl periodcentered paragraph bullet quotesinglbase quotedblbase quotedblright guillemotright ellipsis perthousand questiondown grave acute
+    circumflex tilde macron breve dotaccent dieresis ring cedilla hungarumlaut ogonek caron emdash AE ordfeminine Lslash Oslash OE ordmasculine ae
+    dotlessi lslash oslash oe germandbls onesuperior logicalnot mu trademark Eth onehalf plusminus Thorn onequarter divide brokenbar degree thorn
+    threequarters twosuperior registered minus eth multiply threesuperior copyright Aacute Acircumflex Adieresis Agrave Aring Atilde Ccedilla Eacute
+    Ecircumflex Edieresis Egrave Iacute Icircumflex Idieresis Igrave Ntilde Oacute Ocircumflex Odieresis Ograve Otilde Scaron Uacute Ucircumflex Udieresis
+    Ugrave Yacute Ydieresis Zcaron aacute acircumflex adieresis agrave aring atilde ccedilla eacute ecircumflex edieresis egrave iacute icircumflex
+    idieresis igrave ntilde oacute ocircumflex odieresis ograve otilde scaron uacute ucircumflex udieresis ugrave yacute ydieresis zcaron exclamsmall
+    Hungarumlautsmall dollaroldstyle dollarsuperior ampersandsmall Acutesmall parenleftsuperior parenrightsuperior twodotenleader onedotenleader
+    zerooldstyle oneoldstyle twooldstyle threeoldstyle fouroldstyle fiveoldstyle sixoldstyle sevenoldstyle eightoldstyle nineoldstyle commasuperior
+    threequartersemdash periodsuperior questionsmall asuperior bsuperior centsuperior dsuperior esuperior isuperior lsuperior msuperior nsuperior
+    osuperior rsuperior ssuperior tsuperior ff ffi ffl parenleftinferior parenrightinferior Circumflexsmall hyphensuperior Gravesmall Asmall Bsmall Csmall
+    Dsmall Esmall Fsmall Gsmall Hsmall Ismall Jsmall Ksmall Lsmall Msmall Nsmall Osmall Psmall Qsmall Rsmall Ssmall Tsmall Usmall Vsmall Wsmall Xsmall
+    Ysmall Zsmall colonmonetary onefitted rupiah Tildesmall exclamdownsmall centoldstyle Lslashsmall Scaronsmall Zcaronsmall Dieresissmall Brevesmall
+    Caronsmall Dotaccentsmall Macronsmall figuredash hypheninferior Ogoneksmall Ringsmall Cedillasmall questiondownsmall oneeighth threeeighths
+    fiveeighths seveneighths onethird twothirds zerosuperior foursuperior fivesuperior sixsuperior sevensuperior eightsuperior ninesuperior zeroinferior
+    oneinferior twoinferior threeinferior fourinferior fiveinferior sixinferior seveninferior eightinferior nineinferior centinferior dollarinferior
+    periodinferior commainferior Agravesmall Aacutesmall Acircumflexsmall Atildesmall Adieresissmall Aringsmall AEsmall Ccedillasmall Egravesmall
+    Eacutesmall Ecircumflexsmall Edieresissmall Igravesmall Iacutesmall Icircumflexsmall Idieresissmall Ethsmall Ntildesmall Ogravesmall Oacutesmall
+    Ocircumflexsmall Otildesmall Odieresissmall OEsmall Oslashsmall Ugravesmall Uacutesmall Ucircumflexsmall Udieresissmall Yacutesmall Thornsmall
+    Ydieresissmall 001.000 001.001 001.002 001.003 Black Bold Book Light Medium Regular Roman Semibold
+    """
+const post_name_count: Int = 258
+const cff_name_count: Int = 391
+
+func standard_names(_ list: StaticString) -> Result<core.Buffer<core.Array<u8>>, ShapeError> {
+    let b = core.string_bytes(list)
+    var out = allocate<core.Array<u8>>(cff_name_count, core.system_allocator())?
+    var p = 0
+    while p < b.count {
+        while p < b.count && b[p] <= 32 { p += 1 }
+        let first = p
+        while p < b.count && b[p] > 32 { p += 1 }
+        if p > first { append(&out, freeze_copy(b[first..<p])?)? }
+    }
+    return .ok(consume out)
+}
+// The number of each glyph's name in a CFF font. In fonts for CJK these are character numbers instead.
+func cff_charset(_ r: Reader, _ offset: Int, _ count: Int) -> Result<core.Buffer<Int>, ShapeError> {
+    var out = allocate<Int>(count, core.system_allocator())?
+    append(&out, 0)?
+    if offset == 0 {
+        for i in 1..<count { append(&out, i)? }
+        return .ok(consume out)
+    }
+    if offset < 3 { return .err(failure(.unsupported_font, offset)) }
+    let format = read_byte(r, offset)?
+    if format > 2 { return .err(failure(.invalid_font, offset)) }
+    var p = offset + 1
+    while out.count() < count {
+        var name = r.u16(p)?
+        p += 2
+        var more = 0
+        if format == 1 { more = read_byte(r, p)?; p += 1 }
+        if format == 2 { more = r.u16(p)?; p += 2 }
+        for _ in 0...more {
+            if out.count() < count { append(&out, name)? }
+            name += 1
+        }
+    }
+    return .ok(consume out)
+}
+extension FontFace {
+    // Missing glyph names are returned as empty byte arrays.
+    public func glyph_names() -> Result<core.Array<core.Array<u8>>, ShapeError> {
+        let count = self.glyph_count()
+        var out = allocate<core.Array<u8>>(count, core.system_allocator())?
+        let none = freeze(allocate<u8>(0, core.system_allocator())?)?
+        if self.has_table(tag("CFF ")) && !self.is_cid_keyed()? {
+            let r = self.table(tag("CFF "))?
+            let parts = cff_parts(r)?
+            let standard = standard_names(cff_names)?
+            let ids = cff_charset(r, parts.charset, count)?
+            for id in ids.span() {
+                append(&out, if id < cff_name_count { standard[id] } else { freeze_copy(cff_item(r, parts.strings, id - cff_name_count)?.data)? })?
+            }
+            return freeze(consume out)
+        }
+        if self.has_table(tag("post")) {
+            let r = self.table(tag("post"))?
+            let version = r.u32(0)?
+            let standard = standard_names(post_names)?
+            if version == 0x10000 {
+                for i in 0..<count { append(&out, if i < post_name_count { standard[i] } else { none })? }
+                return freeze(consume out)
+            }
+            if version == 0x20000 {
+                let named = r.u16(32)?
+                var own = allocate<core.Array<u8>>(named, core.system_allocator())?
+                var p = 34 + named * 2
+                while p < r.data.count {
+                    let length = read_byte(r, p)?
+                    append(&own, freeze_copy(r.slice(p + 1, length)?.data)?)?
+                    p += 1 + length
+                }
+                for i in 0..<count {
+                    let id = if i < named { r.u16(34 + i * 2)? } else { 0 }
+                    append(&out, if id < post_name_count { if id == 0 && i > 0 { none } else { standard[id] } } else if id - post_name_count < own.count() { own[id - post_name_count] } else { none })?
+                }
+                return freeze(consume out)
+            }
+        }
+        for _ in 0..<count { append(&out, none)? }
+        return freeze(consume out)
+    }
+}

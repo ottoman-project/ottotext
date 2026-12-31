@@ -1,0 +1,45 @@
+import core
+import test
+import text
+
+func file_bytes(_ value: StaticString) -> core.Array<u8> {
+    return core.freeze(core.try_copy_span_to_buffer(core.string_bytes(value), allocator: core.system_allocator()) ?? core.panic("Out of memory"))
+}
+
+@test
+func elements_attributes_and_text() {
+    let x = test.expect_ok(parse_xml(file_bytes("<?xml version='1.0'?>\n<!-- a > b --><kafe tur=\"T&#252;rk &amp; &quot;x&quot;\" n=' -1.5 '><a/><b>1 &lt; 2<!-- no --><![CDATA[&amp;]]></b><a c='2'/></kafe>\n")))
+    test.expect_equal(x.nodes.count(), 4)
+    assert(same(test.expect_some(test.expect_ok(x.attribute(0, "tur"))).view(), "Türk & \"x\""))
+    assert(test.expect_some(test.expect_ok(x.number(0, "n"))) == -1.5)
+    assert(core.is_none(test.expect_ok(x.number(0, "m"))))
+    let b = x.child(0, "b")
+    assert(same(test.expect_ok(x.text_of(b)).view(), "1 < 2&amp;"))
+    assert(same(x.raw(x.nodes[x.nodes[b].next].outer).view(), "<a c='2'/>"))
+}
+
+@test
+func broken_xml_is_refused_with_its_line() {
+    let bad: [StaticString; 17] = ["", "<a>", "<a></b>", "</a>", "<a/><b/>", "<a b/>", "<a b=1/>", "<a b='1' b='2'/>", "<a b='<'/>", "<a b='1'c='2'/>",
+        "x<a/>", "<a/>x", "<a", "<!-- <a/>", "<!DOCTYPE a [<!ENTITY b 'c'>]><a/>", "< a/>", "<a b='1/>"]
+    for value in bad { test.expect_equal(test.expect_err(parse_xml(file_bytes(value))).kind, ProblemKind.malformed) }
+    test.expect_equal(test.expect_err(parse_xml(file_bytes("<a>\n<b>\n</c></a>"))).line, 3)
+    let marks: [StaticString; 6] = ["<a>&nope;</a>", "<a>&</a>", "<a>&#0;</a>", "<a>&#xD800;</a>", "<a>&#x110000;</a>", "<a>&#;</a>"]
+    for value in marks {
+        let x = test.expect_ok(parse_xml(file_bytes(value)))
+        test.expect_equal(test.expect_err(x.text_of(0)).kind, ProblemKind.malformed)
+    }
+}
+
+@test
+func property_lists_change_only_where_edited() {
+    let source: StaticString = "<plist version=\"1.0\"><dict><key>a</key><integer>7</integer> <!-- keep --><key>b &amp; c</key><string>x</string></dict></plist>"
+    let list = test.expect_ok(parse_plist(file_bytes(source)))
+    let a = test.expect_ok(list.value(list.root, "a"))
+    assert(test.expect_ok(list.number(a)) == 7.0)
+    let b = test.expect_ok(list.value(list.root, "b & c"))
+    test.expect_equal(test.expect_ok(list.value(list.root, "z")), -1)
+    let edits = [Splice(place: list.xml.nodes[a].outer, value: named("<real>1.5</real>")), Splice(place: list.xml.nodes[b].inner, value: named("y"))]
+    let out = splice(list.xml.bytes.span(), core.read_span(edits))
+    assert(core.bytes_equal(out.span(), core.string_bytes("<plist version=\"1.0\"><dict><key>a</key><real>1.5</real> <!-- keep --><key>b &amp; c</key><string>y</string></dict></plist>")))
+}

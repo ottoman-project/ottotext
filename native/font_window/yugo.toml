@@ -1,0 +1,6 @@
+[package]
+name = "font_window"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+description = "The window of OttoFont. Needs native/ottofont.m on macOS and native/linux/ottofont.c on Linux"

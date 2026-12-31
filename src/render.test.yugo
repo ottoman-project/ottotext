@@ -1,0 +1,92 @@
+import core
+import test
+import text
+
+struct RecordingCanvas: GlyphCanvas {
+    var glyphs: core.Buffer<PositionedGlyph>
+    var face: Optional<FontFace>
+    var calls: Int = 0
+
+    mutating func draw_glyphs(
+        _ face: borrowing FontFace,
+        _ glyphs: ReadSpan<PositionedGlyph>,
+        size: f64
+    ) -> Result<(), RenderError> {
+        self.glyphs.truncate(count: 0)
+        for glyph in glyphs {
+            switch self.glyphs.try_append(glyph) {
+                case .err(_):
+                    return .err(.allocation)
+                case .ok(_):
+                    {
+                    }
+            }
+        }
+        self.face = .some(face)
+        self.calls += 1
+        return .ok(())
+    }
+}
+
+@test
+func skopje_canvas_scales_positions_and_retains_owned_data() {
+    var canvas = RecordingCanvas(glyphs: core.buffer<PositionedGlyph>(capacity: 2), face: .none)
+    {
+        let face = edirne_face()
+        var glyphs = core.buffer<Glyph>(capacity: 2)
+        glyphs.append(
+            Glyph(
+                id: 1,
+                cluster: text.ByteRange(start: 2, end: 4),
+                x_advance: 600,
+                y_advance: 0,
+                x_offset: 50,
+                y_offset: -100,
+                missing: false
+            )
+        )
+        glyphs.append(
+            Glyph(
+                id: 2,
+                cluster: text.ByteRange(start: 0, end: 2),
+                x_advance: 500,
+                y_advance: 0,
+                x_offset: -50,
+                y_offset: 200,
+                missing: false
+            )
+        )
+        let run = ShapedRun(
+            face: face,
+            glyphs: test.expect_ok(freeze(consume glyphs)),
+            advance: 1100
+        )
+        test.expect_ok(draw_run(run, on: &canvas, size: 100.0, x: 20.0, y: 30.0))
+        test.expect_equal(
+            test.expect_err(draw_run(run, on: &canvas, size: 0.0, x: 0.0, y: 0.0)),
+            RenderError.invalid_geometry
+        )
+    }
+    test.expect_equal(canvas.calls, 1)
+    test.expect_equal(canvas.glyphs.count(), 2)
+    assert(canvas.glyphs[0].x == 25.0 && canvas.glyphs[0].y == 20.0)
+    assert(canvas.glyphs[1].x == 75.0 && canvas.glyphs[1].y == 50.0)
+    test.expect_equal(canvas.glyphs[1].cluster_start, 0)
+    if let face = canvas.face {
+        test.expect_equal(face.nominal_glyph('ب'), .ok(1))
+    } else {
+        assert(false)
+    }
+}
+
+@test
+func plovdiv_empty_run_clears_a_retained_canvas() {
+    let face = edirne_face()
+    var canvas = RecordingCanvas(glyphs: core.buffer<PositionedGlyph>(capacity: 1), face: .none)
+    let run = test.expect_ok(shape_run(face, text.literal("ب")))
+    test.expect_ok(draw_run(run, on: &canvas, size: 72.0, x: 0.0, y: 0.0))
+    let empty = test.expect_ok(shape_run(face, text.literal("")))
+    test.expect_ok(draw_run(empty, on: &canvas, size: 72.0, x: 0.0, y: 0.0))
+    test.expect_equal(canvas.glyphs.count(), 0)
+    test.expect_equal(canvas.calls, 2)
+}

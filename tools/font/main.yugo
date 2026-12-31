@@ -1,0 +1,33 @@
+import core
+import io
+import system
+import system_fonts
+import text
+
+func main() -> Int {
+    guard case .ok(let args) = system.Environment.arguments(allocator: core.system_allocator()),
+        args.count() >= 2, case .ok(let family) = text.validate(args[1].span()) else {
+        io.eprint_line("usage: otto-font --list | FAMILY [--bold] [--italic]")
+        return 2
+    }
+    if text.equal(family, text.literal("--list")) && args.count() == 2 {
+        guard let bytes = system_fonts.families(), case .ok(let names) = text.validate(bytes.span()) else { return 1 }
+        io.print_line(names)
+        return 0
+    }
+    var bold = false
+    var italic = false
+    for i in 2..<args.count() {
+        guard case .ok(let arg) = text.validate(args[i].span()) else { return 2 }
+        if text.equal(arg, text.literal("--bold")) { bold = true }
+        else if text.equal(arg, text.literal("--italic")) { italic = true }
+        else { return 2 }
+    }
+    guard let result = system_fonts.match(family, bold: bold, italic: italic),
+        case .ok(let path) = text.validate(result.path.span()), case .ok(_) = result.load() else {
+        io.eprint_line("Could not load a matching system face.")
+        return 1
+    }
+    io.print_line("\(path)\t\(result.index)")
+    return 0
+}

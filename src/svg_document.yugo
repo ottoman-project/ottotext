@@ -1,0 +1,310 @@
+import core
+
+// One SVG document can cover several glyphs. Each glyph is identified by an element ID such as glyph1234.
+const max_svg_bytes: Int = 64 * 1024 * 1024
+const max_svg_documents: Int = 64
+const max_svg_nodes: Int = 1024 * 1024
+const max_svg_attributes: Int = 256
+const max_svg_rules: Int = 1024
+
+struct SvgText {
+    let first: Int = 0
+    let end: Int = 0
+}
+struct SvgAttribute {
+    let name: SvgText
+    let value: SvgText
+}
+struct SvgTag {
+    let at: Int
+    let next: Int
+    let name: SvgText
+    let closing: Bool
+    let empty: Bool
+}
+struct SvgNode {
+    let at: Int
+    let parent: Int
+}
+struct SvgName {
+    let hash: u64
+    let node: Int
+}
+struct SvgRule {
+    let kind: u8
+    let name: SvgText
+    let body: SvgText
+}
+struct SvgDocument {
+    let face: FontFace
+    let start: Int
+    let bytes: core.Array<u8>
+    let nodes: core.Array<SvgNode>
+    let names: core.Array<SvgName>
+    let rules: core.Array<SvgRule>
+
+    func node(_ hash: u64) -> Int {
+        var lo = 0
+        var hi = self.names.count()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.names[mid].hash < hash { lo = mid + 1 } else { hi = mid }
+        }
+        return if lo < self.names.count() && self.names[lo].hash == hash { self.names[lo].node } else { -1 }
+    }
+}
+// Keep documents between glyphs, since one can hold every glyph of a font.
+struct SvgCache {
+    var documents: core.Buffer<SvgDocument>
+    var bytes: Int = 0
+}
+func svg_cache() -> Result<SvgCache, ShapeError> {
+    return .ok(SvgCache(documents: allocate<SvgDocument>(0, core.system_allocator())?))
+}
+
+const hash_start: u64 = 0xcbf29ce484222325
+func hash_byte(_ hash: u64, _ b: u8) -> u64 { return (hash ^ u64(b)) &* 0x100000001b3 }
+func svg_hash(_ bytes: ReadSpan<u8>, _ name: SvgText) -> u64 {
+    var hash = hash_start
+    for i in name.first..<name.end { hash = hash_byte(hash, bytes[i]) }
+    return hash
+}
+func svg_is(_ bytes: ReadSpan<u8>, _ part: SvgText, _ wanted: StaticString) -> Bool {
+    let other = core.string_bytes(wanted)
+    if part.end - part.first != other.count { return false }
+    for i in 0..<other.count { if bytes[part.first + i] != other[i] { return false } }
+    return true
+}
+func svg_same(_ bytes: ReadSpan<u8>, _ a: SvgText, _ b: SvgText) -> Bool {
+    if a.end - a.first != b.end - b.first { return false }
+    for i in 0..<(a.end - a.first) { if bytes[a.first + i] != bytes[b.first + i] { return false } }
+    return true
+}
+func svg_starts(_ bytes: ReadSpan<u8>, _ at: Int, _ wanted: StaticString) -> Bool {
+    let n = core.string_bytes(wanted).count
+    return at + n <= bytes.count && svg_is(bytes, SvgText(first: at, end: at + n), wanted)
+}
+func svg_after(_ bytes: ReadSpan<u8>, _ from: Int, _ wanted: StaticString) -> Int {
+    var p = from
+    while p < bytes.count { if svg_starts(bytes, p, wanted) { return p + core.string_bytes(wanted).count }; p += 1 }
+    return bytes.count
+}
+func svg_trim(_ bytes: ReadSpan<u8>, _ part: SvgText) -> SvgText {
+    var a = part.first
+    var b = part.end
+    while a < b && bytes[a] <= 32 { a += 1 }
+    while b > a && bytes[b - 1] <= 32 { b -= 1 }
+    return SvgText(first: a, end: b)
+}
+func svg_local(_ bytes: ReadSpan<u8>, _ name: SvgText) -> SvgText {
+    var p = name.end
+    while p > name.first && bytes[p - 1] != 58 { p -= 1 }
+    return SvgText(first: p, end: name.end)
+}
+
+func svg_tag(_ bytes: ReadSpan<u8>, _ from: Int, _ attributes: inout core.Buffer<SvgAttribute>) -> Result<SvgTag?, ShapeError> {
+    attributes.truncate(count: 0)
+    var p = from
+    while p < bytes.count {
+        if bytes[p] != 60 { p += 1; continue }
+        if svg_starts(bytes, p, "<!--") { p = svg_after(bytes, p + 4, "-->"); continue }
+        if svg_starts(bytes, p, "<![CDATA[") { p = svg_after(bytes, p + 9, "]]>"); continue }
+        if svg_starts(bytes, p, "<?") { p = svg_after(bytes, p + 2, "?>"); continue }
+        if svg_starts(bytes, p, "<!") {
+            // A document type can hold declarations in brackets.
+            var depth = 0
+            while p < bytes.count && (bytes[p] != 62 || depth > 0) {
+                if bytes[p] == 91 { depth += 1 } else if bytes[p] == 93 { depth -= 1 }
+                p += 1
+            }
+            continue
+        }
+        break
+    }
+    if p >= bytes.count { return .ok(.none) }
+    let at = p
+    p += 1
+    let closing = p < bytes.count && bytes[p] == 47
+    if closing { p += 1 }
+    let first = p
+    while p < bytes.count && bytes[p] > 32 && bytes[p] != 47 && bytes[p] != 62 { p += 1 }
+    let name = svg_local(bytes, SvgText(first: first, end: p))
+    while p < bytes.count {
+        while p < bytes.count && bytes[p] <= 32 { p += 1 }
+        if p >= bytes.count { break }
+        if bytes[p] == 62 { return .ok(.some(SvgTag(at: at, next: p + 1, name: name, closing: closing, empty: false))) }
+        if bytes[p] == 47 {
+            p += 1
+            if p < bytes.count && bytes[p] == 62 { return .ok(.some(SvgTag(at: at, next: p + 1, name: name, closing: closing, empty: true))) }
+            continue
+        }
+        let start = p
+        while p < bytes.count && bytes[p] > 32 && bytes[p] != 61 && bytes[p] != 62 && bytes[p] != 47 { p += 1 }
+        let label = SvgText(first: start, end: p)
+        while p < bytes.count && bytes[p] <= 32 { p += 1 }
+        if p >= bytes.count || bytes[p] != 61 { if p == start { p += 1 }; continue }
+        p += 1
+        while p < bytes.count && bytes[p] <= 32 { p += 1 }
+        if p >= bytes.count || (bytes[p] != 34 && bytes[p] != 39) { continue }
+        let quote = bytes[p]
+        p += 1
+        let value = p
+        while p < bytes.count && bytes[p] != quote { p += 1 }
+        if attributes.count() >= max_svg_attributes { return .err(failure(.limit, at)) }
+        append(&attributes, SvgAttribute(name: label, value: SvgText(first: value, end: p)))?
+        p += 1
+    }
+    return .ok(.none)
+}
+func svg_skip(_ bytes: ReadSpan<u8>, _ tag: SvgTag) -> Result<Int, ShapeError> {
+    var p = tag.next
+    if tag.empty { return .ok(p) }
+    var scratch = allocate<SvgAttribute>(8, core.system_allocator())?
+    var depth = 1
+    while depth > 0 {
+        guard let next = svg_tag(bytes, p, &scratch)? else { return .ok(bytes.count) }
+        p = next.next
+        if next.closing { depth -= 1 } else if !next.empty { depth += 1 }
+    }
+    return .ok(p)
+}
+
+func svg_declarations(_ bytes: ReadSpan<u8>, _ part: SvgText, _ out: inout core.Buffer<SvgAttribute>) -> Result<(), ShapeError> {
+    var p = part.first
+    while p < part.end {
+        let first = p
+        var colon = -1
+        var depth = 0
+        while p < part.end && (bytes[p] != 59 || depth > 0) {
+            if bytes[p] == 58 && colon < 0 { colon = p }
+            if bytes[p] == 40 { depth += 1 } else if bytes[p] == 41 { depth -= 1 }
+            p += 1
+        }
+        if colon >= 0 {
+            var value = svg_trim(bytes, SvgText(first: colon + 1, end: p))
+            for i in value.first..<value.end { if bytes[i] == 33 { value = svg_trim(bytes, SvgText(first: value.first, end: i)); break } }
+            if out.count() >= max_svg_attributes { return .err(failure(.limit, p)) }
+            append(&out, SvgAttribute(name: svg_trim(bytes, SvgText(first: first, end: colon)), value: value))?
+        }
+        p += 1
+    }
+    return .ok(())
+}
+// Read the rules of a style sheet. Selectors other than one name, class or ID do not apply.
+func svg_rules(_ bytes: ReadSpan<u8>, _ first: Int, _ end: Int, _ out: inout core.Buffer<SvgRule>) -> Result<(), ShapeError> {
+    var p = first
+    while p < end {
+        if svg_starts(bytes, p, "/*") { p = svg_after(bytes, p + 2, "*/"); continue }
+        if bytes[p] <= 32 || svg_starts(bytes, p, "<![CDATA[") || svg_starts(bytes, p, "]]>") {
+            p += if bytes[p] == 60 { 9 } else if bytes[p] == 93 { 3 } else { 1 }
+            continue
+        }
+        let start = p
+        while p < end && bytes[p] != 123 { p += 1 }
+        let selectors = p
+        while p < end && bytes[p] != 125 { p += 1 }
+        let body = SvgText(first: core.min(selectors + 1, end), end: p)
+        p += 1
+        var a = start
+        while a < selectors {
+            var b = a
+            while b < selectors && bytes[b] != 44 { b += 1 }
+            let whole = svg_trim(bytes, SvgText(first: a, end: b))
+            a = b + 1
+            if whole.first >= whole.end { continue }
+            let kind: u8 = if bytes[whole.first] == 46 { 1 } else if bytes[whole.first] == 35 { 2 } else { 0 }
+            let name = SvgText(first: if kind == 0 { whole.first } else { whole.first + 1 }, end: whole.end)
+            var simple = name.first < name.end
+            for i in name.first..<name.end {
+                let c = bytes[i]
+                if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c >= 128) { simple = false }
+            }
+            if !simple { continue }
+            if out.count() >= max_svg_rules { return .err(failure(.limit, start)) }
+            append(&out, SvgRule(kind: kind, name: name, body: body))?
+        }
+    }
+    return .ok(())
+}
+
+func svg_document(_ face: borrowing FontFace, _ start: Int, _ length: Int) -> Result<SvgDocument, ShapeError> {
+    let alloc = core.system_allocator()
+    let stored = face.table(tag("SVG "))?.slice(start, length)?
+    var plain = allocate<u8>(0, alloc)?
+    if length >= 2 && stored.data[0] == 0x1f && stored.data[1] == 0x8b { plain = inflate_gzip(stored, max_svg_bytes)? } else {
+        if length > max_svg_bytes { return .err(failure(.limit, start)) }
+        plain = allocate<u8>(length, alloc)?
+        for b in stored.data { append(&plain, b)? }
+    }
+    let bytes = freeze(consume plain)?
+    var nodes = allocate<SvgNode>(16, alloc)?
+    var names = allocate<SvgName>(16, alloc)?
+    var rules = allocate<SvgRule>(0, alloc)?
+    var open = allocate<Int>(16, alloc)?
+    var attributes = allocate<SvgAttribute>(16, alloc)?
+    let data = bytes.span()
+    var p = 0
+    while true {
+        guard let next = svg_tag(data, p, &attributes)? else { break }
+        p = next.next
+        if next.closing {
+            if open.count() > 0 { open.truncate(count: open.count() - 1) }
+            continue
+        }
+        if !next.empty && svg_is(data, next.name, "style") {
+            while p < data.count && !svg_starts(data, p, "</") { p += 1 }
+            svg_rules(data, next.next, p, &rules)?
+        }
+        var id: SvgText? = .none
+        for a in attributes.span() { if svg_is(data, a.name, "id") { id = .some(a.value) } }
+        var named = false
+        if let _ = id { named = true }
+        if next.empty && !named { continue }
+        if nodes.count() >= max_svg_nodes { return .err(failure(.limit, start)) }
+        append(&nodes, SvgNode(at: next.at, parent: if open.count() > 0 { open[open.count() - 1] } else { -1 }))?
+        if let label = id { append(&names, SvgName(hash: svg_hash(data, label), node: nodes.count() - 1))? }
+        if !next.empty { append(&open, nodes.count() - 1)? }
+    }
+    // The first element with an ID has it.
+    var order = { [] (a: borrowing SvgName, b: borrowing SvgName) -> Bool in return a.hash < b.hash || (a.hash == b.hash && a.node < b.node) }
+    core.sort(names.mutable_span(), &order)
+    return .ok(SvgDocument(face: face, start: start, bytes: bytes, nodes: freeze(consume nodes)?, names: freeze(consume names)?,
+        rules: freeze(consume rules)?))
+}
+
+extension FontFace {
+    func has_svg() -> Bool {
+        if !self.has_table(tag("SVG ")) { return false }
+        guard case .ok(let table) = self.table(tag("SVG ")), case .ok(let list) = table.u32(2), case .ok(let count) = table.u16(list) else {
+            return false
+        }
+        return count > 0
+    }
+    func svg_index(_ glyph: Int, _ cache: inout SvgCache) -> Result<Int, ShapeError> {
+        let table = self.table(tag("SVG "))?
+        let list = table.u32(2)?
+        let count = table.u16(list)?
+        if !table.contains(list + 2, count * 12) { return .err(failure(.invalid_font, list)) }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if table.u16(list + 4 + mid * 12)? < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        let p = list + 2 + lo * 12
+        if lo == count || table.u16(p)? > glyph { return .ok(-1) }
+        let start = list + table.u32(p + 4)?
+        for i in 0..<cache.documents.count() {
+            if cache.documents[i].start == start && same_font(cache.documents[i].face, self) { return .ok(i) }
+        }
+        let document = svg_document(self, start, table.u32(p + 8)?)?
+        let size = document.bytes.count()
+        if cache.documents.count() >= max_svg_documents || cache.bytes + size > max_svg_bytes {
+            cache.documents.truncate(count: 0)
+            cache.bytes = 0
+        }
+        append(&cache.documents, document)?
+        cache.bytes += size
+        return .ok(cache.documents.count() - 1)
+    }
+}

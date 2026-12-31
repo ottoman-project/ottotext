@@ -1,0 +1,692 @@
+import core
+import ottotext
+import text
+
+public struct Details {
+    public var weight: Int? = nil
+    public var width: Int = 5
+    public var major: Int = 1
+    public var minor: Int = 0
+    public var italic_angle: f64 = 0.0
+    public var line_ascender: f64? = nil
+    public var line_descender: f64? = nil
+    public var line_gap: f64 = 0.0
+    public var postscript_name: text.String? = nil
+    public var copyright: text.String? = nil
+    public var trademark: text.String? = nil
+    public var manufacturer: text.String? = nil
+    public var designer: text.String? = nil
+    public var license: text.String? = nil
+    public var license_url: text.String? = nil
+    public var features: FeatureSource? = nil
+    public var prepared: PreparedFeatures? = nil
+    // What the font says its glyphs are: 1 base, 2 ligature, 3 mark, 4 component.
+    public var categories: core.Array<(text.String, Int)>? = nil
+    // For variable fonts: names from number 256 on, and how layout values vary.
+    public var more_names: core.Array<text.String>? = nil
+    public var variations: core.Array<u8>? = nil
+}
+public struct Compiled {
+    public let file: core.Buffer<u8>
+    // The document's glyph for each glyph number, or -1 for one that the compiler added.
+    public let glyphs: core.Array<Int>
+    public let missing_parts: Int
+    public let left_out: Int = 0
+    public let left_out_line: Int = 0
+    public let prepared: PreparedFeatures? = nil
+    public let replaced: text.String? = nil
+    // Numbers of marks without a width. The letters around them are kerned as if they were not there.
+    public let passed: core.Array<Int>
+}
+// Curves may move by a thousandth of the em when they become quadratic.
+const curve_tolerance: f64 = 0.001
+const max_curve_pieces: Int = 32
+const max_part_depth: Int = 32
+const max_font_glyphs: Int = 65535
+const first_own_name: Int = 256
+
+struct Shape {
+    let points: core.Array<ottotext.QuadraticPoint>
+    let parts: core.Array<ottotext.GlyphPart>
+    let box: ottotext.InkBounds
+    let depth: Int
+}
+struct Compiler {
+    let numbers: core.HashMap<text.String, Int>
+    let order: core.Array<Int>
+    let tolerance: f64
+    let reversed: Bool
+    // Keep every point of an existing font, also where two are in the same place.
+    let exact: Bool = false
+    var missing: Int = 0
+}
+public func runs_clockwise(_ d: borrowing Document) -> Bool {
+    var quadratic = false
+    for id in d.order().span() {
+        guard let g = d.glyph(id) else { continue }
+        for c in g.contours.span() { for n in c.nodes.span() { if n.kind == .curve { return false }; if n.kind == .quadratic { quadratic = true } } }
+    }
+    return quadratic
+}
+func rounded(_ v: f64) -> Int { return Int(core.floor(v + 0.5)) }
+
+public func compile(_ d: borrowing Document, details: Details, cubic keep_cubic: Bool = false) -> Result<Compiled, Problem> {
+    let info = d.info()
+    var order = core.buffer<Int>(capacity: d.order().count() + 1)
+    order.append(d.find(named(".notdef")) ?? -1)
+    for id in d.order().span() { if id != order[0] { order.append(id) } }
+    if order.count() > max_font_glyphs { return .err(problem(.limit, "A font holds at most 65,535 glyphs")) }
+    var numbers = core.hash_map<text.String, Int>(capacity: order.count() + 16)
+    var cubic = false
+    for i in 0..<order.count() {
+        guard let g = d.glyph(order[i]) else { continue }
+        _ = numbers.insert(g.name, i)
+        for c in g.contours.span() { for n in c.nodes.span() { if n.kind == .curve { cubic = true } } }
+    }
+    let list = core.freeze(consume order)
+    if keep_cubic { return compile_cubic(d, details, list, !cubic) }
+    // TrueType outlines run clockwise and cubic sources run the other way.
+    var c = Compiler(numbers: consume numbers, order: list, tolerance: info.units * curve_tolerance, reversed: cubic)
+    var shapes = core.buffer<Shape>(capacity: list.count())
+    for i in 0..<list.count() {
+        guard let g = d.glyph(list[i]) else { shapes.append(missing_shape(info)); continue }
+        switch c.shape(d, g) { case .ok(let s): shapes.append(s); case .err(let e): return .err(about(e, g.name.view())) }
+    }
+    var tables = core.buffer<ottotext.FontTable>(capacity: 16)
+    var limits = Limits()
+    outline_tables(&tables, d, list, shapes.span(), info, &limits)?
+    let pairs = mappings(d, list.span())
+    tables.append(ottotext.FontTable(tag: ottotext.font_tag("cmap"), bytes: switch ottotext.character_map(pairs.span()) {
+        case .ok(let b): b
+        case .err(_): return .err(problem(.limit, "The character map could not be built"))
+    }))
+    let left = add_layout(&tables, d, details, list.span(), pairs.span(), &limits)?
+    metric_tables(&tables, info, details, limits, list.count(), pairs.span())?
+    name_table(&tables, info, details)?
+    post_table(&tables, d, list.span(), info, details)?
+    switch ottotext.font_file(tables.span()) {
+        case .ok(let file): return .ok(Compiled(file: consume file, glyphs: list, missing_parts: c.missing, left_out: left.left_out, left_out_line: left.left_out_line, prepared: left.prepared, replaced: replaced_note(left.replaced), passed: left.passed))
+        case .err(_): return .err(problem(.limit, "The font became too large"))
+    }
+}
+func outline_tables(_ tables: inout core.Buffer<ottotext.FontTable>, _ d: borrowing Document, _ list: core.Array<Int>, _ shapes: ReadSpan<Shape>, _ info: FontInfo, _ limits: inout Limits) -> Result<(), Problem> {
+    // Boxes of composites depend on glyphs that may come later.
+    var glyf = writer()?
+    var loca = writer()?
+    var hmtx = writer()?
+    for i in 0..<list.count() {
+        let s = shapes[i]
+        loca.word(glyf.count())
+        let bytes = if s.parts.count() > 0 { font_result(ottotext.composite_glyph(s.parts.span(), box: s.box), d, list[i])? }
+            else { font_result(ottotext.quadratic_glyph(s.points.span(), overlapping: true), d, list[i])? }
+        glyf.bytes(bytes.span())
+        glyf.align()
+        let g = d.glyph(list[i])
+        let advance = if let own = g { rounded(own.width) } else { rounded(info.units / 2.0) }
+        if advance < 0 || advance > 65535 { return .err(about(problem(.limit, "The advance width must be from 0 to 65,535"), glyph_name(d, list[i]).view())) }
+        hmtx.half(advance)
+        hmtx.half(s.box.left)
+        limits.add(s, shapes, advance)
+    }
+    loca.word(glyf.count())
+    // Readers need a table with at least one byte.
+    if glyf.count() == 0 { glyf.word(0) }
+    add_table(&tables, "glyf", &glyf)?
+    add_table(&tables, "loca", &loca)?
+    return add_table(&tables, "hmtx", &hmtx)
+}
+func compile_cubic(_ d: borrowing Document, _ details: Details, _ list: core.Array<Int>, _ reversed: Bool) -> Result<Compiled, Problem> {
+    let info = d.info()
+    var glyphs = core.buffer<ottotext.CubicGlyph>(capacity: list.count())
+    var names = core.buffer<core.Array<u8>>(capacity: list.count())
+    var hmtx = writer()?
+    var limits = Limits()
+    var missing = 0
+    let dot = [ottotext.QuadraticPoint(x: 0, y: 0, on_curve: true, last: true)]
+    let none = core.buffer<Shape>(capacity: 0)
+    for i in 0..<list.count() {
+        names.append(core.freeze(copied(text.bytes((if i == 0 { named(".notdef") } else { post_name(d, list[i], i) }).view()))))
+        var advance = rounded(info.units / 2.0)
+        var ink = Ink(box: ottotext.InkBounds(), inked: true)
+        if let g = d.glyph(list[i]) {
+            for part in g.components.span() { if core.is_none(d.find(part.base)) { missing += 1 } }
+            let made = cubic_glyph(d, g, i, reversed)?
+            glyphs.append(made.0)
+            ink = made.1
+            advance = made.0.advance
+        } else {
+            let shape = missing_shape(info)
+            var steps = core.buffer<ottotext.CubicStep>(capacity: 8)
+            var first = true
+            for p in shape.points.span() {
+                steps.append(if first { .move(f64(p.x), f64(p.y)) } else { .line(f64(p.x), f64(p.y)) })
+                first = p.last
+            }
+            glyphs.append(ottotext.CubicGlyph(glyph: i, advance: advance, steps: core.freeze(consume steps)))
+            ink = Ink(box: shape.box, inked: true)
+        }
+        hmtx.half(advance)
+        hmtx.half(ink.box.left)
+        limits.add(Shape(points: if ink.inked { core.freeze(copied(core.read_span(dot))) } else { empty_array<ottotext.QuadraticPoint>() },
+            parts: empty_array<ottotext.GlyphPart>(), box: ink.box, depth: 0), none.span(), advance)
+    }
+    var full = make_text()
+    put_format(&full, "\(info.family) \(info.style)")
+    var hyphened = make_text()
+    put_format(&hyphened, "\(info.family)-\(info.style)")
+    let script = details.postscript_name ?? postscript(finish_text(consume hyphened).view())
+    let titles = ottotext.CffNames(postscript: core.freeze(copied(text.bytes(script.view()))), full: core.freeze(copied(text.bytes(finish_text(consume full).view()))),
+        family: core.freeze(copied(text.bytes(info.family.view()))))
+    let table = switch ottotext.new_cff(glyphs.span(), names: names.span(), font: titles, units: rounded(info.units),
+        box: ottotext.InkBounds(left: limits.left, bottom: limits.bottom, right: limits.right, top: limits.top)) {
+        case .ok(let b): b
+        case .err(_): return .err(problem(.limit, "A glyph is too large for a font"))
+    }
+    var tables = core.buffer<ottotext.FontTable>(capacity: 16)
+    tables.append(ottotext.FontTable(tag: ottotext.font_tag("CFF "), bytes: table))
+    add_table(&tables, "hmtx", &hmtx)?
+    let pairs = mappings(d, list.span())
+    tables.append(ottotext.FontTable(tag: ottotext.font_tag("cmap"), bytes: shaped(ottotext.character_map(pairs.span()))?))
+    let left = add_layout(&tables, d, details, list.span(), pairs.span(), &limits)?
+    metric_tables(&tables, info, details, limits, list.count(), pairs.span())?
+    var maxp = writer()?
+    maxp.word(0x5000)
+    maxp.half(list.count())
+    replace_table(&tables, "maxp", shaped(maxp.finish())?)
+    name_table(&tables, info, details)?
+    post_table(&tables, d, list.span(), info, details, false)?
+    switch ottotext.font_file(tables.span(), cubic: true) {
+        case .ok(let file): return .ok(Compiled(file: consume file, glyphs: list, missing_parts: missing, left_out: left.left_out, left_out_line: left.left_out_line, prepared: left.prepared, replaced: replaced_note(left.replaced), passed: left.passed))
+        case .err(_): return .err(problem(.limit, "The font became too large"))
+    }
+}
+struct Layout {
+    let left_out: Int = 0
+    let left_out_line: Int = 0
+    var prepared: PreparedFeatures? = nil
+    var replaced: core.Array<Int>
+    var passed: core.Array<Int>
+}
+func add_layout(_ tables: inout core.Buffer<ottotext.FontTable>, _ d: borrowing Document, _ details: Details, _ order: ReadSpan<Int>,
+    _ codes: ReadSpan<ottotext.CodeMapping>, _ limits: inout Limits) -> Result<Layout, Problem> {
+    var left = Layout(replaced: empty_array<Int>(), passed: empty_array<Int>())
+    var kinds = core.buffer<Int>(capacity: order.count)
+    for _ in 0..<order.count { kinds.append(0) }
+    var types = empty_array<core.Array<Int>>()
+    var sets = core.buffer<core.Array<Int>>(capacity: 4)
+    var known = false
+    var defined = false
+    if let source = details.features {
+        let kept = prepare_features(d, order, source, details.prepared)?
+        let made = kept.made
+        left = Layout(left_out: made.left_out, left_out_line: made.left_out_line, prepared: .some(kept), replaced: empty_array<Int>(), passed: empty_array<Int>())
+        limits.context = made.context
+        if let table = made.substitutions { tables.append(ottotext.FontTable(tag: ottotext.font_tag("GSUB"), bytes: table)); defined = true }
+        for i in 0..<order.count { kinds[i] = made.classes[i] }
+        known = made.explicit_classes
+        types = made.attachments
+        sets = core.copy_to_buffer(made.mark_sets)
+    }
+    let anchors = anchor_set(d, order)
+    let categories = details.categories ?? empty_array<(text.String, Int)>()
+    if !known {
+        if categories.count() > 0 {
+            for i in 0..<order.count { kinds[i] = 0 }
+            var numbers = core.hash_map<text.String, Int>(capacity: order.count + 16)
+            for i in 0..<order.count { if let g = d.glyph(order[i]) { _ = numbers.insert(g.name, i) } }
+            for c in categories.span() { if let n = numbers.get(c.0) { kinds[n.pointee] = c.1 } }
+        } else { infer_classes(d, order, anchors, &kinds) }
+    }
+
+    let tags = right_tags(codes)
+    // Joining letters sets the space between them, so kerning comes after it.
+    var lookups = core.buffer<LookupTable>(capacity: 8)
+    let joins = cursive_lookups(d, order, tags.count() > 0, &lookups)?
+    let joined = lookups.count()
+    var passed = core.buffer<Int>(capacity: 16)
+    for i in 0..<order.count { if kinds[i] == mark_class, let g = d.glyph(order[i]), metric(g.width) == 0 { passed.append(i) } }
+    left.passed = core.freeze(consume passed)
+    var kern = KernLookups(from_left: empty_array<Int>(), from_right: empty_array<Int>())
+    if let k = d.info().kerning { kern = kern_lookups(order, k, codes, tags.count() > 0, kinds.span(), left.passed.span(), &lookups, &sets)? }
+    let kerned = lookups.count()
+    let marks = attachment_lookups(anchors, kinds.span(), &lookups, &sets)?
+    let made = [MadeFeature(tag: ottotext.font_tag("curs"), from_left: joins.from_left, from_right: joins.from_right),
+        MadeFeature(tag: ottotext.font_tag("kern"), from_left: kern.from_left, from_right: kern.from_right),
+        MadeFeature(tag: ottotext.font_tag("mark"), from_left: marks.to_letters, from_right: marks.to_letters),
+        MadeFeature(tag: ottotext.font_tag("mkmk"), from_left: marks.to_marks, from_right: marks.to_marks)]
+    var rights = core.buffer<Int>(capacity: tags.count())
+    for t in tags.span() { rights.append(ottotext.font_tag(t)) }
+    let placed = place_positions(lookups.span(), core.read_span(made), rights.span(), &left.prepared)?
+    left.replaced = placed.replaced
+    if placed.lookups.count() > 0 {
+        tables.append(ottotext.FontTable(tag: ottotext.font_tag("GPOS"), bytes: layout_table(placed.uses.span(), placed.lookups.span(), 9)?))
+        limits.context = core.max(limits.context, 2)
+    }
+    if let kept = left.prepared, kept.made.positions.lookups.count() > 0 { defined = true }
+    // Joining, attaching marks and kerning across them depend on which glyphs are marks.
+    if core.is_some(details.variations) || defined || joined > 0 || (kerned > joined && left.passed.count() > 0) || lookups.count() > kerned {
+        tables.append(ottotext.FontTable(tag: ottotext.font_tag("GDEF"), bytes: definition_table(kinds.span(), types.span(), sets.span(), details.variations)?))
+    }
+    return .ok(left)
+}
+func glyph_name(_ d: borrowing Document, _ id: Int) -> text.String { return if let g = d.glyph(id) { g.name } else { named(".notdef") } }
+func font_result<T>(_ value: Result<T, ottotext.ShapeError>, _ d: borrowing Document, _ id: Int) -> Result<T, Problem> {
+    switch consume value {
+        case .ok(let v): return .ok(consume v)
+        case .err(_): return .err(about(problem(.limit, "This glyph is too large for a font"), glyph_name(d, id).view()))
+    }
+}
+func writer() -> Result<ottotext.TableWriter, Problem> {
+    switch ottotext.table_writer() { case .ok(let w): return .ok(consume w); case .err(_): return .err(problem(.limit, "Out of memory")) }
+}
+func add_table(_ tables: inout core.Buffer<ottotext.FontTable>, _ tag: StaticString, _ w: inout ottotext.TableWriter) -> Result<(), Problem> {
+    switch w.finish() {
+        case .ok(let b): tables.append(ottotext.FontTable(tag: ottotext.font_tag(tag), bytes: b)); return .ok(())
+        case .err(_): return .err(problem(.limit, "Out of memory"))
+    }
+}
+func missing_shape(_ info: FontInfo) -> Shape {
+    let right = rounded(info.units * 0.42)
+    let left = rounded(info.units * 0.08)
+    let top = rounded(info.cap_height)
+    let line = core.max(1, rounded(info.units * 0.05))
+    var out = core.buffer<ottotext.QuadraticPoint>(capacity: 8)
+    for p in [(left, 0), (left, top), (right, top), (right, 0)] { out.append(ottotext.QuadraticPoint(x: p.0, y: p.1, on_curve: true, last: p.0 == right && p.1 == 0)) }
+    for p in [(left + line, line), (right - line, line), (right - line, top - line), (left + line, top - line)] {
+        out.append(ottotext.QuadraticPoint(x: p.0, y: p.1, on_curve: true, last: p.0 == left + line && p.1 == top - line))
+    }
+    return Shape(points: core.freeze(consume out), parts: empty_array<ottotext.GlyphPart>(), box: ottotext.InkBounds(left: left, bottom: 0, right: right, top: top), depth: 0)
+}
+
+extension Compiler {
+    mutating func shape(_ d: borrowing Document, _ g: borrowing Glyph) -> Result<Shape, Problem> {
+        var parts = core.buffer<ottotext.GlyphPart>(capacity: g.components.count())
+        var composite = g.contours.count() == 0 && g.components.count() > 0
+        for part in g.components.span() {
+            guard let number = self.numbers.get(part.base) else { continue }
+            let p = part.place
+            let made = ottotext.GlyphPart(glyph: number.pointee, dx: rounded(p.dx), dy: rounded(p.dy), xx: p.xx, xy: p.xy, yx: p.yx, yy: p.yy)
+            if !made.fits() { composite = false }
+            parts.append(made)
+        }
+        // The flattened outline gives the box, and stands in where a composite is impossible.
+        var points = core.buffer<ottotext.QuadraticPoint>(capacity: 32)
+        var depth = 0
+        self.trace(d, g, Placement(), &points, 0, &depth)?
+        let box = bounds(points.span())
+        if composite && parts.count() > 0 {
+            return .ok(Shape(points: core.freeze(consume points), parts: core.freeze(consume parts), box: box, depth: depth))
+        }
+        return .ok(Shape(points: core.freeze(consume points), parts: empty_array<ottotext.GlyphPart>(), box: box, depth: 0))
+    }
+    mutating func trace(_ d: borrowing Document, _ g: borrowing Glyph, _ place: Placement, _ out: inout core.Buffer<ottotext.QuadraticPoint>,
+        _ level: Int, _ depth: inout Int) -> Result<(), Problem> {
+        if level > max_part_depth { return .err(problem(.invalid, "The components of this glyph contain each other")) }
+        depth = core.max(depth, level)
+        for c in g.contours.span() { quadratic_contour(c.nodes.span(), place, self.tolerance, self.reversed, &out, exact: self.exact) }
+        for part in g.components.span() {
+            guard let number = self.numbers.get(part.base), let base = d.glyph(self.order[number.pointee]) else { self.missing += 1; continue }
+            self.trace(d, base, part.place.then(place), &out, level + 1, &depth)?
+            if out.count() > max_font_glyphs { return .err(problem(.limit, "This glyph has too many points")) }
+        }
+        return .ok(())
+    }
+}
+func bounds(_ points: ReadSpan<ottotext.QuadraticPoint>) -> ottotext.InkBounds {
+    if points.count == 0 { return ottotext.InkBounds() }
+    var left = points[0].x
+    var right = left
+    var bottom = points[0].y
+    var top = bottom
+    for p in points { left = core.min(left, p.x); right = core.max(right, p.x); bottom = core.min(bottom, p.y); top = core.max(top, p.y) }
+    return ottotext.InkBounds(left: left, bottom: bottom, right: right, top: top)
+}
+// The cubic-to-quadratic error is at most sqrt(3) / 36 times the third difference.
+// It falls with the cube of the subdivision count.
+func quadratic_contour(_ nodes: ReadSpan<Node>, _ place: Placement, _ tolerance: f64, _ reversed: Bool, _ out: inout core.Buffer<ottotext.QuadraticPoint>, exact: Bool = false, plan: core.Array<Int>? = nil) {
+    let n = nodes.count
+    // Single points mark places in old fonts and draw nothing.
+    if n < 2 { return }
+    var points = core.buffer<(f64, f64, Bool)>(capacity: n * 2)
+    var start = 0
+    while start < n && nodes[start].kind == .control { start += 1 }
+    if start == n {
+        for node in nodes { let p = place.apply(node.x, node.y); points.append((p.0, p.1, false)) }
+    } else {
+        let origin = place.apply(nodes[start].x, nodes[start].y)
+        var at = origin
+        var controls = core.buffer<(f64, f64)>(capacity: 4)
+        var curve = 0
+        // An open contour ends at its last point, and the closing line needs no point of its own.
+        let steps = if nodes[0].kind == .move { n - 1 } else { n }
+        points.append((at.0, at.1, true))
+        for k in 1..<(steps + 1) {
+            let node = nodes[(start + k) % n]
+            let p = place.apply(node.x, node.y)
+            if node.kind == .control { controls.append(p); continue }
+            if node.kind == .curve && controls.count() > 0 {
+                let a = if controls.count() > 1 { controls[0] } else { (at.0 + (controls[0].0 - at.0) * 2.0 / 3.0, at.1 + (controls[0].1 - at.1) * 2.0 / 3.0) }
+                let b = if controls.count() > 1 { controls[1] } else { (p.0 + (controls[0].0 - p.0) * 2.0 / 3.0, p.1 + (controls[0].1 - p.1) * 2.0 / 3.0) }
+                split_cubic(at, a, b, p, if let cuts = plan { cuts[curve] } else { cubic_cuts(at, a, b, p, tolerance) }, &points)
+                curve += 1
+            } else { for c in controls.span() { points.append((c.0, c.1, false)) } }
+            controls.clear()
+            points.append((p.0, p.1, true))
+            at = p
+        }
+        // The contour closes itself, so the first point must not come twice.
+        if nodes[0].kind != .move && points.count() > 1 { points.truncate(count: points.count() - 1) }
+    }
+    let first = out.count()
+    for k in 0..<points.count() {
+        let p = points[if reversed { points.count() - 1 - k } else { k }]
+        let x = rounded(p.0)
+        let y = rounded(p.1)
+        // Short lines can vanish when coordinates are rounded.
+        if !exact && p.2 && out.count() > first && out[out.count() - 1].on_curve && out[out.count() - 1].x == x && out[out.count() - 1].y == y { continue }
+        out.append(ottotext.QuadraticPoint(x: x, y: y, on_curve: p.2, last: false))
+    }
+    while !exact && out.count() > first + 1 && out[out.count() - 1].on_curve && out[first].on_curve && out[out.count() - 1].x == out[first].x && out[out.count() - 1].y == out[first].y {
+        out.truncate(count: out.count() - 1)
+    }
+    if out.count() - first < 2 { out.truncate(count: first); return }
+    let end = out[out.count() - 1]
+    out[out.count() - 1] = ottotext.QuadraticPoint(x: end.x, y: end.y, on_curve: end.on_curve, last: true)
+}
+func cubic_cuts(_ a: (f64, f64), _ b: (f64, f64), _ c: (f64, f64), _ d: (f64, f64), _ tolerance: f64) -> Int {
+    let x3 = d.0 - 3.0 * c.0 + 3.0 * b.0 - a.0
+    let y3 = d.1 - 3.0 * c.1 + 3.0 * b.1 - a.1
+    let error = core.sqrt(x3 * x3 + y3 * y3) * 0.04811252243246881
+    var count = 1
+    while count < max_curve_pieces && error > tolerance * f64(count * count * count) { count += 1 }
+    return count
+}
+func curve_cuts(_ nodes: ReadSpan<Node>, _ tolerance: f64) -> core.Buffer<Int> {
+    var out = core.buffer<Int>(capacity: 8)
+    let n = nodes.count
+    var start = 0
+    while start < n && nodes[start].kind == .control { start += 1 }
+    if start == n || n < 2 { return consume out }
+    var at = (nodes[start].x, nodes[start].y)
+    var controls = core.buffer<(f64, f64)>(capacity: 4)
+    for k in 1..<((if nodes[0].kind == .move { n - 1 } else { n }) + 1) {
+        let node = nodes[(start + k) % n]
+        let p = (node.x, node.y)
+        if node.kind == .control { controls.append(p); continue }
+        if node.kind == .curve && controls.count() > 0 { out.append(if controls.count() > 1 { cubic_cuts(at, controls[0], controls[1], p, tolerance) } else { 1 }) }
+        controls.clear()
+        at = p
+    }
+    return consume out
+}
+func split_cubic(_ a: (f64, f64), _ b: (f64, f64), _ c: (f64, f64), _ d: (f64, f64), _ count: Int, _ out: inout core.Buffer<(f64, f64, Bool)>) {
+    // The slope of the curve, a third of it.
+    let step = 1.0 / f64(count)
+    for i in 0..<count {
+        let t0 = f64(i) * step
+        let t1 = f64(i + 1) * step
+        let p = cubic_at(a, b, c, d, t0)
+        let q = cubic_at(a, b, c, d, t1)
+        let u = cubic_slope(a, b, c, d, t0)
+        let v = cubic_slope(a, b, c, d, t1)
+        out.append(((3.0 * (p.0 + u.0 * step + q.0 - v.0 * step) - p.0 - q.0) * 0.25, (3.0 * (p.1 + u.1 * step + q.1 - v.1 * step) - p.1 - q.1) * 0.25, false))
+        if i + 1 < count { out.append((q.0, q.1, true)) }
+    }
+}
+func cubic_at(_ a: (f64, f64), _ b: (f64, f64), _ c: (f64, f64), _ d: (f64, f64), _ t: f64) -> (f64, f64) {
+    let s = 1.0 - t
+    let k0 = s * s * s
+    let k1 = 3.0 * s * s * t
+    let k2 = 3.0 * s * t * t
+    let k3 = t * t * t
+    return (k0 * a.0 + k1 * b.0 + k2 * c.0 + k3 * d.0, k0 * a.1 + k1 * b.1 + k2 * c.1 + k3 * d.1)
+}
+func cubic_slope(_ a: (f64, f64), _ b: (f64, f64), _ c: (f64, f64), _ d: (f64, f64), _ t: f64) -> (f64, f64) {
+    let s = 1.0 - t
+    let k0 = s * s
+    let k1 = 2.0 * s * t
+    let k2 = t * t
+    return (k0 * (b.0 - a.0) + k1 * (c.0 - b.0) + k2 * (d.0 - c.0), k0 * (b.1 - a.1) + k1 * (c.1 - b.1) + k2 * (d.1 - c.1))
+}
+
+struct Limits {
+    var context: Int = 0
+    var points: Int = 0
+    var contours: Int = 0
+    var part_points: Int = 0
+    var part_contours: Int = 0
+    var parts: Int = 0
+    var depth: Int = 0
+    var inked: Bool = false
+    var left: Int = 0
+    var bottom: Int = 0
+    var right: Int = 0
+    var top: Int = 0
+    var advance: Int = 0
+    var right_bearing: Int = 0
+    var advances: Int = 0
+    var advance_count: Int = 0
+
+    mutating func add(_ s: borrowing Shape, _ all: ReadSpan<Shape>, _ advance: Int) {
+        var contours = 0
+        for p in s.points.span() { if p.last { contours += 1 } }
+        if s.parts.count() > 0 {
+            self.part_points = core.max(self.part_points, s.points.count())
+            self.part_contours = core.max(self.part_contours, contours)
+            self.parts = core.max(self.parts, s.parts.count())
+            self.depth = core.max(self.depth, s.depth)
+        } else {
+            self.points = core.max(self.points, s.points.count())
+            self.contours = core.max(self.contours, contours)
+        }
+        self.advance = core.max(self.advance, advance)
+        if advance > 0 { self.advances += advance; self.advance_count += 1 }
+        if s.points.count() == 0 { return }
+        let b = s.box
+        let bearing = advance - b.right
+        if !self.inked { self.left = b.left; self.bottom = b.bottom; self.right = b.right; self.top = b.top; self.right_bearing = bearing; self.inked = true }
+        self.left = core.min(self.left, b.left)
+        self.bottom = core.min(self.bottom, b.bottom)
+        self.right = core.max(self.right, b.right)
+        self.top = core.max(self.top, b.top)
+        self.right_bearing = core.min(self.right_bearing, bearing)
+    }
+}
+func mappings(_ d: borrowing Document, _ order: ReadSpan<Int>) -> core.Buffer<ottotext.CodeMapping> {
+    var all = core.buffer<ottotext.CodeMapping>(capacity: order.count)
+    for i in 0..<order.count {
+        guard let g = d.glyph(order[i]) else { continue }
+        for code in g.codes.span() { if code <= 0x10FFFF { all.append(ottotext.CodeMapping(code: code, glyph: i)) } }
+    }
+    var earlier = { [] (a: borrowing ottotext.CodeMapping, b: borrowing ottotext.CodeMapping) -> Bool in return a.code < b.code || (a.code == b.code && a.glyph < b.glyph) }
+    core.sort(all.mutable_span(), &earlier)
+    // The first glyph in the order wins when two claim the same character.
+    var out = core.buffer<ottotext.CodeMapping>(capacity: all.count())
+    for m in all.span() { if out.count() == 0 || out[out.count() - 1].code != m.code { out.append(m) } }
+    return consume out
+}
+func is_named(_ value: text.String, _ wanted: StaticString) -> Bool { return same(lower(value.view()).view(), wanted) }
+func metric(_ v: f64) -> Int { return core.min(32767, core.max(-32768, rounded(v))) }
+func metric_tables(_ tables: inout core.Buffer<ottotext.FontTable>, _ info: FontInfo, _ details: Details, _ limits: Limits, _ count: Int,
+    _ pairs: ReadSpan<ottotext.CodeMapping>) -> Result<(), Problem> {
+    let bold = is_named(info.style, "bold") || is_named(info.style, "bold italic")
+    let italic = is_named(info.style, "italic") || is_named(info.style, "bold italic") || details.italic_angle != 0.0
+    let ascender = metric(details.line_ascender ?? info.ascender)
+    let descender = metric(details.line_descender ?? info.descender)
+    let units = metric(info.units)
+
+    var head = writer()?
+    head.word(0x10000)
+    head.word(rounded((f64(details.major) + f64(details.minor) / 1000.0) * 65536.0))
+    head.word(0)
+    head.word(0x5F0F3CF5)
+    // Baseline at 0, left bearing at 0, and integer scaling.
+    head.half(0b1011)
+    head.half(units)
+    // Fixed timestamps in seconds since 1904 keep repeated exports byte-identical.
+    for _ in 0..<2 { head.word(0); head.word(3_786_912_000) }
+    for v in [limits.left, limits.bottom, limits.right, limits.top] { head.half(v) }
+    head.half((if bold { 1 } else { 0 }) | (if italic { 2 } else { 0 }))
+    // The smallest readable size, no direction hint, long offsets.
+    for v in [6, 2, 1, 0] { head.half(v) }
+    add_table(&tables, "head", &head)?
+
+    var hhea = writer()?
+    hhea.word(0x10000)
+    for v in [ascender, descender, metric(details.line_gap), limits.advance, limits.left, limits.right_bearing, limits.right] { hhea.half(v) }
+    // An upright caret.
+    for v in [1, 0, 0, 0, 0, 0, 0, 0, count] { hhea.half(v) }
+    add_table(&tables, "hhea", &hhea)?
+
+    var maxp = writer()?
+    maxp.word(0x10000)
+    for v in [count, limits.points, limits.contours, limits.part_points, limits.part_contours, 2, 0, 0, 0, 0, 0, 0, limits.parts, limits.depth] { maxp.half(v) }
+    add_table(&tables, "maxp", &maxp)?
+
+    var os = writer()?
+    os.half(4)
+    os.half(if limits.advance_count > 0 { limits.advances / limits.advance_count } else { 0 })
+    os.half(details.weight ?? (if bold { 700 } else { 400 }))
+    os.half(details.width)
+    os.half(0)
+    let em = info.units
+    // Subscripts, superscripts and strikeout.
+    for v in [0.65, 0.6, 0.0, 0.075, 0.65, 0.6, 0.0, 0.35, 0.05] { os.half(metric(v * em)) }
+    os.half(metric(info.x_height * 0.6))
+    os.half(0)
+    for _ in 0..<10 { os.byte(0) }
+    let ranges = unicode_ranges(pairs)
+    for r in ranges { os.word(r) }
+    os.word(0x4E4F4E45)
+    let regular = !bold && !italic
+    // The line height comes from the typographic values.
+    os.half((if italic { 1 } else { 0 }) | (if bold { 32 } else { 0 }) | (if regular { 64 } else { 0 }) | 128)
+    os.half(if pairs.count > 0 { core.min(pairs[0].code, 65535) } else { 0 })
+    os.half(if pairs.count > 0 { core.min(pairs[pairs.count - 1].code, 65535) } else { 0 })
+    os.half(ascender)
+    os.half(descender)
+    os.half(metric(details.line_gap))
+    // Some renderers clip glyphs to the Windows ascent and descent.
+    os.half(core.max(ascender, limits.top))
+    os.half(core.max(0, core.max(-descender, -limits.bottom)))
+    os.word(1)
+    os.word(0)
+    os.half(metric(info.x_height))
+    os.half(metric(info.cap_height))
+    os.half(0)
+    os.half(32)
+    os.half(limits.context)
+    return add_table(&tables, "OS/2", &os)
+}
+// Blocks of the scripts that OttoText shapes: first and last code point and the bit in OS/2.
+const range_blocks: [(Int, Int, Int); 33] = [(0x20, 0x7E, 0), (0x80, 0xFF, 1), (0x100, 0x17F, 2), (0x180, 0x24F, 3), (0x300, 0x36F, 6), (0x370, 0x3FF, 7),
+    (0x400, 0x52F, 9), (0x530, 0x58F, 10), (0x590, 0x5FF, 11), (0x600, 0x77F, 13), (0x7C0, 0x7FF, 14), (0x900, 0x97F, 15), (0x980, 0x9FF, 16),
+    (0xA00, 0xA7F, 17), (0xA80, 0xAFF, 18), (0xB00, 0xB7F, 19), (0xB80, 0xBFF, 20), (0xC00, 0xC7F, 21), (0xC80, 0xCFF, 22), (0xD00, 0xD7F, 23),
+    (0xE00, 0xE7F, 24), (0xE80, 0xEFF, 25), (0x1E00, 0x1EFF, 29), (0x2000, 0x206F, 31), (0x20A0, 0x20CF, 33), (0x3040, 0x309F, 49), (0x30A0, 0x30FF, 50),
+    (0xAC00, 0xD7AF, 56), (0x4E00, 0x9FFF, 59), (0x0F00, 0x0FFF, 70), (0x0700, 0x074F, 71), (0x0780, 0x07BF, 72), (0x0D80, 0x0DFF, 73)]
+func unicode_ranges(_ pairs: ReadSpan<ottotext.CodeMapping>) -> [Int; 4] {
+    var out = [0; 4]
+    for p in pairs {
+        for b in range_blocks { if p.code >= b.0 && p.code <= b.1 { out[b.2 / 32] = out[b.2 / 32] | (1 << (b.2 % 32)) } }
+        // Characters beyond the first plane share one bit.
+        if p.code > 0xFFFF { out[1] = out[1] | (1 << 25) }
+    }
+    return out
+}
+func postscript(_ value: text.View) -> text.String {
+    var out = make_text()
+    for b in text.bytes(value) {
+        let plain = b > 32 && b < 127 && !name_mark(b)
+        if plain && out.byte_count() < 63 { put_scalar_text(&out, Char(u32(b))) }
+    }
+    return finish_text(consume out)
+}
+func name_mark(_ b: u8) -> Bool {
+    for bad in core.string_bytes("[](){}<>/%") { if b == bad { return true } }
+    return false
+}
+func name_table(_ tables: inout core.Buffer<ottotext.FontTable>, _ info: FontInfo, _ details: Details) -> Result<(), Problem> {
+    let plain = is_named(info.style, "regular") || is_named(info.style, "bold") || is_named(info.style, "italic") || is_named(info.style, "bold italic")
+    var full = make_text()
+    put_format(&full, "\(info.family) \(info.style)")
+    let whole = finish_text(consume full)
+    var hyphened = make_text()
+    put_format(&hyphened, "\(info.family)-\(info.style)")
+    let script = details.postscript_name ?? postscript(finish_text(consume hyphened).view())
+    var version = make_text()
+    put_format(&version, "Version \(details.major).\(digits(details.minor))")
+    var unique = make_text()
+    put_format(&unique, "\(details.major).\(digits(details.minor));\(script)")
+    var names = core.buffer<(Int, text.String)>(capacity: 12)
+    if let v = details.copyright { names.append((0, v)) }
+    // Many programs know only four styles in a family. Others count as families of their own.
+    names.append((1, if plain { info.family } else { whole }))
+    names.append((2, if plain { info.style } else { named("Regular") }))
+    names.append((3, finish_text(consume unique)))
+    names.append((4, whole))
+    names.append((5, finish_text(consume version)))
+    names.append((6, script))
+    if let v = details.trademark { names.append((7, v)) }
+    if let v = details.manufacturer { names.append((8, v)) }
+    if let v = details.designer { names.append((9, v)) }
+    if let v = details.license { names.append((13, v)) }
+    if let v = details.license_url { names.append((14, v)) }
+    if !plain { names.append((16, info.family)); names.append((17, info.style)) }
+    if let more = details.more_names { for i in 0..<more.count() { names.append((first_own_name + i, more[i])) } }
+    var out = writer()?
+    var storage = writer()?
+    out.half(0)
+    out.half(names.count())
+    out.half(6 + 12 * names.count())
+    for item in names.span() {
+        let from = storage.count()
+        var at = 0
+        while at < item.1.byte_count() {
+            guard case .ok(let step) = text.scalar_at(item.1.view(), at: at) else { break }
+            let c = Int(u32(step.value))
+            if c > 0xFFFF { storage.half(0xD800 + ((c - 0x10000) >> 10)); storage.half(0xDC00 + ((c - 0x10000) & 1023)) } else { storage.half(c) }
+            at = step.next
+        }
+        if storage.count() > 65535 { return .err(problem(.limit, "The names and license of the font are too long")) }
+        for v in [3, 1, 0x409, item.0, storage.count() - from, from] { out.half(v) }
+    }
+    switch storage.finish() { case .ok(let b): out.bytes(b.span()); case .err(_): return .err(problem(.limit, "Out of memory")) }
+    return add_table(&tables, "name", &out)
+}
+func digits(_ minor: Int) -> text.String {
+    var out = make_text()
+    if minor < 100 { put_literal(&out, "0") }
+    if minor < 10 { put_literal(&out, "0") }
+    put_format(&out, "\(minor)")
+    return finish_text(consume out)
+}
+func post_table(_ tables: inout core.Buffer<ottotext.FontTable>, _ d: borrowing Document, _ order: ReadSpan<Int>, _ info: FontInfo, _ details: Details, _ named_glyphs: Bool = true) -> Result<(), Problem> {
+    var out = writer()?
+    out.word(if named_glyphs { 0x20000 } else { 0x30000 })
+    out.word(rounded(details.italic_angle * 65536.0))
+    out.half(rounded(-info.units * 0.1))
+    out.half(rounded(info.units * 0.05))
+    for _ in 0..<5 { out.word(0) }
+    if named_glyphs { post_names(&out, d, order)? }
+    return add_table(&tables, "post", &out)
+}
+func post_name(_ d: borrowing Document, _ id: Int, _ number: Int) -> text.String {
+    let name = postscript(glyph_name(d, id).view())
+    if name.byte_count() > 0 { return name }
+    var out = make_text()
+    put_format(&out, "glyph\(number)")
+    return finish_text(consume out)
+}
+func post_names(_ out: inout ottotext.TableWriter, _ d: borrowing Document, _ order: ReadSpan<Int>) -> Result<(), Problem> {
+    out.half(order.count)
+    // Number 0 is .notdef, and own names start after the 258 standard ones.
+    out.half(0)
+    if order.count + 257 > 65535 { return .err(problem(.limit, "The font has too many glyph names")) }
+    for i in 1..<order.count { out.half(257 + i) }
+    for i in 1..<order.count {
+        let name = post_name(d, order[i], i)
+        out.byte(name.byte_count())
+        out.bytes(text.bytes(name.view()))
+    }
+    return .ok(())
+}

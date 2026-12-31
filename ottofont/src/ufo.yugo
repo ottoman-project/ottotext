@@ -1,0 +1,891 @@
+import core
+import io
+import system
+import text
+
+const max_source_bytes: Int = 64 * 1024 * 1024
+const glyph_folder: StaticString = "glyphs"
+
+struct SavedGlyph {
+    let glyph: Glyph
+    let file: text.String
+    let digest: u64
+}
+struct LayerFiles {
+    let name: text.String
+    let folder: text.String
+    let contents: core.Array<u8>
+    let saved: core.Array<SavedGlyph?>
+    let fresh: Bool = false
+}
+public struct UfoSource {
+    public let path: text.String
+    // Rules in features.fea name glyphs, but the editor does not rewrite them.
+    public var features: FeatureSource? = nil
+    private var layers_: core.Array<LayerFiles>
+    private var layer_list_: core.Array<u8>?
+    private var library_: core.Array<u8>?
+    private var info_file_: core.Array<u8>?
+    private var groups_: core.Array<u8>?
+    private var kerning_: core.Array<u8>?
+    private var order_: core.Array<Int>
+    private var info_: FontInfo
+}
+public struct OpenedUfo {
+    public let document: Document
+    public let source: UfoSource
+}
+
+func digest(_ bytes: ReadSpan<u8>) -> u64 {
+    var hash: u64 = 0xcbf29ce484222325
+    for b in bytes { hash = (hash ^ u64(b)) &* 0x100000001b3 }
+    return hash
+}
+func frozen(_ value: text.String) -> core.Array<u8> {
+    guard let copy = core.try_copy_span_to_buffer(text.bytes(value.view()), allocator: core.system_allocator()) else { core.panic("Out of memory") }
+    return core.freeze(consume copy)
+}
+func disk_problem(_ e: system.Error, _ path: text.View, _ writing: Bool) -> Problem {
+    let detail: StaticString = switch e.kind {
+        case .not_found: "This was not found"
+        case .permission: "Access to this is not allowed"
+        case .exists: "This already exists"
+        case .not_directory: "This is not a folder"
+        default: if writing { "This could not be written" } else { "This could not be read" }
+    }
+    return Problem(kind: if e.kind == .exists { .exists } else if writing { .write } else { .missing }, detail: detail, file: .some(own(path)))
+}
+func open_folder(_ path: text.View) -> Result<system.Directory, Problem> uses system.Files {
+    switch system.Files.directory(text.bytes(path), allocator: core.system_allocator()) {
+        case .ok(let d): return .ok(consume d)
+        case .err(let e): return .err(disk_problem(e, path, false))
+    }
+}
+func read_entry(_ folder: borrowing system.Directory, _ name: text.View) -> Result<core.Array<u8>?, Problem> {
+    let allocator = core.system_allocator()
+    switch folder.open(text.bytes(name), options: system.OpenOptions(), allocator: allocator) {
+        case .err(let e): return if e.kind == .not_found { .ok(.none) } else { .err(disk_problem(e, name, false)) }
+        case .ok(let opened):
+            let file = io.from_system(consume opened)
+            guard case .ok(let reader) = io.buffered_reader<io.File>(consume file, capacity: 65536, allocator: allocator) else { core.panic("Out of memory") }
+            var input = consume reader
+            guard case .ok(let bytes) = input.read_all(max_bytes: max_source_bytes, allocator: allocator) else {
+                return .err(Problem(kind: .missing, detail: "This could not be read", file: .some(own(name))))
+            }
+            return .ok(.some(core.freeze(consume bytes)))
+    }
+}
+func write_entry(_ folder: borrowing system.Directory, _ name: text.View, _ bytes: ReadSpan<u8>) -> Result<(), Problem> uses system.Entropy {
+    if case .err(let e) = replace_entry(folder, text.bytes(name), bytes) { return .err(disk_problem(e, name, true)) }
+    return .ok(())
+}
+func replace_entry(_ folder: borrowing system.Directory, _ name: ReadSpan<u8>, _ bytes: ReadSpan<u8>) -> Result<(), system.Error> uses system.Entropy {
+    let allocator = core.system_allocator()
+    var permissions = 420
+    if case .ok(let old) = folder.info(name, follow_links: true, allocator: allocator) { permissions = old.permissions & 511 }
+    var temporary = system.temporary_file(parent: folder, allocator: allocator)?
+    {
+        let output = temporary.file()
+        var offset = 0
+        while offset < bytes.count { offset += output.pointee.write(bytes[offset..<bytes.count])? }
+        output.pointee.set_permissions(permissions)?
+        output.pointee.sync()?
+        output.pointee.close()?
+    }
+    folder.rename(temporary.name(), to: name, allocator: allocator)?
+    temporary.keep()
+    return .ok(())
+}
+
+public func open_ufo(_ path: text.View) -> Result<OpenedUfo, Problem> uses system.Files {
+    let folder = open_folder(path)?
+    guard let meta = read_entry(folder, text.literal("metainfo.plist"))? else {
+        return .err(Problem(kind: .missing, detail: "This folder is not a UFO font, because it has no metainfo.plist", file: .some(own(path))))
+    }
+    check_version(meta)?
+    let layer_list = read_entry(folder, text.literal("layercontents.plist"))?
+    var layer_names = one((named("public.default"), named(glyph_folder)))
+    if let bytes = layer_list { layer_names = in_file(read_layers(bytes), "layercontents.plist")? }
+    let library = read_entry(folder, text.literal("lib.plist"))?
+    let info_file = read_entry(folder, text.literal("fontinfo.plist"))?
+    let groups = read_entry(folder, text.literal("groups.plist"))?
+    let kerning = read_entry(folder, text.literal("kerning.plist"))?
+    let features = read_entry(folder, text.literal("features.fea"))?
+    var info = default_info()
+    if let bytes = info_file { info = in_file(read_info(bytes), "fontinfo.plist")? }
+
+    let layer = switch folder.directory(core.string_bytes(glyph_folder), allocator: core.system_allocator()) {
+        case .ok(let d): consume d
+        case .err(let e): return .err(disk_problem(e, text.literal(glyph_folder), false))
+    }
+    guard let contents = read_entry(layer, text.literal("contents.plist"))? else {
+        return .err(Problem(kind: .missing, detail: "This was not found", file: .some(named("glyphs/contents.plist"))))
+    }
+    let listed = in_file(read_contents(contents), "glyphs/contents.plist")?
+    var ranks = core.hash_map<text.String, Int>(capacity: listed.count() + 16)
+    if let bytes = library { in_file(read_order(bytes, &ranks), "lib.plist")? }
+    // Glyphs without a place in the order follow the others.
+    var entries = core.buffer<(Int, Int)>(capacity: listed.count())
+    for i in 0..<listed.count() {
+        var rank = listed.count() + ranks.count()
+        if let known = ranks.get(listed[i].0) { rank = known.pointee }
+        entries.append((rank, i))
+    }
+    var earlier = { [] (a: borrowing (Int, Int), b: borrowing (Int, Int)) -> Bool in return a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+    core.sort(entries.mutable_span(), &earlier)
+    var glyphs = core.buffer<Glyph>(capacity: listed.count())
+    var saved = core.buffer<SavedGlyph?>(capacity: listed.count())
+    for entry in entries.span() {
+        let item = listed[entry.1]
+        let place = joined(text.literal(glyph_folder), item.1.view())
+        guard let bytes = read_entry(layer, item.1.view())? else { return .err(Problem(kind: .missing, detail: "This was not found", file: .some(place))) }
+        switch parse_glif(bytes) {
+            case .err(let e): return .err(about(e, place.view()))
+            case .ok(let parsed):
+                var g = parsed
+                g.name = item.0
+                saved.append(.some(SavedGlyph(glyph: g, file: item.1, digest: digest(bytes.span()))))
+                glyphs.append(g)
+        }
+    }
+    if core.is_some(kerning) || core.is_some(groups) {
+        var names = core.hash_map<text.String, Int>(capacity: glyphs.count() + 16)
+        for id in 0..<glyphs.count() { _ = names.insert(glyphs[id].name, id) }
+        var firsts = core.hash_map<text.String, Int>(capacity: 64)
+        var seconds = core.hash_map<text.String, Int>(capacity: 64)
+        let first_groups = in_file(read_groups(groups, first_group_start, names, &firsts), "groups.plist")?
+        let second_groups = in_file(read_groups(groups, second_group_start, names, &seconds), "groups.plist")?
+        let pairs = if let file = kerning { in_file(read_kern_pairs(file, names, firsts, seconds), "kerning.plist")? } else { empty_array<KernPair>() }
+        info.kerning = .some(Kerning(pairs: pairs, first_groups: first_groups, second_groups: second_groups))
+    }
+    var layers = core.buffer<LayerFiles>(capacity: layer_names.count())
+    layers.append(LayerFiles(name: layer_names[0].0, folder: named(glyph_folder), contents: contents, saved: core.freeze(consume saved)))
+    if layer_names.count() > 1 {
+        var ids = core.hash_map<text.String, Int>(capacity: glyphs.count() + 16)
+        for id in 0..<glyphs.count() { _ = ids.insert(glyphs[id].name, id) }
+        for k in 1..<layer_names.count() {
+            // A layer that cannot be read is left alone, and does not keep the font from opening.
+            guard case .ok(let files) = read_layer(folder, layer_names[k].0, layer_names[k].1, ids, glyphs.count()) else { continue }
+            for id in 0..<glyphs.count() {
+                guard let s = files.saved[id] else { continue }
+                var g = glyphs[id]
+                var all = core.copy_to_buffer(g.layers)
+                all.append(LayerDrawing(layer: files.name, glyph: s.glyph))
+                g.layers = core.freeze(consume all)
+                glyphs[id] = g
+            }
+            layers.append(files)
+        }
+    }
+    let document = in_file(new_document(consume glyphs, info: info), "glyphs/contents.plist")?
+    let order = document.order()
+    return .ok(OpenedUfo(document: consume document, source: UfoSource(path: own(path), features: features_from(path, features),
+        layers_: core.freeze(consume layers), layer_list_: layer_list, library_: library, info_file_: info_file, groups_: groups, kerning_: kerning, order_: order, info_: info)))
+}
+func read_layer(_ folder: borrowing system.Directory, _ name: text.String, _ place: text.String, _ ids: borrowing core.HashMap<text.String, Int>, _ count: Int) -> Result<LayerFiles, Problem> {
+    let inside = switch folder.directory(text.bytes(place.view()), allocator: core.system_allocator()) {
+        case .ok(let d): consume d
+        case .err(let e): return .err(disk_problem(e, place.view(), false))
+    }
+    guard let contents = read_entry(inside, text.literal("contents.plist"))? else { return .err(problem(.missing, "This layer has no list of contents")) }
+    var saved = core.buffer<SavedGlyph?>(capacity: count)
+    for _ in 0..<count { saved.append(.none) }
+    for item in read_contents(contents)?.span() {
+        // Glyphs that only this layer has stay in their files.
+        guard let id = ids.get(item.0) else { continue }
+        guard let bytes = read_entry(inside, item.1.view())? else { return .err(problem(.missing, "A glyph of this layer was not found")) }
+        var g = parse_glif(bytes)?
+        g.name = item.0
+        saved[id.pointee] = .some(SavedGlyph(glyph: g, file: item.1, digest: digest(bytes.span())))
+    }
+    return .ok(LayerFiles(name: name, folder: place, contents: contents, saved: core.freeze(consume saved)))
+}
+func features_from(_ path: text.View, _ bytes: core.Array<u8>?) -> FeatureSource? uses system.Files {
+    guard let b = bytes else { return .none }
+    let folder = parent_folder(path)
+    guard case .ok(let source) = text.validate(b.span()) else {
+        var broken = read_features(named(""), folder: folder)
+        broken.fault = .some(Problem(kind: .malformed, detail: "This file is not UTF-8 text", file: .some(named("features.fea"))))
+        return .some(broken)
+    }
+    return .some(read_features(own(source), folder: folder))
+}
+extension UfoSource {
+    // Another program may write features.fea while the font is open. Returns whether it changed.
+    public mutating func reload_features() -> Bool uses system.Files {
+        guard case .ok(let folder) = open_folder(self.path.view()) else { return false }
+        guard case .ok(let bytes) = read_entry(folder, text.literal("features.fea")) else { return false }
+        let now = features_from(self.path.view(), bytes)
+        var before: u64 = 0
+        var after: u64 = 0
+        if let f = self.features { before = f.digest }
+        if let f = now { after = f.digest }
+        if before == after && core.is_some(self.features) == core.is_some(now) { return false }
+        self.features = now
+        return true
+    }
+}
+func read_categories(_ bytes: core.Array<u8>) -> Result<core.Array<(text.String, Int)>?, Problem> {
+    let p = parse_plist(bytes)?
+    let list = p.value(p.root, "public.openTypeCategories")?
+    if list < 0 || !p.xml.named(list, "dict") { return .ok(.none) }
+    var out = core.buffer<(text.String, Int)>(capacity: 64)
+    var at = p.xml.nodes[list].child
+    while at >= 0 {
+        let value = p.xml.nodes[at].next
+        if value < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        let kind = p.string(value)?
+        let number = if same(kind.view(), "base") { 1 } else if same(kind.view(), "ligature") { 2 } else if same(kind.view(), "mark") { 3 } else if same(kind.view(), "component") { 4 } else { 0 }
+        out.append((p.xml.text_of(at)?, number))
+        at = p.xml.nodes[value].next
+    }
+    return .ok(.some(core.freeze(consume out)))
+}
+func in_file<T: ?Owned>(_ value: Result<T, Problem>, _ file: StaticString) -> Result<T, Problem> from value {
+    switch consume value { case .ok(let v): return .ok(consume v); case .err(let e): return .err(about(e, text.literal(file))) }
+}
+func check_version(_ bytes: core.Array<u8>) -> Result<(), Problem> {
+    let p = in_file(parse_plist(bytes), "metainfo.plist")?
+    let version = in_file(p.value(p.root, "formatVersion"), "metainfo.plist")?
+    if version < 0 { return .err(about(problem(.malformed, "This UFO states no version"), text.literal("metainfo.plist"))) }
+    let n = in_file(p.number(version), "metainfo.plist")?
+    if n < 3.0 { return .err(problem(.unsupported, "This is an older UFO. Convert it to UFO 3 first")) }
+    if n > 3.0 { return .err(problem(.unsupported, "This UFO is newer than version 3, which is the newest supported")) }
+    return .ok(())
+}
+func read_layers(_ bytes: core.Array<u8>) -> Result<core.Array<(text.String, text.String)>, Problem> {
+    let p = parse_plist(bytes)?
+    var out = core.buffer<(text.String, text.String)>(capacity: 4)
+    var others = core.buffer<(text.String, text.String)>(capacity: 4)
+    var at = p.xml.nodes[p.root].child
+    while at >= 0 {
+        let name = p.xml.nodes[at].child
+        if name < 0 || p.xml.nodes[name].next < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A layer needs a name and a folder")) }
+        let folder = p.string(p.xml.nodes[name].next)?
+        if same(folder.view(), glyph_folder) { out.append((p.string(name)?, folder)) }
+        // A name with a slash could point outside the font.
+        else if case .ok(_) = system.entry_name(text.bytes(folder.view())) { others.append((p.string(name)?, folder)) }
+        at = p.xml.nodes[at].next
+    }
+    if out.count() != 1 { return .err(problem(.malformed, "The default layer is missing")) }
+    for o in others.span() { out.append(o) }
+    return .ok(core.freeze(consume out))
+}
+func read_contents(_ bytes: core.Array<u8>) -> Result<core.Array<(text.String, text.String)>, Problem> {
+    let p = parse_plist(bytes)?
+    if !p.xml.named(p.root, "dict") { return .err(p.xml.fail(0, "A dictionary was expected here")) }
+    var out = core.buffer<(text.String, text.String)>(capacity: 64)
+    var at = p.xml.nodes[p.root].child
+    while at >= 0 {
+        let value = p.xml.nodes[at].next
+        if !p.xml.named(at, "key") || value < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+        let name = p.xml.text_of(at)?
+        let file = p.string(value)?
+        guard valid_name(name.view()), case .ok(_) = system.entry_name(text.bytes(file.view())) else {
+            return .err(p.xml.fail(p.xml.nodes[at].outer.first, "This glyph or file name cannot be used"))
+        }
+        out.append((name, file))
+        at = p.xml.nodes[value].next
+    }
+    return .ok(core.freeze(consume out))
+}
+func read_order(_ bytes: core.Array<u8>, _ ranks: inout core.HashMap<text.String, Int>) -> Result<(), Problem> {
+    let p = parse_plist(bytes)?
+    let list = p.value(p.root, "public.glyphOrder")?
+    if list < 0 { return .ok(()) }
+    var at = p.xml.nodes[list].child
+    while at >= 0 {
+        let name = p.string(at)?
+        if !ranks.contains(name) { _ = ranks.insert(name, ranks.count()) }
+        at = p.xml.nodes[at].next
+    }
+    return .ok(())
+}
+func read_info(_ bytes: core.Array<u8>) -> Result<FontInfo, Problem> {
+    let p = parse_plist(bytes)?
+    var info = default_info()
+    let family = p.value(p.root, "familyName")?
+    if family >= 0 { info.family = p.string(family)? }
+    let style = p.value(p.root, "styleName")?
+    if style >= 0 { info.style = p.string(style)? }
+    info.units = info_number(p, "unitsPerEm", 1000.0)?
+    if !(info.units >= 16.0 && info.units <= 16384.0) { return .err(problem(.malformed, "Units per em must be from 16 to 16384")) }
+    info.ascender = info_number(p, "ascender", core.floor(info.units * 0.8))?
+    info.descender = info_number(p, "descender", -core.floor(info.units * 0.2))?
+    info.x_height = info_number(p, "xHeight", core.floor(info.units * 0.5))?
+    info.cap_height = info_number(p, "capHeight", core.floor(info.units * 0.7))?
+    let guides = p.value(p.root, "guidelines")?
+    if guides >= 0 { info.guides = .some(read_guides(p, guides)?) }
+    return .ok(info)
+}
+func read_guides(_ p: borrowing Plist, _ list: Int) -> Result<core.Array<Guide>, Problem> {
+    if !p.xml.named(list, "array") { return .err(p.xml.fail(p.xml.nodes[list].outer.first, "A list of guides was expected here")) }
+    var out = core.buffer<Guide>(capacity: 4)
+    var at = p.xml.nodes[list].child
+    while at >= 0 {
+        if !p.xml.named(at, "dict") { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A guide was expected here")) }
+        var g = Guide()
+        var n = p.value(at, "x")?
+        if n >= 0 { g.x = .some(p.number(n)?) }
+        n = p.value(at, "y")?
+        if n >= 0 { g.y = .some(p.number(n)?) }
+        n = p.value(at, "angle")?
+        if n >= 0 { g.angle = .some(p.number(n)?) }
+        n = p.value(at, "name")?
+        if n >= 0 { g.name = .some(p.string(n)?) }
+        n = p.value(at, "color")?
+        if n >= 0 { g.color = .some(p.string(n)?) }
+        n = p.value(at, "identifier")?
+        if n >= 0 { g.identifier = .some(p.string(n)?) }
+        if core.is_none(g.x) && core.is_none(g.y) { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "This guide has no position")) }
+        out.append(g)
+        at = p.xml.nodes[at].next
+    }
+    return .ok(core.freeze(consume out))
+}
+func guides_value(_ list: ReadSpan<Guide>) -> text.String {
+    var out = make_text()
+    put_literal(&out, "<array>\n")
+    for g in list {
+        put_literal(&out, "    <dict>\n")
+        for v in [("x", g.x), ("y", g.y), ("angle", g.angle)] {
+            if let n = v.1 { put_format(&out, "      <key>\(v.0)</key>\n      \(number_value(n))\n") }
+        }
+        for v in [("name", g.name), ("color", g.color), ("identifier", g.identifier)] {
+            if let t = v.1 { put_format(&out, "      <key>\(v.0)</key>\n      \(string_value(t))\n") }
+        }
+        put_literal(&out, "    </dict>\n")
+    }
+    put_literal(&out, "  </array>")
+    return finish_text(consume out)
+}
+func info_number(_ p: borrowing Plist, _ key: StaticString, _ usual: f64) -> Result<f64, Problem> {
+    let node = p.value(p.root, key)?
+    return if node < 0 { .ok(usual) } else { p.number(node) }
+}
+
+func put_value(_ bytes: core.Array<u8>?, _ key: StaticString, _ value: text.View) -> Result<core.Array<u8>, Problem> {
+    var file = make_text()
+    put_literal(&file, plist_start)
+    put_literal(&file, "<dict>\n</dict>\n</plist>\n")
+    let p = parse_plist(bytes ?? frozen(finish_text(consume file)))?
+    let old = p.value(p.root, key)?
+    if old >= 0 { return .ok(splice(p.xml.bytes.span(), one(Splice(place: p.xml.nodes[old].outer, value: own(value))).span())) }
+    var added = make_text()
+    let whole = p.xml.nodes[p.root].outer
+    let end = p.xml.nodes[p.root].inner.end
+    // The dictionary may be a single empty tag.
+    let empty = end == whole.end
+    if empty { put_literal(&added, "<dict>\n") }
+    put_literal(&added, "  <key>")
+    put_escaped(&added, text.literal(key))
+    put_literal(&added, "</key>\n  ")
+    put_view(&added, value)
+    put_literal(&added, "\n")
+    if empty { put_literal(&added, "</dict>") }
+    let place = if empty { whole } else { line_start(p.xml.bytes.span(), end) }
+    return .ok(splice(p.xml.bytes.span(), one(Splice(place: place, value: finish_text(consume added))).span()))
+}
+func line_start(_ d: ReadSpan<u8>, _ at: Int) -> Piece {
+    var p = at
+    while p > 0 && (d[p - 1] == 32 || d[p - 1] == 9) { p -= 1 }
+    let place = if p > 0 && d[p - 1] == 10 { p } else { at }
+    return Piece(first: place, end: place)
+}
+func string_value(_ value: text.String) -> text.String {
+    var out = make_text()
+    put_literal(&out, "<string>")
+    put_escaped(&out, value.view())
+    put_literal(&out, "</string>")
+    return finish_text(consume out)
+}
+func number_value(_ value: f64) -> text.String {
+    var out = make_text()
+    let whole = value == core.floor(value)
+    put_literal(&out, if whole { "<integer>" } else { "<real>" })
+    put_number(&out, value)
+    put_literal(&out, if whole { "</integer>" } else { "</real>" })
+    return finish_text(consume out)
+}
+func rename_texts(_ p: borrowing Plist, _ top: Int, _ wanted: StaticString, _ names: borrowing core.HashMap<text.String, text.String>,
+    _ edits: inout core.Buffer<Splice>) -> Result<(), Problem> {
+    let whole = p.xml.nodes[top].outer
+    for i in top..<p.xml.nodes.count() {
+        if p.xml.nodes[i].outer.first >= whole.end { break }
+        if !p.xml.named(i, wanted) { continue }
+        let old = p.xml.text_of(i)?
+        if let new = names.get(old) {
+            var value = make_text()
+            put_escaped(&value, new.pointee.view())
+            edits.append(Splice(place: p.xml.nodes[i].inner, value: finish_text(consume value)))
+        }
+    }
+    return .ok(())
+}
+func rename_file(_ bytes: core.Array<u8>?, _ wanted: StaticString, _ names: borrowing core.HashMap<text.String, text.String>) -> Result<core.Array<u8>?, Problem> {
+    guard let old = bytes else { return .ok(.none) }
+    let p = parse_plist(old)?
+    var edits = core.buffer<Splice>(capacity: 4)
+    rename_texts(p, p.root, wanted, names, &edits)?
+    return .ok(.some(if edits.count() == 0 { old } else { splice(old.span(), edits.span()) }))
+}
+
+// File names must work on systems that ignore case, so capital letters get an underscore.
+public func glyph_file_name(_ name: text.View, _ taken: borrowing core.HashSet<text.String>, start: StaticString = "", ending: StaticString = ".glif") -> text.String {
+    var stem = make_text()
+    let b = text.bytes(name)
+    var at = 0
+    var part = make_text()
+    while at < b.count && stem.byte_count() < 180 {
+        guard case .ok(let step) = text.scalar_at(name, at: at) else { break }
+        let c = u32(step.value)
+        let plain = c < 128 && c > 32 && c != 127 && !illegal_in_file(u8(c))
+        if c == 46 && at > 0 {
+            put_part_name(&stem, part.view())
+            put_literal(&stem, ".")
+            part.clear()
+        } else if plain && !(c == 46) {
+            put_scalar_text(&part, step.value)
+            if c >= 65 && c <= 90 { put_literal(&part, "_") }
+        } else if c >= 128 { put_format(&part, "u\(hex_code(Int(c)))_") }
+        else { put_literal(&part, "_") }
+        at = step.next
+    }
+    put_part_name(&stem, part.view())
+    let base = finish_text(consume stem)
+    var attempt = 0
+    while true {
+        var file = make_text()
+        put_literal(&file, start)
+        put_view(&file, base.view())
+        if attempt > 0 { put_format(&file, "_\(attempt)") }
+        put_literal(&file, ending)
+        let candidate = finish_text(consume file)
+        if !taken.contains(lower(candidate.view())) { return candidate }
+        attempt += 1
+    }
+}
+func illegal_in_file(_ b: u8) -> Bool {
+    for bad in core.string_bytes("\"*+/:<>?[\\]|()") { if b == bad { return true } }
+    return false
+}
+func put_part_name(_ out: inout text.MutableString, _ part: text.View) {
+    let reserved: [StaticString; 24] = ["con", "prn", "aux", "clock$", "nul", "a:-z:", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+    let small = lower(part)
+    for word in reserved { if same(small.view(), word) { put_literal(&out, "_"); break } }
+    put_view(&out, part)
+}
+func lower(_ value: text.View) -> text.String {
+    var out = core.buffer<u8>(capacity: text.byte_count(value))
+    for b in text.bytes(value) { out.append(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    guard case .ok(let view) = text.validate(out.span()) else { core.panic("Broken text piece") }
+    return own(view)
+}
+
+// One file to write or, without bytes, to delete.
+struct PlannedFile {
+    // Its number, or -1 for a file outside the layers.
+    let layer: Int
+    let name: text.String
+    let bytes: core.Array<u8>?
+    // What the file held when it was last read or written. None means it must not exist yet.
+    let digest: u64?
+    let glyph: Int = -1
+}
+struct SavePlan {
+    let files: core.Array<PlannedFile>
+    let layers: core.Array<LayerFiles>
+}
+func in_layer(_ g: Glyph, _ layer: text.String, _ main: Bool) -> Glyph? {
+    if main { var out = g; out.layers = empty_array<LayerDrawing>(); return .some(out) }
+    for l in g.layers.span() {
+        if l.layer != layer { continue }
+        var out = l.glyph
+        out.name = g.name
+        out.layers = empty_array<LayerDrawing>()
+        return .some(out)
+    }
+    return .none
+}
+func empty_contents() -> core.Array<u8> {
+    var empty = make_text()
+    put_literal(&empty, plist_start)
+    put_literal(&empty, "<dict>\n</dict>\n</plist>\n")
+    return frozen(finish_text(consume empty))
+}
+func layer_entry(_ name: text.String, _ folder: text.String) -> text.String {
+    var out = make_text()
+    put_format(&out, "  <array>\n    \(string_value(name))\n    \(string_value(folder))\n  </array>\n")
+    return finish_text(consume out)
+}
+extension UfoSource {
+    public func default_layer() -> text.String { return self.layers_[0].name }
+    private func planned(_ out: inout core.Buffer<PlannedFile>, _ name: StaticString, _ old: core.Array<u8>?, _ new: core.Array<u8>?, _ layer: Int = -1) {
+        guard let bytes = new else { return }
+        var before: u64? = .none
+        if let known = old {
+            if known == bytes { return }
+            before = .some(digest(known.span()))
+        }
+        out.append(PlannedFile(layer: layer, name: named(name), bytes: .some(bytes), digest: before))
+    }
+    private func all_layers(_ d: borrowing Document) -> Result<core.Array<LayerFiles>, Problem> {
+        var out = core.copy_to_buffer(self.layers_)
+        var known = core.hash_set<text.String>(capacity: 8)
+        for l in out.span() { _ = known.insert(l.name) }
+        var folders = core.hash_set<text.String>(capacity: 8)
+        var listed = false
+        for id in d.order().span() {
+            guard let g = d.glyph(id) else { continue }
+            for l in g.layers.span() {
+                if known.contains(l.layer) { continue }
+                _ = known.insert(l.layer)
+                if !listed {
+                    listed = true
+                    if let bytes = self.layer_list_ {
+                        for item in read_layers(bytes)?.span() {
+                            // A layer that could not be read must keep its name and its folder.
+                            if item.0 == l.layer { return .err(Problem(kind: .invalid, detail: "This layer has files that cannot be read. Use another name", item: .some(l.layer))) }
+                            _ = folders.insert(lower(item.1.view()))
+                        }
+                    }
+                }
+                let attempt = glyph_file_name(l.layer.view(), folders, start: "glyphs.", ending: "")
+                _ = folders.insert(lower(attempt.view()))
+                out.append(LayerFiles(name: l.layer, folder: attempt, contents: empty_contents(), saved: empty_array<SavedGlyph?>(), fresh: true))
+            }
+        }
+        return .ok(core.freeze(consume out))
+    }
+    private func plan(_ d: borrowing Document) -> Result<SavePlan, Problem> {
+        var out = core.buffer<PlannedFile>(capacity: 8)
+        var names = core.hash_map<text.String, text.String>(capacity: 4)
+        let layers = self.all_layers(d)?
+        var fresh = make_text()
+        for k in 0..<layers.count() {
+            switch self.plan_layer(d, layers[k], k, &out, &names) { case .ok(_): {}; case .err(let e): return .err(about(e, joined(layers[k].folder.view(), text.literal("contents.plist")).view())) }
+            if layers[k].fresh { put_view(&fresh, layer_entry(layers[k].name, layers[k].folder).view()) }
+        }
+        if fresh.byte_count() > 0 {
+            var usual = make_text()
+            put_literal(&usual, plist_start)
+            put_format(&usual, "<array>\n\(layer_entry(layers[0].name, layers[0].folder))</array>\n</plist>\n")
+            let p = in_file(parse_plist(self.layer_list_ ?? frozen(finish_text(consume usual))), "layercontents.plist")?
+            let place = line_start(p.xml.bytes.span(), p.xml.nodes[p.root].inner.end)
+            self.planned(&out, "layercontents.plist", self.layer_list_, .some(splice(p.xml.bytes.span(), one(Splice(place: place, value: finish_text(consume fresh))).span())))
+        }
+        var groups = self.groups_
+        var kerning = self.kerning_
+        if names.count() > 0 {
+            groups = in_file(rename_file(groups, "string", names), "groups.plist")?
+            kerning = in_file(rename_file(kerning, "key", names), "kerning.plist")?
+        }
+        let old = self.info_.kern()
+        let new = d.info().kern()
+        self.planned(&out, "groups.plist", self.groups_, in_file(new_groups_file(groups, d, old, new), "groups.plist")?)
+        self.planned(&out, "kerning.plist", self.kerning_, in_file(new_kerning_file(kerning, d, old, new), "kerning.plist")?)
+        self.planned(&out, "lib.plist", self.library_, in_file(self.new_library(d, names), "lib.plist")?)
+        self.planned(&out, "fontinfo.plist", self.info_file_, in_file(self.new_info(d.info()), "fontinfo.plist")?)
+        return .ok(SavePlan(files: core.freeze(consume out), layers: layers))
+    }
+    private func plan_layer(_ d: borrowing Document, _ layer: LayerFiles, _ number: Int, _ out: inout core.Buffer<PlannedFile>, _ names: inout core.HashMap<text.String, text.String>) -> Result<(), Problem> {
+        var removed = core.buffer<PlannedFile>(capacity: 0)
+        var taken = core.hash_set<text.String>(capacity: layer.saved.count() + 16)
+        var renamed = core.hash_map<text.String, text.String>(capacity: 4)
+        let list = parse_plist(layer.contents)?
+        // Files of deleted glyphs keep their names until the end of this save.
+        for item in read_contents(layer.contents)?.span() { _ = taken.insert(lower(item.1.view())) }
+        var edits = core.buffer<Splice>(capacity: 4)
+        var added = make_text()
+        var gone = core.hash_set<text.String>(capacity: 4)
+        var owned = core.hash_set<text.String>(capacity: layer.saved.count() + 16)
+        var wanted = core.hash_set<text.String>(capacity: layer.saved.count() + 16)
+        for id in 0..<core.max(d.id_limit(), layer.saved.count()) {
+            let known: SavedGlyph? = if id < layer.saved.count() { layer.saved[id] } else { .none }
+            if let old = known { _ = owned.insert(old.glyph.name) }
+            guard let full = d.glyph(id), let g = in_layer(full, layer.name, number == 0) else {
+                if let old = known {
+                    removed.append(PlannedFile(layer: number, name: old.file, bytes: .none, digest: .some(old.digest), glyph: id))
+                    _ = gone.insert(old.glyph.name)
+                }
+                continue
+            }
+            _ = wanted.insert(g.name)
+            if let old = known {
+                if old.glyph == g { continue }
+                if old.glyph.name != g.name {
+                    _ = renamed.insert(old.glyph.name, g.name)
+                    if number == 0 { _ = names.insert(old.glyph.name, g.name) }
+                }
+                out.append(PlannedFile(layer: number, name: old.file, bytes: .some(frozen(write_glif(g))), digest: .some(old.digest), glyph: id))
+            } else {
+                let file = glyph_file_name(g.name.view(), taken)
+                _ = taken.insert(lower(file.view()))
+                put_literal(&added, "  <key>")
+                put_escaped(&added, g.name.view())
+                put_literal(&added, "</key>\n  ")
+                put_view(&added, string_value(file).view())
+                put_literal(&added, "\n")
+                out.append(PlannedFile(layer: number, name: file, bytes: .some(frozen(write_glif(g))), digest: .none, glyph: id))
+            }
+        }
+        var at = list.xml.nodes[list.root].child
+        var from = list.xml.nodes[list.root].inner.first
+        while at >= 0 {
+            let value = list.xml.nodes[at].next
+            let name = list.xml.text_of(at)?
+            // Only another layer can list glyphs that the font does not have. If one of them stands in the way, its file stays, but is not listed any more.
+            if gone.contains(name) || (!owned.contains(name) && wanted.contains(name)) { edits.append(Splice(place: Piece(first: from, end: list.xml.nodes[value].outer.end), value: named(""))) }
+            else if let new = renamed.get(name) {
+                var escaped = make_text()
+                put_escaped(&escaped, new.pointee.view())
+                edits.append(Splice(place: list.xml.nodes[at].inner, value: finish_text(consume escaped)))
+            }
+            from = list.xml.nodes[value].outer.end
+            at = list.xml.nodes[value].next
+        }
+        if added.byte_count() > 0 {
+            let whole = list.xml.nodes[list.root].outer
+            let end = list.xml.nodes[list.root].inner.end
+            if end == whole.end {
+                var filled = make_text()
+                put_literal(&filled, "<dict>\n")
+                put_view(&filled, added.view())
+                put_literal(&filled, "</dict>")
+                edits.append(Splice(place: whole, value: finish_text(consume filled)))
+            } else {
+                // An entry that was just deleted may reach up to the closing tag.
+                let place = line_start(layer.contents.span(), end)
+                edits.append(Splice(place: place, value: finish_text(consume added)))
+            }
+        }
+        self.planned(&out, "contents.plist", if layer.fresh { .none } else { .some(layer.contents) }, .some(splice(layer.contents.span(), edits.span())), number)
+        for r in removed.span() { out.append(r) }
+        return .ok(())
+    }
+    private func new_info(_ info: FontInfo) -> Result<core.Array<u8>?, Problem> {
+        var file = self.info_file_
+        let old = self.info_
+        if info.family != old.family { file = .some(put_value(file, "familyName", string_value(info.family).view())?) }
+        if info.style != old.style { file = .some(put_value(file, "styleName", string_value(info.style).view())?) }
+        if info.units != old.units { file = .some(put_value(file, "unitsPerEm", number_value(info.units).view())?) }
+        if info.ascender != old.ascender { file = .some(put_value(file, "ascender", number_value(info.ascender).view())?) }
+        if info.descender != old.descender { file = .some(put_value(file, "descender", number_value(info.descender).view())?) }
+        if info.x_height != old.x_height { file = .some(put_value(file, "xHeight", number_value(info.x_height).view())?) }
+        if info.cap_height != old.cap_height { file = .some(put_value(file, "capHeight", number_value(info.cap_height).view())?) }
+        if !same_guides(info.guides, old.guides) { file = .some(put_value(file, "guidelines", guides_value(info.shared_guides().span()).view())?) }
+        return .ok(file)
+    }
+    private func new_library(_ d: borrowing Document, _ names: borrowing core.HashMap<text.String, text.String>) -> Result<core.Array<u8>?, Problem> {
+        var file = self.library_
+        if let bytes = file, names.count() > 0 {
+            let p = parse_plist(bytes)?
+            var edits = core.buffer<Splice>(capacity: 4)
+            var at = p.xml.nodes[p.root].child
+            while at >= 0 {
+                let value = p.xml.nodes[at].next
+                if value < 0 { return .err(p.xml.fail(p.xml.nodes[at].outer.first, "A key and its value were expected here")) }
+                let key = p.xml.text_of(at)?
+                if same(key.view(), "public.postscriptNames") || same(key.view(), "public.openTypeCategories") { rename_texts(p, value, "key", names, &edits)? }
+                if same(key.view(), "public.skipExportGlyphs") || same(key.view(), "public.glyphOrder") { rename_texts(p, value, "string", names, &edits)? }
+                at = p.xml.nodes[value].next
+            }
+            if edits.count() > 0 { file = .some(splice(bytes.span(), edits.span())) }
+        }
+        if d.order() == self.order_ { return .ok(file) }
+        var list = make_text()
+        put_literal(&list, "<array>\n")
+        var present = core.hash_set<text.String>(capacity: d.order().count() + 16)
+        for id in d.order().span() {
+            guard let g = d.glyph(id) else { continue }
+            _ = present.insert(g.name)
+            put_literal(&list, "    ")
+            put_view(&list, string_value(g.name).view())
+            put_literal(&list, "\n")
+        }
+        // Names of glyphs that were never in this font keep a place at the end.
+        if let bytes = file {
+            var ranks = core.hash_map<text.String, Int>(capacity: 16)
+            read_order(bytes, &ranks)?
+            for saved in self.layers_[0].saved.span() { if let s = saved { _ = present.insert(if let new = names.get(s.glyph.name) { new.pointee } else { s.glyph.name }) } }
+            let p = parse_plist(bytes)?
+            let old = p.value(p.root, "public.glyphOrder")?
+            var at = if old < 0 { -1 } else { p.xml.nodes[old].child }
+            while at >= 0 {
+                let name = p.string(at)?
+                if !present.contains(name) {
+                    put_literal(&list, "    ")
+                    put_view(&list, string_value(name).view())
+                    put_literal(&list, "\n")
+                }
+                at = p.xml.nodes[at].next
+            }
+        }
+        put_literal(&list, "  </array>")
+        return .ok(.some(put_value(file, "public.glyphOrder", list.view())?))
+    }
+    public func conflicts(_ d: borrowing Document) -> Result<core.Array<text.String>, Problem> uses system.Files {
+        let folder = open_folder(self.path.view())?
+        var out = core.buffer<text.String>(capacity: 0)
+        let plan = self.plan(d)?
+        for file in plan.files.span() {
+            let place = if file.layer >= 0 { joined(plan.layers[file.layer].folder.view(), file.name.view()) } else { file.name }
+            var now: u64? = .none
+            if let bytes = read_entry(folder, place.view())? { now = .some(digest(bytes.span())) }
+            if now != file.digest { out.append(place) }
+        }
+        return .ok(core.freeze(consume out))
+    }
+    // Check conflicts first unless the person agreed to overwrite them. After a failure, saving again continues where this stopped.
+    public mutating func save(_ d: inout Document) -> Result<(), Problem> uses system.Files, system.Entropy {
+        let plan = self.plan(d)?
+        let folder = open_folder(self.path.view())?
+        // The layers first, and then the files that name them.
+        var layers = core.buffer<LayerFiles>(capacity: plan.layers.count())
+        for k in 0..<plan.layers.count() { layers.append(save_layer(folder, d, plan, k)?) }
+        for file in plan.files.span() { if file.layer < 0, let bytes = file.bytes { write_entry(folder, file.name.view(), bytes.span())? } }
+        self.layers_ = core.freeze(consume layers)
+        for file in plan.files.span() {
+            if file.layer >= 0 { continue }
+            let n = file.name.view()
+            if same(n, "lib.plist") { self.library_ = file.bytes }
+            else if same(n, "layercontents.plist") { self.layer_list_ = file.bytes }
+            else if same(n, "fontinfo.plist") { self.info_file_ = file.bytes }
+            else if same(n, "groups.plist") { self.groups_ = file.bytes }
+            else if same(n, "kerning.plist") { self.kerning_ = file.bytes }
+        }
+        self.order_ = d.order()
+        self.info_ = d.info()
+        d.mark_saved()
+        return .ok(())
+    }
+}
+
+func save_layer(_ folder: borrowing system.Directory, _ d: borrowing Document, _ plan: borrowing SavePlan, _ number: Int) -> Result<LayerFiles, Problem> uses system.Entropy {
+    let before = plan.layers[number]
+    var any = false
+    for file in plan.files.span() { if file.layer == number { any = true } }
+    if !any { return .ok(before) }
+    let name = before.folder.view()
+    // An earlier attempt to save may have made the folder already.
+    if before.fresh, case .err(let e) = folder.create_directory(text.bytes(name), allocator: core.system_allocator()), e.kind != .exists { return .err(disk_problem(e, name, true)) }
+    let inside = switch folder.directory(text.bytes(name), allocator: core.system_allocator()) {
+        case .ok(let f): consume f
+        case .err(let e): return .err(disk_problem(e, name, true))
+    }
+    var saved = core.copy_to_buffer(before.saved)
+    while saved.count() < d.id_limit() { saved.append(.none) }
+    var contents = before.contents
+    // Update the contents list before removing files it used to reference.
+    for file in plan.files.span() {
+        if file.layer != number { continue }
+        guard let bytes = file.bytes else {
+            if case .err(let e) = inside.remove(text.bytes(file.name.view()), allocator: core.system_allocator()), e.kind != .not_found { return .err(disk_problem(e, file.name.view(), true)) }
+            saved[file.glyph] = .none
+            continue
+        }
+        write_entry(inside, file.name.view(), bytes.span())?
+        if file.glyph < 0 { contents = bytes; continue }
+        if let whole = d.glyph(file.glyph), let g = in_layer(whole, before.name, number == 0) { saved[file.glyph] = .some(SavedGlyph(glyph: g, file: file.name, digest: digest(bytes.span()))) }
+    }
+    return .ok(LayerFiles(name: before.name, folder: before.folder, contents: contents, saved: core.freeze(consume saved)))
+}
+
+func make_folder(_ parent: borrowing system.Directory, _ name: text.View) -> Result<system.Directory, Problem> {
+    let allocator = core.system_allocator()
+    if case .err(let e) = parent.create_directory(text.bytes(name), allocator: allocator) { return .err(disk_problem(e, name, true)) }
+    switch parent.directory(text.bytes(name), allocator: allocator) {
+        case .ok(let d): return .ok(consume d)
+        case .err(let e): return .err(disk_problem(e, name, true))
+    }
+}
+// Start a new UFO. The folder must not exist yet. The first save fills it with the glyphs.
+public func create_ufo(_ path: text.View) -> Result<UfoSource, Problem> uses system.Files, system.Entropy {
+    let here = open_folder(text.literal("."))?
+    let folder = make_folder(here, path)?
+    let layer = make_folder(folder, text.literal(glyph_folder))?
+    let files: [(StaticString, StaticString); 2] = [
+        ("metainfo.plist", "<dict>\n  <key>creator</key>\n  <string>com.ottotext.ottofont</string>\n  <key>formatVersion</key>\n  <integer>3</integer>\n</dict>\n</plist>\n"),
+        ("layercontents.plist", "<array>\n  <array>\n    <string>public.default</string>\n    <string>glyphs</string>\n  </array>\n</array>\n</plist>\n")]
+    for file in files {
+        var out = make_text()
+        put_literal(&out, plist_start)
+        put_literal(&out, file.1)
+        write_entry(folder, text.literal(file.0), text.bytes(out.view()))?
+    }
+    let contents = empty_contents()
+    write_entry(layer, text.literal("contents.plist"), contents.span())?
+    // Values that no font has, so that the first save writes every one.
+    let none = FontInfo(family: named(""), style: named(""), units: 0.0, ascender: 0.1, descender: 0.1, x_height: 0.1, cap_height: 0.1)
+    return .ok(UfoSource(path: own(path), layers_: one(LayerFiles(name: named("public.default"), folder: named(glyph_folder), contents: contents, saved: empty_array<SavedGlyph?>())),
+        layer_list_: read_entry(folder, text.literal("layercontents.plist"))?, library_: .none, info_file_: .none, groups_: .none, kerning_: .none, order_: empty_array<Int>(), info_: none))
+}
+const max_folder_depth: Int = 32
+func copy_folder(_ from: borrowing system.Directory, _ to: borrowing system.Directory, _ depth: Int) -> Result<(), Problem> uses system.Entropy {
+    let allocator = core.system_allocator()
+    if depth > max_folder_depth { return .err(problem(.limit, "The font holds too many folders inside each other")) }
+    guard case .ok(let listing) = from.entries() else { return .err(problem(.missing, "The font folder could not be read")) }
+    var entries = consume listing
+    while true {
+        guard case .ok(let next) = entries.next(allocator: allocator) else { return .err(problem(.missing, "The font folder could not be read")) }
+        guard let entry = next else { return .ok(()) }
+        guard case .ok(let name) = text.validate(entry.name.span()) else { return .err(problem(.unsupported, "A file name in the font is not UTF-8")) }
+        if same(name, ".") || same(name, "..") { continue }
+        guard case .ok(let info) = from.info(entry.name.span(), follow_links: true, allocator: allocator) else {
+            return .err(Problem(kind: .missing, detail: "This could not be read", file: .some(own(name))))
+        }
+        if info.kind == .directory {
+            guard case .ok(let inner) = from.directory(entry.name.span(), allocator: allocator) else {
+                return .err(Problem(kind: .missing, detail: "This could not be read", file: .some(own(name))))
+            }
+            let made = make_folder(to, name)?
+            copy_folder(inner, made, depth + 1)?
+        } else if let bytes = read_entry(from, name)? { write_entry(to, name, bytes.span())? }
+    }
+}
+extension UfoSource {
+    public func save_copy(_ d: inout Document, to path: text.View) -> Result<UfoSource, Problem> uses system.Files, system.Entropy {
+        let folder = open_folder(self.path.view())?
+        let here = open_folder(text.literal("."))?
+        let target = make_folder(here, path)?
+        copy_folder(folder, target, 0)?
+        var next = UfoSource(path: own(path), features: self.features, layers_: self.layers_, layer_list_: self.layer_list_, library_: self.library_,
+            info_file_: self.info_file_, groups_: self.groups_, kerning_: self.kerning_,
+            order_: self.order_, info_: self.info_)
+        next.save(&d)?
+        return .ok(consume next)
+    }
+}
+extension UfoSource {
+    public func details() -> Result<Details, Problem> {
+        var out = if let bytes = self.info_file_ { in_file(read_details(bytes), "fontinfo.plist")? } else { Details() }
+        out.features = self.features
+        if let library = self.library_ { out.categories = in_file(read_categories(library), "lib.plist")? }
+        return .ok(out)
+    }
+}
+func info_text(_ p: borrowing Plist, _ key: StaticString) -> Result<text.String?, Problem> {
+    let node = p.value(p.root, key)?
+    return if node < 0 { .ok(.none) } else { .ok(.some(p.string(node)?)) }
+}
+func read_details(_ bytes: core.Array<u8>) -> Result<Details, Problem> {
+    let p = parse_plist(bytes)?
+    var out = Details()
+    if p.value(p.root, "openTypeOS2WeightClass")? >= 0 { out.weight = .some(core.min(1000, core.max(1, Int(info_number(p, "openTypeOS2WeightClass", 400.0)?)))) }
+    out.width = core.min(9, core.max(1, Int(info_number(p, "openTypeOS2WidthClass", 5.0)?)))
+    out.major = core.min(32767, core.max(0, Int(info_number(p, "versionMajor", 1.0)?)))
+    out.minor = core.min(999, core.max(0, Int(info_number(p, "versionMinor", 0.0)?)))
+    out.italic_angle = core.min(90.0, core.max(-90.0, info_number(p, "italicAngle", 0.0)?))
+    for key in ["openTypeOS2TypoAscender", "openTypeHheaAscender"] { if p.value(p.root, key)? >= 0 { out.line_ascender = .some(info_number(p, key, 0.0)?) } }
+    for key in ["openTypeOS2TypoDescender", "openTypeHheaDescender"] { if p.value(p.root, key)? >= 0 { out.line_descender = .some(info_number(p, key, 0.0)?) } }
+    for key in ["openTypeOS2TypoLineGap", "openTypeHheaLineGap"] { out.line_gap = info_number(p, key, out.line_gap)? }
+    out.postscript_name = info_text(p, "postscriptFontName")?
+    out.copyright = info_text(p, "copyright")?
+    out.trademark = info_text(p, "trademark")?
+    out.manufacturer = info_text(p, "openTypeNameManufacturer")?
+    out.designer = info_text(p, "openTypeNameDesigner")?
+    out.license = info_text(p, "openTypeNameLicense")?
+    out.license_url = info_text(p, "openTypeNameLicenseURL")?
+    return .ok(out)
+}

@@ -1,0 +1,33 @@
+import core
+import text
+
+func reset_at_line_end(_ k: Int) -> Bool {
+    return k == bidi_ws || isolate(k) || k == bidi_pdi || k == bidi_bn || k == bidi_lre || k ==
+        bidi_rle || k == bidi_lro || k == bidi_rlo || k == bidi_pdf
+}
+// One level per scalar for a single, unwrapped paragraph. X9 removals are represented by -1.
+public func embedding_levels(_ input: text.View, direction: BaseDirection = .auto)
+    -> Result<core.Array<Int>, ShapeError> {
+    let paragraph = bidi_paragraph(input, direction)?
+    var result = allocate<Int>(paragraph.chars.count(), core.system_allocator())?
+    for row in paragraph.chars.span() {
+        append(&result, if row.removed { -1 } else { row.level })?
+    }
+    var reset = true
+    var i = result.count()
+    while i > 0 {
+        i -= 1
+        let row = paragraph.chars[i]
+        if row.original == bidi_b || row.original == bidi_s {
+            result[i] = paragraph.base
+            reset = true
+        } else if reset && reset_at_line_end(row.original) {
+            if !row.removed {
+                result[i] = paragraph.base
+            }
+        } else {
+            reset = false
+        }
+    }
+    return freeze(consume result)
+}

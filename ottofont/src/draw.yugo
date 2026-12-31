@@ -1,0 +1,353 @@
+import core
+import text
+
+extension Editor {
+    public func scene() -> Scene {
+        var s = Scene(steps: core.buffer<Step>(capacity: 1024))
+        if let g = self.open_glyph() {
+            s.clip(0.0, 0.0, self.width, self.canvas_height())
+            if self.peek { self.draw_plain(&s, g) } else { self.draw_glyph(&s, g) }
+            s.unclip()
+        } else { self.draw_grid(&s) }
+        self.draw_strip(&s)
+        return consume s
+    }
+    func draw_plain(_ s: inout Scene, _ g: Glyph) {
+        var list = core.buffer<Contour>(capacity: 8)
+        flattened(self.document, g, Placement(), &list)
+        s.contours(list.span(), self.view)
+        s.fill(.ink)
+    }
+    func draw_glyph(_ s: inout Scene, _ g: Glyph) {
+        let v = self.view
+        let info = self.document.info()
+        let bottom = self.canvas_height()
+        if v.scale >= 8.0 {
+            let low = v.font(0.0, bottom)
+            let high = v.font(self.width, 0.0)
+            for i in Int(core.floor(low.x))..<(Int(core.ceil(high.x)) + 1) { let x = v.x + f64(i) * v.scale; s.move(x, 0.0); s.line(x, bottom) }
+            for i in Int(core.floor(low.y))..<(Int(core.ceil(high.y)) + 1) { let y = v.y - f64(i) * v.scale; s.move(0.0, y); s.line(self.width, y) }
+            s.stroke(.panel)
+        }
+        self.draw_image(&s, g)
+        let left = v.x
+        let right = v.x + g.width * v.scale
+        let lines: [(f64, StaticString); 5] = [(info.ascender, "ascender"), (info.cap_height, "cap height"), (info.x_height, "x-height"), (0.0, "baseline"), (info.descender, "descender")]
+        for l in lines {
+            let y = v.y - l.0 * v.scale
+            s.rule(0.0, y, self.width, y, if l.0 == 0.0 { .muted } else { .line })
+            s.write(named(l.1), 8.0, y - 4.0, size: 10.0, tint: .muted)
+        }
+        s.rule(left, 0.0, left, bottom, .line)
+        s.rule(right, 0.0, right, bottom, .line)
+        let shared = info.shared_guides()
+        for i in 0..<shared.count() { self.draw_guide(&s, shared[i], self.is_selected(Item(kind: .font_guide, index: i))) }
+        for i in 0..<g.guides.count() { self.draw_guide(&s, g.guides[i], self.is_selected(Item(kind: .guide, index: i))) }
+        self.draw_around(&s)
+        self.draw_layer(&s, g)
+        if self.others.count() > 0 { s.contours(self.others.span(), v); s.stroke(.guide) }
+        for i in 0..<g.components.count() {
+            var holder = blank_glyph(g.name)
+            holder.components = one(g.components[i])
+            var list = core.buffer<Contour>(capacity: 4)
+            flattened(self.document, holder, Placement(), &list)
+            s.contours(list.span(), v)
+            s.fill(if self.is_selected(Item(kind: .component, index: i)) { .selected } else { .muted })
+            if list.count() == 0 { let p = v.screen(Spot(x: g.components[i].place.dx, y: g.components[i].place.dy)); s.write(g.components[i].base, p.x, p.y, size: 11.0, tint: .warning) }
+        }
+        if g.contours.count() > 0 {
+            s.contours(g.contours.span(), v)
+            s.fill(.fill)
+            s.contours(g.contours.span(), v)
+            s.stroke(.ink, width: 1.25)
+        }
+        if self.show_curvature { self.draw_curvature(&s, g) }
+        for c in 0..<g.contours.count() { self.draw_points(&s, g.contours[c], c) }
+        for i in 0..<g.anchors.count() {
+            let p = v.screen(Spot(x: g.anchors[i].x, y: g.anchors[i].y))
+            let tint: Tint = if self.is_selected(Item(kind: .anchor, index: i)) { .selected } else { .anchor }
+            s.move(p.x, p.y - 5.0)
+            s.line(p.x + 5.0, p.y)
+            s.line(p.x, p.y + 5.0)
+            s.line(p.x - 5.0, p.y)
+            s.close()
+            s.fill(tint)
+            if let name = g.anchors[i].name { s.write(name, p.x + 8.0, p.y + 4.0, size: 11.0, tint: tint) }
+        }
+        if let h = self.pending, self.pen >= 0 && self.pen < g.contours.count() {
+            let nodes = g.contours[self.pen].nodes
+            let a = v.screen(spot(nodes[nodes.count() - 1]))
+            let b = v.screen(h)
+            s.rule(a.x, a.y, b.x, b.y, .control)
+            s.round(b.x, b.y, 3.0)
+            s.fill(.selected)
+        }
+        switch self.gesture {
+            case .marquee(let from, _):
+                let a = v.screen(from)
+                let b = v.screen(self.line_end)
+                s.box(core.min(a.x, b.x), core.min(a.y, b.y), core.abs(a.x - b.x), core.abs(a.y - b.y))
+                s.stroke(.accent)
+            case .lasso(_): self.draw_lasso(&s)
+            case .line(let from): self.draw_line(&s, g, from)
+            default: {}
+        }
+    }
+    func draw_guide(_ s: inout Scene, _ g: Guide, _ chosen: Bool) {
+        guard let line = guide_line(g) else { return }
+        let v = self.view
+        let far = line.1.times((self.width + self.height) * 2.0 / v.scale)
+        let middle = v.font(self.width / 2.0, self.canvas_height() / 2.0).minus(line.0)
+        let near = line.0.plus(line.1.times(middle.x * line.1.x + middle.y * line.1.y))
+        let a = v.screen(near.minus(far))
+        let b = v.screen(near.plus(far))
+        s.rule(a.x, a.y, b.x, b.y, if chosen { .selected } else { .guide })
+    }
+    func draw_line(_ s: inout Scene, _ g: Glyph, _ from: Spot) {
+        let a = self.view.screen(from)
+        let b = self.view.screen(self.line_end)
+        s.rule(a.x, a.y, b.x, b.y, if self.tool == .knife { .warning } else { .accent }, width: 1.5)
+        var cuts = core.buffer<Cut>(capacity: 8)
+        var list = core.buffer<Contour>(capacity: 8)
+        flattened(self.document, g, Placement(), &list, own: true)
+        for i in 0..<list.count() { line_crossings(list[i].nodes.span(), from, self.line_end, i, &cuts) }
+        sorted_cuts(&cuts)
+        for c in cuts.span() { let p = self.view.screen(c.place); s.round(p.x, p.y, 3.0); s.fill(.warning) }
+        if self.tool != .measure { return }
+        for i in 1..<core.max(1, cuts.count()) {
+            let p = self.view.screen(cuts[i - 1].place.toward(cuts[i].place, 0.5))
+            let length = cuts[i].place.minus(cuts[i - 1].place).length()
+            if length * self.view.scale > 24.0 { s.write(tenths(length), p.x, p.y - 6.0, size: 11.0, tint: .ink, centered: true) }
+        }
+        var label = make_text()
+        let d = self.line_end.minus(from)
+        put_format(&label, "\(tenths(d.length()))  (\(tenths(d.x)), \(tenths(d.y)))")
+        s.write(finish_text(consume label), b.x + 10.0, b.y - 8.0, size: 12.0, tint: .accent)
+    }
+    func draw_points(_ s: inout Scene, _ c: Contour, _ index: Int) {
+        let v = self.view
+        let nodes = c.nodes
+        let n = nodes.count()
+        for g in segments(nodes.span()).span() {
+            if g.controls == 0 { continue }
+            let a = v.screen(spot(nodes[g.from]))
+            let b = v.screen(spot(nodes[(g.from + 1) % n]))
+            let p = v.screen(spot(nodes[(g.from + g.controls) % n]))
+            let q = v.screen(spot(nodes[g.to]))
+            s.move(a.x, a.y)
+            s.line(b.x, b.y)
+            s.move(p.x, p.y)
+            s.line(q.x, q.y)
+        }
+        s.stroke(.control)
+        // Handles first, so that a point covers a handle that lies on it.
+        for k in 0..<(2 * n) {
+            let i = k % n
+            if (nodes[i].kind == .control) != (k < n) { continue }
+            let p = v.screen(spot(nodes[i]))
+            if p.x < -10.0 || p.y < -10.0 || p.x > self.width + 10.0 || p.y > self.height { continue }
+            let chosen = self.is_selected(Item(kind: .node, index: i, contour: index))
+            let r = if chosen { 4.5 } else { 3.5 }
+            if nodes[i].kind == .control { s.round(p.x, p.y, if chosen { 4.0 } else { 2.5 }) }
+            else if nodes[i].smooth { s.round(p.x, p.y, r) }
+            else { s.box(p.x - r, p.y - r, r * 2.0, r * 2.0) }
+            s.fill(if chosen { .selected } else if nodes[i].kind == .control { .control } else { .accent })
+        }
+        let all = segments(nodes.span())
+        if all.count() == 0 { return }
+        let first = pieces(nodes.span(), all[0])[0]
+        let a = v.screen(first.at(0.0))
+        let d = v.screen(first.at(0.02)).minus(a)
+        let length = d.length()
+        if length < 0.0001 { return }
+        let u = d.times(1.0 / length)
+        let tip = a.plus(u.times(17.0))
+        let back = a.plus(u.times(9.0))
+        s.move(tip.x, tip.y)
+        s.line(back.x - u.y * 4.0, back.y + u.x * 4.0)
+        s.line(back.x + u.y * 4.0, back.y - u.x * 4.0)
+        s.close()
+        s.fill(.accent)
+    }
+    func draw_strip(_ s: inout Scene) {
+        let top = self.canvas_height()
+        s.box(0.0, top, self.width, self.height - top)
+        s.fill(.panel)
+        s.rule(0.0, top + 0.5, self.width, top + 0.5, .line)
+        s.clip(0.0, top, self.width, self.height - top)
+        let v = self.strip_view()
+        for g in self.strip.span() {
+            let x = v.x + g.x * v.scale
+            if x > self.width || x + g.advance * v.scale < -200.0 { continue }
+            guard let glyph = self.document.glyph(g.id) else { continue }
+            var list = core.buffer<Contour>(capacity: 8)
+            flattened(self.document, glyph, Placement(), &list)
+            if list.count() == 0 { continue }
+            s.contours(list.span(), View(scale: v.scale, x: x, y: v.y - g.y * v.scale))
+            s.fill(if let open = self.glyph, open == g.id { .accent } else { .ink })
+        }
+        if let p = self.pair, p.right < self.strip.count() {
+            let x = v.x + self.strip[p.right].x * v.scale
+            s.rule(x, top + 6.0, x, self.height - 22.0, .selected)
+            if self.strip_message.byte_count() == 0 { s.write(self.pair_text(p), 16.0, self.height - 8.0, size: 11.0, tint: .muted) }
+        }
+        if self.strip_message.byte_count() > 0 { s.write(self.strip_message, 16.0, self.height - 8.0, size: 11.0, tint: .warning) }
+        s.unclip()
+    }
+
+    func pair_text(_ p: KernChoice) -> text.String {
+        let k = self.document.info().kern()
+        let rule = k.rule(p.first, p.second)
+        let first = if rule < 0 { k.side(p.first, false) } else { k.pairs[rule].first }
+        let second = if rule < 0 { k.side(p.second, true) } else { k.pairs[rule].second }
+        var out = make_text()
+        if rule < 0 { put_literal(&out, "No kerning between ") } else { put_format(&out, "Kerning \(number_text(k.pairs[rule].value)) between ") }
+        put_side(&out, k, self.document, first, false)
+        put_literal(&out, " and ")
+        put_side(&out, k, self.document, second, true)
+        return finish_text(consume out)
+    }
+
+    public func shown_glyphs() -> core.Array<Int> {
+        if self.search.byte_count() == 0 && self.filter == .all { return self.document.order() }
+        var out = core.buffer<Int>(capacity: 64)
+        let small = lower(self.search.view())
+        let codes = typed_codes(self.search.view())
+        for id in self.document.order().span() {
+            guard let g = self.document.glyph(id), self.passes(g) else { continue }
+            var found = contains_text(text.bytes(lower(g.name.view()).view()), text.bytes(small.view()))
+            if let list = codes { for c in list.span() { if includes(g.codes.span(), c) { found = true } } }
+            if found { out.append(id) }
+        }
+        return core.freeze(consume out)
+    }
+    func columns() -> Int { return core.max(1, Int((self.width - 16.0) / cell_width)) }
+    mutating func reveal() {
+        if self.cells.count() == 0 { return }
+        let shown = self.shown_glyphs()
+        for i in 0..<shown.count() {
+            if shown[i] != self.cells[0] { continue }
+            let y = 8.0 + f64(i / self.columns()) * cell_height
+            if y < self.scroll { self.scroll = y - 8.0 }
+            if y + cell_height > self.scroll + self.canvas_height() { self.scroll = y + cell_height - self.canvas_height() + 8.0 }
+        }
+        self.limit_scroll(shown.count())
+    }
+    mutating func limit_scroll(_ count: Int) {
+        let rows = (count + self.columns() - 1) / self.columns()
+        self.scroll = core.max(0.0, core.min(self.scroll, f64(rows) * cell_height + 16.0 - self.canvas_height()))
+    }
+    func cell_at(_ x: f64, _ y: f64) -> Int? {
+        let column = Int(core.floor((x - 8.0) / cell_width))
+        let row = Int(core.floor((y + self.scroll - 8.0) / cell_height))
+        if y > self.canvas_height() || column < 0 || column >= self.columns() || row < 0 { return .none }
+        let shown = self.shown_glyphs()
+        let i = row * self.columns() + column
+        return if i < shown.count() { .some(shown[i]) } else { .none }
+    }
+    mutating func grid_event(_ e: Event) {
+        let shown = self.shown_glyphs()
+        switch e.kind {
+            case .scroll: self.scroll -= e.dy; self.limit_scroll(shown.count())
+            case .down:
+                if e.y > self.canvas_height() { self.strip_click(e); return }
+                guard let id = self.cell_at(e.x, e.y) else { self.cells.clear(); return }
+                if e.clicks == 2 { self.open(id); return }
+                if !e.shift { self.cells.clear() }
+                if !includes(self.cells.span(), id) { self.cells.append(id) }
+            case .arrow:
+                if shown.count() == 0 { return }
+                var at = -1
+                if self.cells.count() > 0 { for i in 0..<shown.count() { if shown[i] == self.cells[self.cells.count() - 1] { at = i } } }
+                let by = [-1, 1, self.columns(), -self.columns()][core.min(3, core.max(0, e.code))]
+                let next = if at < 0 { 0 } else { at + by }
+                if next < 0 || next >= shown.count() { return }
+                self.cells.clear()
+                self.cells.append(shown[next])
+                self.reveal()
+            default: {}
+        }
+    }
+    mutating func grid_command(_ c: Command) {
+        switch c {
+            case .select_all: self.cells.clear(); for id in self.shown_glyphs().span() { self.cells.append(id) }
+            case .escape: if self.cells.count() > 0 { self.cells.clear() } else if self.filter != .all { self.show_only(.all) }
+            case .copy: if self.cells.count() == 1 { self.clip = self.document.glyph(self.cells[0]) }
+            case .delete:
+                if let why = self.locked { self.message = why; return }
+                if !self.can_delete_glyphs { self.say("Other tables of this font refer to glyph numbers, so glyphs cannot be deleted. Open the glyph to clear it"); return }
+                for id in self.cells.span() { if case .err(let e) = self.document.remove(id) { self.report(e) } }
+                self.prune()
+            case .duplicate:
+                if !self.may_add() { return }
+                if self.cells.count() != 1 { self.say("Select one glyph to duplicate"); return }
+                guard let g = self.document.glyph(self.cells[0]) else { return }
+                var n = 1
+                while true {
+                    var copy = g
+                    var name = make_text()
+                    put_format(&name, "\(g.name).alt\(digits(n))")
+                    copy.name = finish_text(consume name)
+                    copy.codes = empty_array<Int>()
+                    n += 1
+                    if core.is_some(self.document.find(copy.name)) { continue }
+                    switch self.document.add(copy) {
+                        case .ok(let id): self.cells.clear(); self.cells.append(id); self.reveal()
+                        case .err(let e): self.report(e)
+                    }
+                    return
+                }
+            default: {}
+        }
+    }
+    func draw_grid(_ s: inout Scene) {
+        let info = self.document.info()
+        let shown = self.shown_glyphs()
+        let columns = self.columns()
+        let bottom = self.canvas_height()
+        s.clip(0.0, 0.0, self.width, bottom)
+        if shown.count() == 0 {
+            s.write(named(if self.search.byte_count() > 0 { "No glyph matches the search" } else if self.filter != .all { "No glyph matches the filter. Press Escape to show all" } else { "This font is empty. Add a glyph with Command-Shift-N" }), self.width / 2.0, bottom / 2.0, size: 14.0, tint: .muted, centered: true)
+        }
+        let first = core.max(0, Int((self.scroll - 8.0) / cell_height)) * columns
+        for i in first..<core.max(first, shown.count()) {
+            let x = 8.0 + f64(i % columns) * cell_width
+            let y = 8.0 + f64(i / columns) * cell_height - self.scroll
+            if y > bottom { break }
+            guard let g = self.document.glyph(shown[i]) else { continue }
+            let chosen = includes(self.cells.span(), shown[i])
+            s.box(x + 3.0, y + 3.0, cell_width - 6.0, cell_height - 6.0)
+            s.fill(if chosen { .chosen } else { .panel })
+            let scale = (cell_height - 44.0) / core.max(1.0, info.ascender - info.descender)
+            var list = core.buffer<Contour>(capacity: 8)
+            flattened(self.document, g, Placement(), &list)
+            if list.count() > 0 {
+                s.clip(x + 3.0, y + 3.0, cell_width - 6.0, core.max(0.0, core.min(cell_height - 26.0, bottom - y - 3.0)))
+                s.contours(list.span(), View(scale: scale, x: x + cell_width / 2.0 - g.width * scale / 2.0, y: y + 10.0 + info.ascender * scale))
+                s.fill(.ink)
+                s.unclip()
+                s.clip(0.0, 0.0, self.width, bottom)
+            }
+            if let m = mark_of(g) { s.box(x + 3.0, y + cell_height - 7.0, cell_width - 6.0, 4.0); s.fill_shade(m) }
+            s.write(short_name(g.name), x + cell_width / 2.0, y + cell_height - 11.0, size: 10.5, tint: if chosen { .ink } else { .muted }, centered: true)
+        }
+        s.unclip()
+    }
+}
+func put_side(_ out: inout text.MutableString, _ k: Kerning, _ d: borrowing Document, _ side: Int, _ second: Bool) {
+    if side >= 0 { put_view(&out, glyph_name(d, side).view()) } else { put_format(&out, "group \(k.groups(second)[-1 - side].name)") }
+}
+func short_name(_ name: text.String) -> text.String {
+    if text.scalar_count(name.view()) <= 14 { return name }
+    var out = make_text()
+    var at = 0
+    for _ in 0..<13 { if case .ok(let step) = text.scalar_at(name.view(), at: at) { put_scalar_text(&out, step.value); at = step.next } }
+    put_literal(&out, "…")
+    return finish_text(consume out)
+}
+func tenths(_ value: f64) -> text.String { return number_text(core.floor(value * 10.0 + 0.5) / 10.0) }
+func contains_text(_ d: ReadSpan<u8>, _ wanted: ReadSpan<u8>) -> Bool {
+    if wanted.count > d.count { return false }
+    for i in 0...(d.count - wanted.count) { if core.bytes_equal(d[i..<(i + wanted.count)], wanted) { return true } }
+    return false
+}

@@ -1,0 +1,10 @@
+[package]
+name = "ottofont_app"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[dependencies]
+ottotext = { path = "../.." }
+ottofont = { path = "../../ottofont" }
+font_window = { path = "../../native/font_window" }

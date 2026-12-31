@@ -1,0 +1,72 @@
+import core
+import text
+
+public enum ProblemKind: core.Equatable, core.Format {
+    case missing
+    case malformed
+    case unsupported
+    case conflict
+    case exists
+    case write
+    case limit
+    case invalid
+}
+public struct Problem {
+    public let kind: ProblemKind
+    public let detail: StaticString
+    public let file: text.String? = nil
+    // Counted from 1, or 0 when the problem has no place in the file.
+    public let line: Int = 0
+    public let item: text.String? = nil
+
+    public func describe() -> text.String {
+        var out = make_text()
+        if let file = self.file {
+            put_view(&out, file.view())
+            if self.line > 0 { put_format(&out, ":\(self.line)") }
+            put_literal(&out, ": ")
+        }
+        put_literal(&out, self.detail)
+        if let item = self.item { put_literal(&out, ": "); put_view(&out, item.view()) }
+        return finish_text(consume out)
+    }
+}
+func problem(_ kind: ProblemKind, _ detail: StaticString) -> Problem { return Problem(kind: kind, detail: detail) }
+func about(_ p: Problem, _ file: text.View) -> Problem {
+    return Problem(kind: p.kind, detail: p.detail, file: .some(own(file)), line: p.line, item: p.item)
+}
+
+// The editor stops when memory runs out, so text helpers have no failure of their own.
+func make_text() -> text.MutableString {
+    guard case .ok(let out) = text.mutable_string(capacity: 32) else { core.panic("Out of memory") }
+    return consume out
+}
+func finish_text(_ value: text.MutableString) -> text.String {
+    guard case .ok(let out) = text.share(consume value) else { core.panic("Out of memory") }
+    return out
+}
+func put_view(_ out: inout text.MutableString, _ value: text.View) {
+    if case .err(_) = out.append(value) { core.panic("Out of memory") }
+}
+func put_literal(_ out: inout text.MutableString, _ value: StaticString) { put_view(&out, text.literal(value)) }
+func put_format<F: ?Owned & core.Format>(_ out: inout text.MutableString, _ value: F) {
+    if case .err(_) = out.append_format(consume value) { core.panic("Out of memory") }
+}
+// Whole numbers have no decimal point, as other font tools write them.
+func put_number(_ out: inout text.MutableString, _ value: f64) {
+    if core.abs(value) < 1.0e15 && value == core.floor(value) { put_format(&out, "\(Int(value))") } else { put_format(&out, "\(value)") }
+}
+public func own(_ value: text.View) -> text.String {
+    var out = make_text()
+    put_view(&out, value)
+    return finish_text(consume out)
+}
+public func named(_ value: StaticString) -> text.String { return own(text.literal(value)) }
+func same(_ a: text.View, _ b: StaticString) -> Bool { return text.equal(a, text.literal(b)) }
+func joined(_ folder: text.View, _ name: text.View) -> text.String {
+    var out = make_text()
+    put_view(&out, folder)
+    put_literal(&out, "/")
+    put_view(&out, name)
+    return finish_text(consume out)
+}

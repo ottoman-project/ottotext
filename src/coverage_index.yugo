@@ -1,0 +1,81 @@
+import core
+
+// A plan stores one 64-bit mask per glyph. Stages sharing a bit may add work but
+// can never hide a matching lookup. This keeps storage bounded for large CJK faces.
+const lookup_mask_bits: Int = 64
+func stage_bit(_ index: Int) -> u64 {
+    return u64(1) << u64(index % lookup_mask_bits)
+}
+
+func add_coverage(
+    _ data: Reader,
+    _ base: Int,
+    _ mask: u64,
+    _ bits: inout core.Buffer<u64>,
+    _ budget: inout ShapeBuffer
+) -> Result<(), ShapeError> {
+    let format = data.u16(base)?
+    let records = data.u16(base + 2)?
+    if format != 1 && format != 2 {
+        return .err(failure(.unsupported_lookup, base))
+    }
+    let stride = if format == 1 { 2 } else { 6 }
+    for r in 0..<records {
+        let p = base + 4 + r * stride
+        let first = data.u16(p)?
+        let last = if format == 1 { first } else { data.u16(p + 2)? }
+        if last < first {
+            return .err(failure(.invalid_font, p))
+        }
+        spend(&budget, last - first + 1)?
+        let end = core.min(last + 1, bits.count())
+        for glyph in first..<end {
+            bits[glyph] = bits[glyph] | mask
+        }
+    }
+    return .ok(())
+}
+
+// Format 3 starts with three uint16 fields and, in a chained context,
+// one extra uint16 offset per backtrack coverage before the first input.
+func first_input_field(_ data: Reader, _ p: Int, _ chained: Bool) -> Result<Int, ShapeError> {
+    return .ok(p + 6 + (if chained { 2 * data.u16(p + 2)? } else { 0 }))
+}
+
+func lookup_index(
+    _ data: Reader,
+    _ stages: ReadSpan<Stage>,
+    _ positioning: Bool,
+    _ glyphs: Int,
+    _ budget: inout ShapeBuffer
+) -> Result<core.Array<u64>, ShapeError> {
+    guard var bits = core.try_buffer_zeroed<u64>(count: if stages.count == 0 { 0 } else { glyphs }, allocator: budget.slots.allocator()) else {
+        return .err(failure(.allocation, 0))
+    }
+    if stages.count == 0 {
+        return freeze(consume bits)
+    }
+    let extension_kind = if positioning { 9 } else { 7 }
+    let context_kind = if positioning { 7 } else { 5 }
+    for n in 0..<stages.count {
+        let entry = stages[n].entry
+        for j in 0..<entry.count {
+            var p = entry.offset + data.u16(entry.offset + 6 + j * 2)?
+            var kind = entry.kind
+            if kind == extension_kind {
+                kind = data.u16(p + 2)?
+                p += data.u32(p + 4)?
+            }
+            var field = p + 2
+            if (kind == context_kind || kind == context_kind + 1) && data.u16(p)? == 3 {
+                field = first_input_field(data, p, kind != context_kind)?
+            }
+            let relative = data.u16(field)?
+            if relative == 0 {
+                return .err(failure(.invalid_font, field))
+            }
+            add_coverage(data, p + relative, stage_bit(n), &bits, &budget)?
+        }
+    }
+    return freeze(consume bits)
+}

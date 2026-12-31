@@ -1,0 +1,713 @@
+import core
+import text
+import unicode
+
+// Captions from SubRip (SRT) and WebVTT files. Times are milliseconds.
+public struct CuePlace {
+    public var writing_mode: WritingMode = .horizontal_tb
+    // Lines count from the top, or from the bottom when negative. A percentage measures the screen.
+    // None puts the caption after the last line, at the bottom of the screen.
+    public var line: f64? = .none
+    public var percent: Bool = false
+    // Which part of the caption lies on the line: 0 for its start, 0.5 for the center and 1 for the end.
+    public var line_part: f64 = 0.0
+    // Percentages along the lines, and the part of the caption at that position.
+    public var position: f64? = .none
+    public var position_part: f64? = .none
+    public var size: f64 = 100.0
+    public var align: TextAlignment = .center
+    public var chosen: Bool = false
+    // A place on the number pad, from 1 at the bottom left to 9 at the top right, instead of the values above.
+    public var pad: Int = 0
+    var ends: Bool = false
+}
+// The text after this offset is sung or spoken from this time.
+public struct CueMark {
+    public let at: Int
+    public let offset: Int
+}
+public struct Cue {
+    public let start: Int
+    public let end: Int
+    public let source: text.String
+    public let styles: core.Array<StyleSpan>
+    public let ruby: core.Array<Ruby>
+    public let marks: core.Array<CueMark>
+    public let place: CuePlace
+
+    public func spans(_ base: StyleSpan) -> Result<core.Array<StyleSpan>, ShapeError> {
+        var out = allocate<StyleSpan>(self.styles.count() * 2 + 1, core.system_allocator())?
+        var at = 0
+        for own in self.styles.span() {
+            if own.range.start > at { append(&out, plain_span(base, at, own.range.start))? }
+            var both = plain_span(base, own.range.start, own.range.end)
+            both.bold = both.bold || own.bold
+            both.italic = both.italic || own.italic
+            both.underline = both.underline || own.underline
+            both.strikethrough = both.strikethrough || own.strikethrough
+            if let ink = own.ink { both.ink = .some(ink) }
+            if own.language_tag != 0 { both.language_tag = own.language_tag }
+            append(&out, both)?
+            at = own.range.end
+        }
+        if at < self.source.byte_count() { append(&out, plain_span(base, at, self.source.byte_count()))? }
+        return freeze(consume out)
+    }
+    public func highlights(_ at: Int, mode: HighlightMode = .fill, ink: Ink? = .none) -> Result<core.Array<Highlight>?, ShapeError> {
+        if self.marks.count() == 0 { return .ok(.none) }
+        var parts = allocate<text.ByteRange>(self.marks.count() + 1, core.system_allocator())?
+        var from = 0
+        // Text before the first mark starts with the caption.
+        var current = if self.marks[0].offset > 0 { 0 } else { -1 }
+        for mark in self.marks.span() {
+            if mark.offset > from { append(&parts, text.ByteRange(start: from, end: mark.offset))?; from = mark.offset }
+            if mark.at <= at { current = parts.count() }
+        }
+        if from < self.source.byte_count() { append(&parts, text.ByteRange(start: from, end: self.source.byte_count()))? }
+        let progress = if mode != .word { core.min(parts.count(), current + 1) } else if current < 0 { parts.count() } else { current }
+        return .ok(.some(highlight_words(parts.span(), progress: f64(progress), mode: mode, ink: ink)?))
+    }
+}
+func plain_span(_ base: StyleSpan, _ start: Int, _ end: Int) -> StyleSpan {
+    var out = base
+    out.range = text.ByteRange(start: start, end: end)
+    return out
+}
+public struct SubtitleTime {
+    public let start: Int
+    public let end: Int
+}
+public struct Subtitles {
+    public let cues: core.Array<Cue>
+    public let skipped: Int
+    let longest: Int
+
+    public func active(_ at: Int) -> Result<core.Array<Int>, ShapeError> {
+        var out = allocate<Int>(2, core.system_allocator())?
+        var low = 0
+        var high = self.cues.count()
+        while low < high {
+            let mid = (low + high) / 2
+            if self.cues[mid].start + self.longest < at { low = mid + 1 } else { high = mid }
+        }
+        while low < self.cues.count() && self.cues[low].start <= at {
+            if self.cues[low].end > at { append(&out, low)? }
+            low += 1
+        }
+        return freeze(consume out)
+    }
+    // Stretches of time in which the screen stays the same. Words that change color split them further.
+    public func times(words: Bool = false) -> Result<core.Array<SubtitleTime>, ShapeError> {
+        let alloc = core.system_allocator()
+        var stops = allocate<Int>(self.cues.count() * 2, alloc)?
+        for cue in self.cues.span() {
+            append(&stops, cue.start)?
+            append(&stops, cue.end)?
+            if words { for mark in cue.marks.span() { append(&stops, mark.at)? } }
+        }
+        var before = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+        core.sort(stops.mutable_span(), &before)
+        var out = allocate<SubtitleTime>(stops.count(), alloc)?
+        for i in 1..<core.max(1, stops.count()) {
+            if stops[i] == stops[i - 1] || self.active(stops[i - 1])?.count() == 0 { continue }
+            append(&out, SubtitleTime(start: stops[i - 1], end: stops[i]))?
+        }
+        return freeze(consume out)
+    }
+}
+
+const max_cues: Int = 200_000
+const cue_bold: Int = 1
+const cue_italic: Int = 2
+const cue_underline: Int = 3
+const cue_strike: Int = 4
+const cue_color: Int = 5
+const cue_language: Int = 6
+const cue_ruby: Int = 7
+const cue_reading: Int = 8
+const cue_other: Int = 9
+
+struct CueTag {
+    let kind: Int
+    let ink: Ink? = .none
+    let language: Int = 0
+}
+struct CueReader {
+    let web: Bool
+    let start: Int
+    let end: Int
+    var out: text.MutableString
+    var reading: text.MutableString
+    var tags: core.Buffer<CueTag>
+    var spans: core.Buffer<StyleSpan>
+    var ruby: core.Buffer<Ruby>
+    var marks: core.Buffer<CueMark>
+    var place: CuePlace
+    var span_start: Int = 0
+    var base_start: Int = -1
+    var in_reading: Bool = false
+    var visible: Bool = false
+
+    mutating func put(_ value: text.View) -> Result<(), ShapeError> {
+        if self.in_reading { return core.map_error(self.reading.append(value), text_error) }
+        for b in text.bytes(value) { if b > 32 { self.visible = true } }
+        return core.map_error(self.out.append(value), text_error)
+    }
+    mutating func flush() -> Result<(), ShapeError> {
+        let end = self.out.byte_count()
+        var style = StyleSpan(range: text.ByteRange(start: self.span_start, end: end))
+        var plain = true
+        for tag in self.tags.span() {
+            if tag.kind == cue_bold { style.bold = true; plain = false }
+            if tag.kind == cue_italic { style.italic = true; plain = false }
+            if tag.kind == cue_underline { style.underline = true; plain = false }
+            if tag.kind == cue_strike { style.strikethrough = true; plain = false }
+            if tag.kind == cue_color, let ink = tag.ink { style.ink = .some(ink); plain = false }
+            if tag.kind == cue_language && tag.language != 0 { style.language_tag = tag.language; plain = false }
+        }
+        if !plain && end > self.span_start { append(&self.spans, style)? }
+        self.span_start = end
+        return .ok(())
+    }
+    mutating func open(_ tag: CueTag) -> Result<(), ShapeError> {
+        self.flush()?
+        if tag.kind == cue_ruby { self.base_start = self.out.byte_count() }
+        if tag.kind == cue_reading && self.base_start >= 0 { self.in_reading = true }
+        return append(&self.tags, tag)
+    }
+    // Tags in captions often overlap, so close only the one that is named.
+    mutating func close(_ kind: Int) -> Result<(), ShapeError> {
+        self.flush()?
+        if kind == cue_ruby || kind == cue_reading { self.finish_reading()? }
+        if kind == cue_ruby { self.base_start = -1 }
+        var i = self.tags.count()
+        while i > 0 && self.tags[i - 1].kind != kind { i -= 1 }
+        if i == 0 { return .ok(()) }
+        for n in i..<self.tags.count() { self.tags[n - 1] = self.tags[n] }
+        self.tags.truncate(count: self.tags.count() - 1)
+        return .ok(())
+    }
+    mutating func finish_reading() -> Result<(), ShapeError> {
+        if !self.in_reading { return .ok(()) }
+        self.in_reading = false
+        let end = self.out.byte_count()
+        let alloc = core.system_allocator()
+        let made = core.replace(&self.reading, core.map_error(text.make_mutable(capacity: 16, allocator: alloc), text_error)?)
+        var broken = false
+        let bytes = text.bytes(self.out.view())
+        for i in self.base_start..<end { if bytes[i] == 10 { broken = true } }
+        if made.byte_count() > 0 && end > self.base_start && !broken {
+            append(&self.ruby, Ruby(range: text.ByteRange(start: self.base_start, end: end),
+                reading: core.map_error(text.share(consume made), text_error)?))?
+        }
+        self.base_start = end
+        return .ok(())
+    }
+    mutating func line(_ input: text.View, _ from: Int, _ to: Int) -> Result<(), ShapeError> {
+        let bytes = text.bytes(input)
+        var at = from
+        var copied = from
+        while at < to {
+            let c = bytes[at]
+            var next = 0
+            if c == 60 || c == 38 || c == 123 {
+                self.put(split_text(input, copied, at)?)?
+                copied = at
+                if c == 60 { next = if self.web { self.web_tag(input, at, to)? } else { self.srt_tag(input, at, to)? } }
+                else if c == 38 && self.web { next = self.entity(bytes, at, to)? }
+                else if c == 123 && !self.web { next = self.override(bytes, at, to) }
+            }
+            if next > at { at = next; copied = next } else { at += 1 }
+        }
+        return self.put(split_text(input, copied, to)?)
+    }
+    mutating func srt_tag(_ input: text.View, _ at: Int, _ to: Int) -> Result<Int, ShapeError> {
+        let bytes = text.bytes(input)
+        var end = at + 1
+        while end < to && bytes[end] != 62 && bytes[end] != 60 { end += 1 }
+        if end == to || bytes[end] != 62 { return .ok(0) }
+        let closing = bytes[at + 1] == 47
+        let first = at + (if closing { 2 } else { 1 })
+        var last = first
+        while last < end && bytes[last] > 32 && bytes[last] != 47 { last += 1 }
+        let name = bytes[first..<last]
+        if same_name(name, "br") { self.put(text.literal("\n"))?; return .ok(end + 1) }
+        let kind = if same_name(name, "b") { cue_bold } else if same_name(name, "i") { cue_italic } else if same_name(name, "u") { cue_underline }
+            else if same_name(name, "s") { cue_strike } else if same_name(name, "font") { cue_color } else { 0 }
+        if kind == 0 { return .ok(0) }
+        if closing { self.close(kind)?; return .ok(end + 1) }
+        var ink: Ink? = .none
+        if kind == cue_color { ink = font_color(bytes[last..<end]) }
+        self.open(CueTag(kind: kind, ink: ink))?
+        return .ok(end + 1)
+    }
+    // {\an8} moves a caption to a place on the number pad. Other codes from this family are left out.
+    mutating func override(_ bytes: ReadSpan<u8>, _ at: Int, _ to: Int) -> Int {
+        if at + 1 >= to || bytes[at + 1] != 92 { return 0 }
+        var end = at + 1
+        while end < to && bytes[end] != 125 { end += 1 }
+        if end == to { return 0 }
+        for i in (at + 1)..<end {
+            if i + 3 < end + 1 && bytes[i] == 92 && bytes[i + 1] == 97 && bytes[i + 2] == 110 && i + 3 < end &&
+                bytes[i + 3] >= 49 && bytes[i + 3] <= 57 && !self.place.chosen { self.place = CuePlace(chosen: true, pad: Int(bytes[i + 3]) - 48) }
+        }
+        return end + 1
+    }
+    mutating func web_tag(_ input: text.View, _ at: Int, _ to: Int) -> Result<Int, ShapeError> {
+        let bytes = text.bytes(input)
+        var end = at + 1
+        while end < to && bytes[end] != 62 { end += 1 }
+        let next = core.min(to, end + 1)
+        if end == at + 1 { return .ok(next) }
+        if bytes[at + 1] >= 48 && bytes[at + 1] <= 57 {
+            var cursor = at + 1
+            let offset = self.out.byte_count()
+            if let time = cue_time(bytes[0..<end], &cursor), cursor == end, time > self.start && time < self.end && !self.in_reading {
+                let n = self.marks.count()
+                if n == 0 || time > self.marks[n - 1].at { append(&self.marks, CueMark(at: time, offset: offset))? }
+            }
+            return .ok(next)
+        }
+        let closing = bytes[at + 1] == 47
+        let first = at + (if closing { 2 } else { 1 })
+        var last = first
+        while last < end && bytes[last] > 32 && bytes[last] != 46 { last += 1 }
+        let name = bytes[first..<last]
+        let kind = if same_name(name, "b") { cue_bold } else if same_name(name, "i") { cue_italic } else if same_name(name, "u") { cue_underline }
+            else if same_name(name, "c") { cue_color } else if same_name(name, "lang") { cue_language }
+            else if same_name(name, "ruby") { cue_ruby } else if same_name(name, "rt") { cue_reading } else { cue_other }
+        if closing { self.close(kind)?; return .ok(next) }
+        // Classes name the standard caption colors, on any tag.
+        var ink: Ink? = .none
+        while last < end && bytes[last] == 46 {
+            let begin = last + 1
+            last = begin
+            while last < end && bytes[last] > 32 && bytes[last] != 46 { last += 1 }
+            if let color = named_color(bytes[begin..<last]) { ink = .some(color) }
+        }
+        var language = 0
+        if kind == cue_language {
+            while last < end && bytes[last] <= 32 { last += 1 }
+            language = language_tag(split_text(input, last, end)?)
+        }
+        self.open(CueTag(kind: kind, ink: ink, language: language))?
+        return .ok(next)
+    }
+    mutating func entity(_ bytes: ReadSpan<u8>, _ at: Int, _ to: Int) -> Result<Int, ShapeError> {
+        var end = at + 1
+        while end < to && end - at < 12 && bytes[end] != 59 { end += 1 }
+        if end == to || bytes[end] != 59 { return .ok(0) }
+        let name = bytes[(at + 1)..<end]
+        var value = -1
+        if same_name(name, "amp") { value = 38 } else if same_name(name, "lt") { value = 60 } else if same_name(name, "gt") { value = 62 }
+        else if same_name(name, "nbsp") { value = 160 } else if same_name(name, "quot") { value = 34 } else if same_name(name, "apos") { value = 39 }
+        else if same_name(name, "lrm") { value = 0x200e } else if same_name(name, "rlm") { value = 0x200f }
+        else if name.count > 1 && name[0] == 35 {
+            let hex = name[1] == 120 || name[1] == 88
+            value = 0
+            for i in (if hex { 2 } else { 1 })..<name.count {
+                let digit = hex_digit(name[i])
+                if digit < 0 || (!hex && digit > 9) || value > 0x10ffff { return .ok(0) }
+                value = value * (if hex { 16 } else { 10 }) + digit
+            }
+        }
+        if value < 9 || value > 0x10ffff || (value >= 0xd800 && value < 0xe000) { return .ok(0) }
+        var raw = [u8(0); 4]
+        var n = 1
+        if value < 0x80 { raw[0] = u8(value) }
+        else if value < 0x800 { raw[0] = u8(0xc0 | (value >> 6)); raw[1] = u8(0x80 | (value & 63)); n = 2 }
+        else if value < 0x10000 {
+            raw[0] = u8(0xe0 | (value >> 12)); raw[1] = u8(0x80 | ((value >> 6) & 63)); raw[2] = u8(0x80 | (value & 63)); n = 3
+        } else {
+            raw[0] = u8(0xf0 | (value >> 18)); raw[1] = u8(0x80 | ((value >> 12) & 63))
+            raw[2] = u8(0x80 | ((value >> 6) & 63)); raw[3] = u8(0x80 | (value & 63)); n = 4
+        }
+        let list = core.read_span(raw)
+        self.put(core.map_error(text.validate(list[0..<n]), text_error)?)?
+        return .ok(end + 1)
+    }
+}
+func hex_digit(_ c: u8) -> Int {
+    if c >= 48 && c <= 57 { return Int(c) - 48 }
+    let low = c | 32
+    return if low >= 97 && low <= 102 { Int(low) - 87 } else { -1 }
+}
+func same_name(_ value: ReadSpan<u8>, _ name: StaticString) -> Bool {
+    let wanted = core.string_bytes(name)
+    if value.count != wanted.count { return false }
+    for i in 0..<value.count {
+        let c = if value[i] >= 65 && value[i] <= 90 { value[i] | 32 } else { value[i] }
+        if c != wanted[i] { return false }
+    }
+    return true
+}
+func named_color(_ name: ReadSpan<u8>) -> Ink? {
+    let names = ["white", "yellow", "lime", "cyan", "aqua", "red", "magenta", "fuchsia", "blue", "black", "green", "gray", "grey",
+        "silver", "orange", "pink", "purple", "maroon", "navy", "olive", "teal", "gold"]
+    let values = [0xffffff, 0xffff00, 0x00ff00, 0x00ffff, 0x00ffff, 0xff0000, 0xff00ff, 0xff00ff, 0x0000ff, 0x000000, 0x008000, 0x808080, 0x808080,
+        0xc0c0c0, 0xffa500, 0xffc0cb, 0x800080, 0x800000, 0x000080, 0x808000, 0x008080, 0xffd700]
+    for i in 0..<22 {
+        if same_name(name, names[i]) {
+            return .some(Ink(red: u8(values[i] >> 16), green: u8((values[i] >> 8) & 255), blue: u8(values[i] & 255)))
+        }
+    }
+    return .none
+}
+func font_color(_ bytes: ReadSpan<u8>) -> Ink? {
+    var at = 0
+    while at + 5 < bytes.count && !same_name(bytes[at..<(at + 5)], "color") { at += 1 }
+    at += 5
+    while at < bytes.count && bytes[at] <= 32 { at += 1 }
+    if at >= bytes.count || bytes[at] != 61 { return .none }
+    at += 1
+    while at < bytes.count && (bytes[at] <= 32 || bytes[at] == 34 || bytes[at] == 39) { at += 1 }
+    var end = at
+    while end < bytes.count && bytes[end] > 32 && bytes[end] != 34 && bytes[end] != 39 { end += 1 }
+    if let ink = named_color(bytes[at..<end]) { return .some(ink) }
+    if at < end && bytes[at] == 35 { at += 1 }
+    guard case .ok(let value) = text.validate(bytes[at..<end]) else { return .none }
+    if end - at == 3 {
+        var raw = [u8(0); 6]
+        for i in 0..<3 { raw[i * 2] = bytes[at + i]; raw[i * 2 + 1] = bytes[at + i] }
+        guard case .ok(let long) = text.validate(core.read_span(raw)) else { return .none }
+        return parse_ink(long)
+    }
+    return parse_ink(value)
+}
+func pad_place(_ key: Int, _ mode: WritingMode) -> CuePlace {
+    let column = (key - 1) % 3
+    let row = 2 - (key - 1) / 3
+    let along = if mode == .horizontal_tb { column } else { row }
+    let block = if mode == .horizontal_tb { row } else { column }
+    var out = CuePlace(writing_mode: mode)
+    out.align = if along == 0 { .left } else if along == 1 { .center } else { .right }
+    out.line = .some(f64(block) * 50.0)
+    out.percent = true
+    out.line_part = f64(block) * 0.5
+    return out
+}
+// Where a caption belongs. The anchor and writing mode apply to captions without a place of their own.
+public func resolved_place(_ place: CuePlace, anchor: OverlayAnchor = .bottom_center, writing_mode: WritingMode = .horizontal_tb) -> CuePlace {
+    if place.pad > 0 { return pad_place(place.pad, writing_mode) }
+    if place.chosen { return place }
+    let anchors = [OverlayAnchor.bottom_left, .bottom_center, .bottom_right, .middle_left, .center, .middle_right,
+        .top_left, .top_center, .top_right]
+    for i in 0..<9 { if anchors[i] == anchor { return pad_place(i + 1, writing_mode) } }
+    return pad_place(2, writing_mode)
+}
+
+// Hours are optional. Files use both a comma and a period before the milliseconds.
+func cue_time(_ bytes: ReadSpan<u8>, _ at: inout Int) -> Int? {
+    var fields = [0; 3]
+    var count = 0
+    while count < 3 {
+        let first = at
+        var value = 0
+        while at < bytes.count && bytes[at] >= 48 && bytes[at] <= 57 && at - first < 7 { value = value * 10 + Int(bytes[at]) - 48; at += 1 }
+        if at == first { return .none }
+        fields[count] = value
+        count += 1
+        if at >= bytes.count || bytes[at] != 58 { break }
+        at += 1
+    }
+    if count < 2 || fields[count - 1] > 59 || fields[count - 2] > 59 && count == 3 { return .none }
+    var time = (fields[count - 2] * 60 + fields[count - 1]) * 1000
+    if count == 3 { time += fields[0] * 3_600_000 }
+    if at < bytes.count && (bytes[at] == 44 || bytes[at] == 46) {
+        at += 1
+        var unit = 100
+        let first = at
+        while at < bytes.count && bytes[at] >= 48 && bytes[at] <= 57 { time += (Int(bytes[at]) - 48) * unit; unit = unit / 10; at += 1 }
+        if at == first { return .none }
+    }
+    return .some(time)
+}
+struct TextLine {
+    let start: Int
+    let end: Int
+}
+// In WebVTT an arrow always marks a line of times. SRT speech can contain one.
+func arrow(_ bytes: ReadSpan<u8>, _ line: TextLine, _ web: Bool) -> Bool {
+    if !web && (line.end == line.start || bytes[line.start] < 48 || bytes[line.start] > 57) { return false }
+    for i in line.start..<core.max(line.start, line.end - 2) { if bytes[i] == 45 && bytes[i + 1] == 45 && bytes[i + 2] == 62 { return true } }
+    return false
+}
+func digits_only(_ bytes: ReadSpan<u8>, _ line: TextLine) -> Bool {
+    for i in line.start..<line.end { if bytes[i] < 48 || bytes[i] > 57 { return false } }
+    return line.end > line.start
+}
+func skip_blank(_ bytes: ReadSpan<u8>, _ at: inout Int, _ end: Int) { while at < end && (bytes[at] == 32 || bytes[at] == 9) { at += 1 } }
+
+func percent_value(_ bytes: ReadSpan<u8>) -> f64? {
+    if bytes.count < 2 || bytes[bytes.count - 1] != 37 { return .none }
+    guard let n = core.parse_float64(bytes[0..<(bytes.count - 1)]), n >= 0.0 && n <= 100.0 else { return .none }
+    return .some(n)
+}
+func part_value(_ bytes: ReadSpan<u8>) -> f64? {
+    if same_name(bytes, "start") || same_name(bytes, "line-left") { return .some(0.0) }
+    if same_name(bytes, "center") || same_name(bytes, "middle") { return .some(0.5) }
+    if same_name(bytes, "end") || same_name(bytes, "line-right") { return .some(1.0) }
+    return .none
+}
+// WebVTT settings such as line:0 position:20% align:start. Unknown ones are ignored, as the standard asks.
+func cue_settings(_ bytes: ReadSpan<u8>, _ from: Int, _ end: Int) -> CuePlace {
+    var out = CuePlace()
+    var at = from
+    while at < end {
+        if bytes[at] <= 32 { at += 1; continue }
+        let first = at
+        while at < end && bytes[at] > 32 { at += 1 }
+        var colon = first
+        while colon < at && bytes[colon] != 58 { colon += 1 }
+        if colon >= at { continue }
+        let name = bytes[first..<colon]
+        let value = bytes[(colon + 1)..<at]
+        var comma = 0
+        while comma < value.count && value[comma] != 44 { comma += 1 }
+        let main = value[0..<comma]
+        let part = if comma < value.count { part_value(value[(comma + 1)..<value.count]) } else { .none }
+        if same_name(name, "vertical") {
+            if same_name(value, "rl") { out.writing_mode = .vertical_rl; out.chosen = true }
+            else if same_name(value, "lr") { out.writing_mode = .vertical_lr; out.chosen = true }
+        } else if same_name(name, "line") {
+            if let n = percent_value(main) { out.line = .some(n); out.percent = true; out.chosen = true }
+            else if let n = core.parse_float64(main), core.abs(n) <= 1000.0 { out.line = .some(core.floor(n)); out.percent = false; out.chosen = true }
+            else { continue }
+            if let p = part { out.line_part = p }
+        } else if same_name(name, "position") {
+            guard let n = percent_value(main) else { continue }
+            out.position = .some(n)
+            out.position_part = part
+            out.chosen = true
+        } else if same_name(name, "size") {
+            guard let n = percent_value(value) else { continue }
+            out.size = n
+            out.chosen = true
+        } else if same_name(name, "align") {
+            if same_name(value, "start") { out.align = .natural }
+            else if same_name(value, "left") { out.align = .left }
+            else if same_name(value, "right") { out.align = .right }
+            else if same_name(value, "end") { out.align = .right; out.ends = true }
+            else if same_name(value, "center") || same_name(value, "middle") { out.align = .center }
+            else { continue }
+            out.chosen = true
+        }
+    }
+    return out
+}
+
+public func parse_subtitles(_ file: text.View) -> Result<Subtitles, ShapeError> {
+    let alloc = core.system_allocator()
+    let bytes = text.bytes(file)
+    var start = 0
+    if bytes.count >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { start = 3 }
+    var lines = allocate<TextLine>(64, alloc)?
+    var at = start
+    while at < bytes.count {
+        let first = at
+        while at < bytes.count && bytes[at] != 10 && bytes[at] != 13 { at += 1 }
+        // Spaces at the ends of a line would push centered text aside.
+        var low = first
+        skip_blank(bytes, &low, at)
+        var high = at
+        while high > low && (bytes[high - 1] == 32 || bytes[high - 1] == 9) { high -= 1 }
+        append(&lines, TextLine(start: low, end: high))?
+        if at + 1 < bytes.count && bytes[at] == 13 && bytes[at + 1] == 10 { at += 1 }
+        at += 1
+    }
+    let web = lines.count() > 0 && lines[0].end - lines[0].start >= 6 && same_name(bytes[start..<(start + 6)], "webvtt") &&
+        (start + 6 == bytes.count || bytes[start + 6] <= 32)
+    var cues = allocate<Cue>(64, alloc)?
+    var skipped = 0
+    var longest = 0
+    var n = if web { 1 } else { 0 }
+    while n < lines.count() {
+        if web && lines[n].end - lines[n].start >= 4 && same_name(bytes[lines[n].start..<(lines[n].start + 4)], "note") &&
+            (lines[n].end - lines[n].start == 4 || bytes[lines[n].start + 4] <= 32) {
+            // Comments can contain times, so skip their whole block.
+            while n < lines.count() && lines[n].end > lines[n].start { n += 1 }
+            continue
+        }
+        if !arrow(bytes, lines[n], web) { n += 1; continue }
+        let header = lines[n]
+        n += 1
+        let first = n
+        // SRT text can contain empty lines, so it lasts until the next caption's number and times.
+        while n < lines.count() && !arrow(bytes, lines[n], web) && !(web && lines[n].end == lines[n].start) { n += 1 }
+        var last = n
+        if !web {
+            if n < lines.count() && last > first && digits_only(bytes, lines[last - 1]) { last -= 1 }
+            while last > first && lines[last - 1].end == lines[last - 1].start { last -= 1 }
+        }
+        var cursor = header.start
+        guard let from = cue_time(bytes[0..<header.end], &cursor) else { skipped += 1; continue }
+        skip_blank(bytes, &cursor, header.end)
+        if cursor + 3 > header.end || bytes[cursor] != 45 || bytes[cursor + 1] != 45 || bytes[cursor + 2] != 62 { skipped += 1; continue }
+        cursor += 3
+        skip_blank(bytes, &cursor, header.end)
+        guard let to = cue_time(bytes[0..<header.end], &cursor), to > from,
+            last == first || lines[last - 1].end - lines[first].start <= max_run_bytes else { skipped += 1; continue }
+        if cues.count() == max_cues { return .err(failure(.limit, header.start)) }
+        var reader = CueReader(web: web, start: from, end: to, out: core.map_error(text.make_mutable(capacity: 64, allocator: alloc), text_error)?,
+            reading: core.map_error(text.make_mutable(capacity: 16, allocator: alloc), text_error)?, tags: allocate<CueTag>(2, alloc)?,
+            spans: allocate<StyleSpan>(2, alloc)?, ruby: allocate<Ruby>(0, alloc)?, marks: allocate<CueMark>(0, alloc)?,
+            place: if web { cue_settings(bytes, cursor, header.end) } else { CuePlace() })
+        for i in first..<last {
+            if i > first { reader.put(text.literal("\n"))? }
+            reader.line(file, lines[i].start, lines[i].end)?
+        }
+        reader.flush()?
+        reader.finish_reading()?
+        if !reader.visible { continue }
+        append(&cues, finish_cue(consume reader)?)?
+        longest = core.max(longest, to - from)
+    }
+    var order = allocate<Int>(cues.count(), alloc)?
+    for i in 0..<cues.count() { append(&order, cues[i].start * max_cues + i)? }
+    var before = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(order.mutable_span(), &before)
+    var sorted = allocate<Cue>(cues.count(), alloc)?
+    for key in order.span() { append(&sorted, cues[key % max_cues])? }
+    return .ok(Subtitles(cues: freeze(consume sorted)?, skipped: skipped, longest: longest))
+}
+// Tags can fall inside a character with accents. Move such edges to its start, where layout can use them.
+func finish_cue(_ made: CueReader) -> Result<Cue, ShapeError> {
+    var reader = consume made
+    let alloc = core.system_allocator()
+    let source = core.map_error(text.share(core.replace(&reader.out,
+        core.map_error(text.make_mutable(capacity: 0, allocator: alloc), text_error)?)), text_error)?
+    var edges = allocate<Int>(source.byte_count() + 1, alloc)?
+    var iterator = unicode.graphemes(source)
+    var at = 0
+    while let part = iterator.next() {
+        for _ in 0..<text.byte_count(part) { append(&edges, at)? }
+        at += text.byte_count(part)
+    }
+    append(&edges, at)?
+    var styles = allocate<StyleSpan>(reader.spans.count(), alloc)?
+    for span in reader.spans.span() {
+        var s = span
+        s.range = text.ByteRange(start: edges[span.range.start], end: edges[span.range.end])
+        if s.range.end > s.range.start { append(&styles, s)? }
+    }
+    var ruby = allocate<Ruby>(reader.ruby.count(), alloc)?
+    for entry in reader.ruby.span() {
+        var r = entry
+        r.range = text.ByteRange(start: edges[entry.range.start], end: edges[entry.range.end])
+        if r.range.end > r.range.start { append(&ruby, r)? }
+    }
+    var marks = allocate<CueMark>(reader.marks.count(), alloc)?
+    for mark in reader.marks.span() { append(&marks, CueMark(at: mark.at, offset: edges[mark.offset]))? }
+    var place = reader.place
+    if place.ends && starts_rtl(source.view())? { place.align = .left }
+    return .ok(Cue(start: reader.start, end: reader.end, source: source, styles: freeze(consume styles)?, ruby: freeze(consume ruby)?,
+        marks: freeze(consume marks)?, place: place))
+}
+
+struct HeldCue {
+    let id: Int
+    let end: Int
+    let box: Rect
+}
+public struct SubtitleScreen {
+    public let width: Int
+    public let height: Int
+    public let margin: Int
+    var held: core.Buffer<HeldCue>
+
+    public func extent(_ place: CuePlace, rtl: Bool = false, padding: f64 = 0.0) -> f64 {
+        let length = f64(if place.writing_mode == .horizontal_tb { self.width } else { self.height })
+        let part = position_part(place, rtl)
+        let p = position_value(place, rtl)
+        let most = if part == 0.0 { 100.0 - p } else if part == 1.0 { p } else { 2.0 * core.min(p, 100.0 - p) }
+        let room = length * core.min(place.size, most) / 100.0
+        return core.max(1.0, core.min(room, length - 2.0 * f64(self.margin)) - 2.0 * padding)
+    }
+    public mutating func locate(_ id: Int, _ at: Int, _ end: Int, _ place: CuePlace, _ p: borrowing Paragraph, rtl: Bool = false,
+        panel: Panel? = .none) -> Result<Point, ShapeError> {
+        var kept = 0
+        for i in 0..<self.held.count() {
+            if self.held[i].end > at { self.held[kept] = self.held[i]; kept += 1 }
+        }
+        self.held.truncate(count: kept)
+        // Place lines, not ink, so that the baseline stays the same from caption to caption.
+        let around = if let given = panel { Panel(pad_x: given.pad_x, pad_y: given.pad_y) } else { Panel(pad_x: 0.0, pad_y: 0.0) }
+        let boxes = panel_boxes(around, .some(p), Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0))?
+        if boxes.count() == 0 { return .ok([0.0, 0.0]) }
+        let box = boxes[0]
+        for old in self.held.span() { if old.id == id { return .ok([core.floor(old.box.x - box.x + 0.5), core.floor(old.box.y - box.y + 0.5)]) } }
+        let across = place.writing_mode == .horizontal_tb
+        let screen_along = f64(if across { self.width } else { self.height })
+        let screen_block = f64(if across { self.height } else { self.width })
+        let along = if across { box.width } else { box.height }
+        let block = if across { box.height } else { box.width }
+        let room = self.extent(place, rtl: rtl)
+        let edge = f64(self.margin)
+        let start = screen_along * position_value(place, rtl) / 100.0 - room * position_part(place, rtl)
+        let part = align_part(place.align, rtl)
+        var u = start + (room - along) * part
+        let step = p.lines[0].bottom - p.lines[0].top
+        let backward = place.writing_mode == .vertical_rl
+        var v = if backward { edge } else { screen_block - edge - block }
+        if let line = place.line {
+            if place.percent { v = screen_block * line / 100.0 - block * place.line_part }
+            else {
+                v = if line >= 0.0 { edge + line * step } else { screen_block - edge + line * step }
+                if backward { v = screen_block - v - block }
+            }
+        }
+        u = core.max(edge, core.min(u, screen_along - edge - along))
+        v = core.max(edge, core.min(v, screen_block - edge - block))
+        let forward = v + block * 0.5 < screen_block * 0.5
+        var n = 0
+        while n <= self.held.count() {
+            var moved = false
+            for old in self.held.span() {
+                let ou = if across { old.box.x } else { old.box.y }
+                let ov = if across { old.box.y } else { old.box.x }
+                let ow = if across { old.box.width } else { old.box.height }
+                let oh = if across { old.box.height } else { old.box.width }
+                if u < ou + ow && u + along > ou && v < ov + oh && v + block > ov {
+                    v = if forward { ov + oh } else { ov - block }
+                    moved = true
+                }
+            }
+            if !moved { break }
+            n += 1
+        }
+        // A full screen has to overlap captions rather than lose one.
+        v = core.max(edge, core.min(v, screen_block - edge - block))
+        let x = core.floor((if across { u } else { v }) - box.x + 0.5)
+        let y = core.floor((if across { v } else { u }) - box.y + 0.5)
+        append(&self.held, HeldCue(id: id, end: end, box: Rect(x: box.x + x, y: box.y + y, width: box.width, height: box.height)))?
+        return .ok([x, y])
+    }
+}
+public func subtitle_screen(width: Int, height: Int, margin: Int) -> Result<SubtitleScreen, ShapeError> {
+    if width <= 0 || height <= 0 || margin < 0 || width <= 2 * margin || height <= 2 * margin || width > max_surface_pixels / height {
+        return .err(failure(.limit, 0))
+    }
+    return .ok(SubtitleScreen(width: width, height: height, margin: margin, held: allocate<HeldCue>(2, core.system_allocator())?))
+}
+func align_part(_ align: TextAlignment, _ rtl: Bool) -> f64 {
+    return if align == .center { 0.5 } else if align == .right || (align == .natural && rtl) { 1.0 } else { 0.0 }
+}
+func position_value(_ place: CuePlace, _ rtl: Bool) -> f64 {
+    if let p = place.position { return p }
+    return align_part(place.align, rtl) * 100.0
+}
+func position_part(_ place: CuePlace, _ rtl: Bool) -> f64 {
+    if let p = place.position_part { return p }
+    return align_part(place.align, rtl)
+}
+public func starts_rtl(_ input: text.View) -> Result<Bool, ShapeError> {
+    var at = 0
+    while at < text.byte_count(input) {
+        let c = core.map_error(text.scalar_at(input, at: at), text_error)?
+        let kind = scalar_props(Int(c.value)).bidi
+        if kind == bidi_r || kind == bidi_al { return .ok(true) }
+        if kind == bidi_l { return .ok(false) }
+        at = c.next
+    }
+    return .ok(false)
+}

@@ -1,0 +1,359 @@
+import core
+import text
+
+public struct Axis {
+    public let name: text.String
+    public let tag: text.String
+    public let minimum: f64
+    public let usual: f64
+    public let maximum: f64
+    // Pairs of a user value and a design value, in order. Without any, both are the same.
+    public let map: core.Array<(f64, f64)>
+    public func design(_ user: f64) -> f64 { return along_map(self.map.span(), user, false) }
+    public func user(_ design: f64) -> f64 { return along_map(self.map.span(), design, true) }
+    // From -1 to 1, with 0 for the default.
+    public func normal(_ design: f64) -> f64 {
+        let middle = self.design(self.usual)
+        let end = self.design(if design < middle { self.minimum } else { self.maximum })
+        if end == middle || design == middle { return 0.0 }
+        return core.max(-1.0, core.min(1.0, (design - middle) / core.abs(end - middle)))
+    }
+}
+// Past the ends of a map, values move along with its end.
+func along_map(_ map: ReadSpan<(f64, f64)>, _ value: f64, _ back: Bool) -> f64 {
+    if map.count == 0 { return value }
+    var before = (0.0, 0.0)
+    for i in 0..<map.count {
+        let to = if back { (map[i].1, map[i].0) } else { map[i] }
+        if value == to.0 { return to.1 }
+        if value < to.0 {
+            if i == 0 { return value + to.1 - to.0 }
+            return before.1 + (to.1 - before.1) * (value - before.0) / (to.0 - before.0)
+        }
+        before = to
+    }
+    return value + before.1 - before.0
+}
+public struct Master {
+    // Relative to the Designspace file.
+    public let file: text.String
+    public let name: text.String
+    public let layer: text.String? = nil
+    public let place: core.Array<f64>
+}
+public struct Instance {
+    public let name: text.String
+    public let place: core.Array<f64>
+}
+public struct Designspace {
+    public let axes: core.Array<Axis>
+    public let masters: core.Array<Master>
+    public let main: Int
+    public let instances: core.Array<Instance>
+    public func normal(_ place: ReadSpan<f64>) -> core.Array<f64> {
+        var out = core.buffer<f64>(capacity: place.count)
+        for i in 0..<place.count { out.append(self.axes[i].normal(place[i])) }
+        return core.freeze(consume out)
+    }
+}
+public func read_designspace(_ bytes: core.Array<u8>) -> Result<Designspace, Problem> {
+    let xml = parse_xml(bytes)?
+    if !xml.named(0, "designspace") { return .err(xml.fail(0, "This is not a Designspace file")) }
+    var axes = core.buffer<Axis>(capacity: 2)
+    let list = xml.child(0, "axes")
+    var at = if list >= 0 { xml.nodes[list].child } else { -1 }
+    while at >= 0 {
+        if xml.named(at, "axis") { axes.append(read_axis(xml, at)?) }
+        at = xml.nodes[at].next
+    }
+    if axes.count() == 0 { return .err(xml.fail(0, "This Designspace file has no axes")) }
+    for i in 0..<axes.count() { for k in 0..<i { if axes[i].name == axes[k].name || axes[i].tag == axes[k].tag { return .err(xml.fail(0, "Two axes have the same name or tag")) } } }
+    var masters = core.buffer<Master>(capacity: 4)
+    let sources = xml.child(0, "sources")
+    at = if sources >= 0 { xml.nodes[sources].child } else { -1 }
+    var main = -1
+    while at >= 0 {
+        if xml.named(at, "source") {
+            let start = xml.nodes[at].outer.first
+            guard let file = xml.attribute(at, "filename")? else { return .err(xml.fail(start, "This source has no file name")) }
+            let place = read_place(xml, at, axes.span())?
+            let layer = xml.attribute(at, "layer")?
+            var usual = core.is_none(layer)
+            for i in 0..<axes.count() { if place[i] != axes[i].design(axes[i].usual) { usual = false } }
+            if usual { if main >= 0 { return .err(xml.fail(start, "Two sources are at the default of every axis")) }; main = masters.count() }
+            if core.is_none(layer) { for m in masters.span() { if core.is_none(m.layer) && same_place(m.place.span(), place.span()) { return .err(xml.fail(start, "Two sources are in the same place")) } } }
+            let name = xml.attribute(at, "stylename")? ?? (xml.attribute(at, "name")? ?? file)
+            masters.append(Master(file: file, name: name, layer: layer, place: place))
+        }
+        at = xml.nodes[at].next
+    }
+    if masters.count() == 0 { return .err(xml.fail(0, "This Designspace file has no sources")) }
+    if main < 0 { return .err(xml.fail(0, "No source is at the default of every axis")) }
+    var instances = core.buffer<Instance>(capacity: 8)
+    let styles = xml.child(0, "instances")
+    at = if styles >= 0 { xml.nodes[styles].child } else { -1 }
+    while at >= 0 {
+        if xml.named(at, "instance") {
+            if let name = xml.attribute(at, "stylename")? { instances.append(Instance(name: name, place: read_place(xml, at, axes.span())?)) }
+        }
+        at = xml.nodes[at].next
+    }
+    return .ok(Designspace(axes: core.freeze(consume axes), masters: core.freeze(consume masters), main: main, instances: core.freeze(consume instances)))
+}
+func read_axis(_ xml: borrowing Xml, _ at: Int) -> Result<Axis, Problem> {
+    let start = xml.nodes[at].outer.first
+    guard let name = xml.attribute(at, "name")?, let tag = xml.attribute(at, "tag")? else { return .err(xml.fail(start, "An axis needs a name and a tag")) }
+    if tag.byte_count() != 4 { return .err(xml.fail(start, "The tag of an axis has four characters")) }
+    if core.is_some(xml.attribute(at, "values")?) { return .err(xml.fail(start, "Axes with separate values, such as roman and italic, are not supported yet")) }
+    guard let low = xml.number(at, "minimum")?, let usual = xml.number(at, "default")?, let high = xml.number(at, "maximum")? else {
+        return .err(xml.fail(start, "An axis needs a minimum, a default and a maximum"))
+    }
+    if low > usual || usual > high { return .err(xml.fail(start, "The default of an axis must be between its minimum and maximum")) }
+    var map = core.buffer<(f64, f64)>(capacity: 4)
+    var child = xml.nodes[at].child
+    while child >= 0 {
+        if xml.named(child, "map") {
+            guard let from = xml.number(child, "input")?, let to = xml.number(child, "output")? else { return .err(xml.fail(xml.nodes[child].outer.first, "A map needs an input and an output")) }
+            map.append((from, to))
+        }
+        child = xml.nodes[child].next
+    }
+    var earlier = { [] (a: borrowing (f64, f64), b: borrowing (f64, f64)) -> Bool in return a.0 < b.0 }
+    core.sort(map.mutable_span(), &earlier)
+    for i in 1..<core.max(1, map.count()) { if map[i].0 <= map[i - 1].0 || map[i].1 <= map[i - 1].1 { return .err(xml.fail(start, "The map of an axis must rise from each value to the next")) } }
+    return .ok(Axis(name: name, tag: tag, minimum: low, usual: usual, maximum: high, map: core.freeze(consume map)))
+}
+// Axes that a location leaves out have their default there.
+func read_place(_ xml: borrowing Xml, _ source: Int, _ axes: ReadSpan<Axis>) -> Result<core.Array<f64>, Problem> {
+    var out = core.buffer<f64>(capacity: axes.count)
+    for a in axes { out.append(a.design(a.usual)) }
+    let location = xml.child(source, "location")
+    var at = if location >= 0 { xml.nodes[location].child } else { -1 }
+    while at >= 0 {
+        if xml.named(at, "dimension") {
+            let start = xml.nodes[at].outer.first
+            guard let name = xml.attribute(at, "name")? else { return .err(xml.fail(start, "This dimension has no name")) }
+            var known = false
+            for i in 0..<axes.count {
+                if axes[i].name != name { continue }
+                known = true
+                if let user = xml.number(at, "uservalue")? { out[i] = axes[i].design(user) } else {
+                    guard let value = xml.number(at, "xvalue")? else { return .err(xml.fail(start, "This dimension has no value")) }
+                    out[i] = value
+                }
+            }
+            if !known { return .err(xml.fail(start, "There is no axis with this name")) }
+        }
+        at = xml.nodes[at].next
+    }
+    return .ok(core.freeze(consume out))
+}
+
+// Where a master has an effect along one axis: from nothing at the lower end, fully at the peak, to nothing at the upper end.
+public struct Reach: core.Equatable {
+    public var lower: f64 = 0.0
+    public var peak: f64 = 0.0
+    public var upper: f64 = 0.0
+    public func equals(_ o: borrowing Self) -> Bool { return self.lower == o.lower && self.peak == o.peak && self.upper == o.upper }
+    func share(_ v: f64) -> f64 {
+        if self.peak == 0.0 || v == self.peak { return 1.0 }
+        if v <= self.lower || v >= self.upper { return 0.0 }
+        return if v < self.peak { (v - self.lower) / (self.peak - self.lower) } else { (v - self.upper) / (self.peak - self.upper) }
+    }
+}
+public func effect(_ region: ReadSpan<Reach>, _ place: ReadSpan<f64>) -> f64 {
+    var out = 1.0
+    for i in 0..<region.count { out *= region[i].share(place[i]) }
+    return out
+}
+// Fonts store the default and what each other master adds to the ones before it, as OpenType variations do.
+public struct Blend {
+    public let order: core.Array<Int>
+    public let regions: core.Array<core.Array<Reach>>
+    let shares: core.Array<core.Array<f64>>
+
+    public func differences(_ values: ReadSpan<f64>) -> core.Buffer<f64> {
+        var out = core.buffer<f64>(capacity: values.count)
+        for i in 0..<self.order.count() {
+            var v = values[self.order[i]]
+            for k in 0..<i { v -= out[k] * self.shares[i][k] }
+            out.append(v)
+        }
+        return consume out
+    }
+    public func weights(_ place: ReadSpan<f64>) -> core.Buffer<f64> {
+        let n = self.order.count()
+        var parts = core.buffer<f64>(capacity: n)
+        for r in self.regions.span() { parts.append(effect(r.span(), place)) }
+        var out = core.buffer_repeating<f64>(0.0, count: n)
+        for step in 0..<n {
+            let i = n - 1 - step
+            out[self.order[i]] = parts[i]
+            for k in 0..<i { parts[k] = parts[k] - parts[i] * self.shares[i][k] }
+        }
+        return consume out
+    }
+}
+public func same_place(_ a: ReadSpan<f64>, _ b: ReadSpan<f64>) -> Bool {
+    if a.count != b.count { return false }
+    for i in 0..<a.count { if a[i] != b[i] { return false } }
+    return true
+}
+func sign_of(_ v: f64) -> Int { return if v < 0.0 { -1 } else if v > 0.0 { 1 } else { 0 } }
+// Places are normal values, one list for each master. One master must be at 0 on every axis.
+public func blend(_ places: ReadSpan<core.Array<f64>>) -> Blend? {
+    let n = places.count
+    if n == 0 { return .none }
+    let axes = places[0].count()
+    var moved = core.buffer<Int>(capacity: n)
+    var main = false
+    for p in places {
+        var count = 0
+        for v in p.span() { if v != 0.0 { count += 1 } }
+        if count == 0 { main = true }
+        moved.append(count)
+    }
+    if !main { return .none }
+    // Values that a master has while all other axes are at their default. Masters made of such values come first.
+    var on = core.buffer<Int>(capacity: n)
+    for i in 0..<n {
+        var count = 0
+        for a in 0..<axes {
+            if places[i][a] == 0.0 { continue }
+            for k in 0..<n { if moved[k] == 1 && places[k][a] == places[i][a] { count += 1; break } }
+        }
+        on.append(count)
+    }
+    var order = core.buffer<Int>(capacity: n)
+    for i in 0..<n {
+        var at = order.count()
+        while at > 0 && master_before(places, moved.span(), on.span(), i, order[at - 1]) { at -= 1 }
+        order.append(i)
+        var k = order.count() - 1
+        while k > at { order[k] = order[k - 1]; k -= 1 }
+        order[at] = i
+    }
+    var regions = core.buffer<core.Array<Reach>>(capacity: n)
+    for i in 0..<n {
+        let p = places[order[i]]
+        var region = core.buffer<Reach>(capacity: axes)
+        // The outermost master fades out toward the end of the axis, unless it is there.
+        for a in 0..<axes { region.append(if p[a] > 0.0 { Reach(peak: p[a], upper: 1.0) } else if p[a] < 0.0 { Reach(lower: -1.0, peak: p[a]) } else { Reach() }) }
+        for k in 0..<i {
+            // Only masters on the same axes and within reach narrow this one.
+            var near = true
+            for a in 0..<axes {
+                let peak = regions[k][a].peak
+                if (peak == 0.0) != (p[a] == 0.0) { near = false; break }
+                if p[a] != 0.0 && peak != p[a] && !(region[a].lower < peak && peak < region[a].upper) { near = false; break }
+            }
+            if !near { continue }
+            var best = -1.0
+            var cuts = core.buffer<(Int, Reach)>(capacity: axes)
+            for a in 0..<axes {
+                let peak = regions[k][a].peak
+                if peak == p[a] { continue }
+                var next = region[a]
+                let end = if peak < p[a] { next.lower } else { next.upper }
+                let ratio = (peak - p[a]) / (end - p[a])
+                if peak < p[a] { next.lower = peak } else { next.upper = peak }
+                if ratio > best { cuts.clear(); best = ratio }
+                if ratio == best { cuts.append((a, next)) }
+            }
+            for c in cuts.span() { region[c.0] = c.1 }
+        }
+        regions.append(core.freeze(consume region))
+    }
+    var shares = core.buffer<core.Array<f64>>(capacity: n)
+    for i in 0..<n {
+        var row = core.buffer<f64>(capacity: i)
+        for k in 0..<i { row.append(effect(regions[k].span(), places[order[i]].span())) }
+        shares.append(core.freeze(consume row))
+    }
+    return .some(Blend(order: core.freeze(consume order), regions: core.freeze(consume regions), shares: core.freeze(consume shares)))
+}
+func master_before(_ places: ReadSpan<core.Array<f64>>, _ moved: ReadSpan<Int>, _ on: ReadSpan<Int>, _ i: Int, _ k: Int) -> Bool {
+    if moved[i] != moved[k] { return moved[i] < moved[k] }
+    if on[i] != on[k] { return on[i] > on[k] }
+    let axes = places[i].count()
+    // Those on earlier axes first, then lower sides, then those closer to the default.
+    for a in 0..<axes { if (places[i][a] != 0.0) != (places[k][a] != 0.0) { return places[i][a] != 0.0 } }
+    for a in 0..<axes { let x = sign_of(places[i][a]); let y = sign_of(places[k][a]); if x != y { return x < y } }
+    for a in 0..<axes { let x = core.abs(places[i][a]); let y = core.abs(places[k][a]); if x != y { return x < y } }
+    return false
+}
+
+public func mismatch(_ a: borrowing Glyph, _ b: borrowing Glyph) -> text.String? {
+    if a.contours.count() != b.contours.count() { return .some(counted("contours", a.contours.count(), b.contours.count(), -1)) }
+    for i in 0..<a.contours.count() {
+        let x = a.contours[i].nodes
+        let y = b.contours[i].nodes
+        if a.contours[i].open() != b.contours[i].open() { return .some(with_number("Only one is open: contour ", i + 1)) }
+        if x.count() != y.count() { return .some(counted("points", x.count(), y.count(), i + 1)) }
+        for k in 0..<x.count() { if x[k].kind != y[k].kind && !(on_line(x[k].kind) && on_line(y[k].kind)) { return .some(with_number("The kinds of points differ in contour ", i + 1)) } }
+    }
+    if a.components.count() != b.components.count() { return .some(counted("components", a.components.count(), b.components.count(), -1)) }
+    for i in 0..<a.components.count() { if a.components[i].base != b.components[i].base { return .some(with_number("Different glyphs are used as component ", i + 1)) } }
+    return .none
+}
+func on_line(_ k: PointKind) -> Bool { return k == .line || k == .move }
+func counted(_ what: StaticString, _ a: Int, _ b: Int, _ contour: Int) -> text.String {
+    var out = make_text()
+    put_format(&out, "\(a) and \(b) \(what)")
+    if contour > 0 { put_format(&out, " in contour \(contour)") }
+    return finish_text(consume out)
+}
+func with_number(_ what: StaticString, _ n: Int) -> text.String {
+    var out = make_text()
+    put_format(&out, "\(what)\(n)")
+    return finish_text(consume out)
+}
+// A sum of matching glyphs. Everything but places and sizes comes from the first.
+public func mixed(_ glyphs: ReadSpan<Glyph>, _ weights: ReadSpan<f64>) -> Glyph {
+    var out = glyphs[0]
+    out.layers = empty_array<LayerDrawing>()
+    out.image = .none
+    out.width = 0.0
+    out.height = 0.0
+    for m in 0..<glyphs.count { out.width += glyphs[m].width * weights[m]; out.height += glyphs[m].height * weights[m] }
+    var contours = core.buffer<Contour>(capacity: out.contours.count())
+    for i in 0..<glyphs[0].contours.count() {
+        var nodes = core.copy_to_buffer(glyphs[0].contours[i].nodes)
+        for k in 0..<nodes.count() {
+            var x = 0.0
+            var y = 0.0
+            for m in 0..<glyphs.count { let n = glyphs[m].contours[i].nodes[k]; x += n.x * weights[m]; y += n.y * weights[m] }
+            nodes[k].x = x
+            nodes[k].y = y
+        }
+        contours.append(Contour(nodes: core.freeze(consume nodes), identifier: glyphs[0].contours[i].identifier))
+    }
+    out.contours = core.freeze(consume contours)
+    var parts = core.copy_to_buffer(glyphs[0].components)
+    for i in 0..<parts.count() {
+        var p = Placement(xx: 0.0, yy: 0.0)
+        for m in 0..<glyphs.count {
+            let q = glyphs[m].components[i].place
+            let w = weights[m]
+            p.xx += q.xx * w; p.xy += q.xy * w; p.yx += q.yx * w; p.yy += q.yy * w; p.dx += q.dx * w; p.dy += q.dy * w
+        }
+        parts[i].place = p
+    }
+    out.components = core.freeze(consume parts)
+    // Anchors belong together by name. One that a master lacks does not appear.
+    var anchors = core.buffer<Anchor>(capacity: out.anchors.count())
+    for a in glyphs[0].anchors.span() {
+        var made = a
+        made.x = 0.0
+        made.y = 0.0
+        var everywhere = true
+        for m in 0..<glyphs.count {
+            var found = false
+            for b in glyphs[m].anchors.span() { if !found && b.name == a.name { found = true; made.x += b.x * weights[m]; made.y += b.y * weights[m] } }
+            if !found { everywhere = false }
+        }
+        if everywhere { anchors.append(made) }
+    }
+    out.anchors = core.freeze(consume anchors)
+    return out
+}

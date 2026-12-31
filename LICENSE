@@ -1,0 +1,12 @@
+OttoText and OttoFont are available under either of the following licenses, at
+your option:
+
+- Apache License, Version 2.0 (see LICENSE-APACHE)
+- MIT License (see LICENSE-MIT)
+
+Fonts, Unicode data, word lists, Brotli data and test texts from other projects
+keep their own licenses, which are in the folders that hold them.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in OttoText by you is dual-licensed as above, without any
+additional terms or conditions.

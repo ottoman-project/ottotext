@@ -1,0 +1,9 @@
+[package]
+name = "otto"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[dependencies]
+ottotext = { path = "../.." }
+system_fonts = { path = "../../native/system_fonts" }

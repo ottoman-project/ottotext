@@ -1,0 +1,976 @@
+{
+  "sha256": "c34fdbd98af4dbc45ca192a23d2eeb77032add83086f5fe32957d23b3f36b221",
+  "tables": {
+    "GDEF": {
+      "offset": 143964,
+      "length": 440
+    },
+    "GPOS": {
+      "offset": 144404,
+      "length": 8282
+    },
+    "GSUB": {
+      "offset": 152688,
+      "length": 5890
+    },
+    "OS/2": {
+      "offset": 344,
+      "length": 96
+    },
+    "cmap": {
+      "offset": 6100,
+      "length": 8758
+    },
+    "glyf": {
+      "offset": 17692,
+      "length": 108902
+    },
+    "head": {
+      "offset": 220,
+      "length": 54
+    },
+    "hhea": {
+      "offset": 276,
+      "length": 36
+    },
+    "hmtx": {
+      "offset": 440,
+      "length": 5660
+    },
+    "loca": {
+      "offset": 14860,
+      "length": 2832
+    },
+    "maxp": {
+      "offset": 312,
+      "length": 32
+    },
+    "name": {
+      "offset": 126596,
+      "length": 1448
+    },
+    "post": {
+      "offset": 128044,
+      "length": 15920
+    }
+  },
+  "layout": {
+    "GPOS": {
+      "scripts": {
+        "DFLT": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          }
+        },
+        "arab": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "FAR ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "KSH ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "KUR ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "RHG ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "SND ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          },
+          "URD ": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          }
+        },
+        "latn": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1
+            ]
+          }
+        }
+      },
+      "features": [
+        {
+          "tag": "mark",
+          "lookups": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17
+          ]
+        },
+        {
+          "tag": "mkmk",
+          "lookups": [
+            18,
+            19,
+            20,
+            21,
+            22,
+            23
+          ]
+        }
+      ],
+      "lookups": [
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 5,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 5,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        }
+      ]
+    },
+    "GSUB": {
+      "scripts": {
+        "DFLT": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          }
+        },
+        "arab": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          },
+          "FAR ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          },
+          "KSH ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              7,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          },
+          "KUR ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              11,
+              12,
+              14,
+              16,
+              17
+            ]
+          },
+          "RHG ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              8,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          },
+          "SND ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              9,
+              11,
+              12,
+              15,
+              16,
+              17
+            ]
+          },
+          "URD ": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              7,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          }
+        },
+        "latn": {
+          "default": {
+            "required": 65535,
+            "features": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              10,
+              11,
+              12,
+              13,
+              16,
+              17
+            ]
+          }
+        }
+      },
+      "features": [
+        {
+          "tag": "aalt",
+          "lookups": [
+            0,
+            1
+          ]
+        },
+        {
+          "tag": "ccmp",
+          "lookups": [
+            12,
+            14,
+            15,
+            16
+          ]
+        },
+        {
+          "tag": "dlig",
+          "lookups": [
+            43
+          ]
+        },
+        {
+          "tag": "fina",
+          "lookups": [
+            25
+          ]
+        },
+        {
+          "tag": "init",
+          "lookups": [
+            23,
+            4
+          ]
+        },
+        {
+          "tag": "liga",
+          "lookups": [
+            42
+          ]
+        },
+        {
+          "tag": "locl",
+          "lookups": [
+            20
+          ]
+        },
+        {
+          "tag": "locl",
+          "lookups": [
+            19
+          ]
+        },
+        {
+          "tag": "locl",
+          "lookups": [
+            21
+          ]
+        },
+        {
+          "tag": "locl",
+          "lookups": [
+            18
+          ]
+        },
+        {
+          "tag": "locl",
+          "lookups": [
+            17
+          ]
+        },
+        {
+          "tag": "medi",
+          "lookups": [
+            24,
+            4
+          ]
+        },
+        {
+          "tag": "pnum",
+          "lookups": [
+            44
+          ]
+        },
+        {
+          "tag": "rlig",
+          "lookups": [
+            28,
+            29,
+            30,
+            32,
+            34,
+            36,
+            38,
+            39,
+            40
+          ]
+        },
+        {
+          "tag": "rlig",
+          "lookups": [
+            27,
+            28,
+            29,
+            30,
+            32,
+            34,
+            36,
+            38,
+            39,
+            40
+          ]
+        },
+        {
+          "tag": "rlig",
+          "lookups": [
+            26,
+            28,
+            29,
+            30,
+            32,
+            34,
+            36,
+            38,
+            39,
+            40
+          ]
+        },
+        {
+          "tag": "rtlm",
+          "lookups": [
+            22
+          ]
+        },
+        {
+          "tag": "tnum",
+          "lookups": [
+            45
+          ]
+        }
+      ],
+      "lookups": [
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 3,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            3,
+            3
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 0,
+          "formats": [
+            3
+          ]
+        },
+        {
+          "type": 2,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 8,
+          "formats": [
+            3
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 8,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 16,
+          "formats": [
+            3
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 0,
+          "formats": [
+            3
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 0,
+          "formats": [
+            3
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 5,
+          "flags": 8,
+          "formats": [
+            3,
+            3
+          ]
+        },
+        {
+          "type": 5,
+          "flags": 0,
+          "formats": [
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3,
+            3
+          ]
+        },
+        {
+          "type": 6,
+          "flags": 0,
+          "formats": [
+            3,
+            3
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 16,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 4,
+          "flags": 8,
+          "formats": [
+            1
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        },
+        {
+          "type": 1,
+          "flags": 0,
+          "formats": [
+            2
+          ]
+        }
+      ]
+    }
+  }
+}

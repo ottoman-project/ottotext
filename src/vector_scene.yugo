@@ -1,0 +1,479 @@
+import core
+import text
+
+struct VectorShape {
+    let first: Int
+    let end: Int
+    let low: Point
+    let high: Point
+    var reach: f64 = 0.0
+}
+struct VectorImage {
+    let face: Int
+    let glyph: BitmapGlyph
+    let width: Int
+    let height: Int
+    // A picture drawn here. Without one, the glyph names a picture in the font.
+    let png: core.Array<u8>? = .none
+}
+struct VectorMark {
+    let shape: Int = -1
+    let image: Int = -1
+    // From font units, or image pixels, to the page.
+    let place: Transform
+    let ink: Ink
+    // Synthetic bold widens the shape by this much on each side, in page units.
+    let bold: f64 = 0.0
+    let clip: Int = -1
+    let plain: Bool = false
+}
+struct VectorText {
+    let source: text.ByteRange
+    // From a font of size 1 at the start of the run to the page.
+    let place: Transform
+    let first: Bool
+    // The advance relative to the text size.
+    let width: f64
+}
+struct VectorBar {
+    var shape: Int = -1
+    var stroke: LineStroke = LineStroke()
+    var ink: Ink = Ink()
+}
+struct VectorClip {
+    let corners: [Point; 4]
+}
+const page_glyph_pixels: Int = 512
+struct VectorScene {
+    let width: f64
+    let height: f64
+    var faces: core.Buffer<FontFace>
+    var shapes: core.Buffer<VectorShape>
+    var commands: core.Buffer<PathCommand>
+    var images: core.Buffer<VectorImage>
+    var marks: core.Buffer<VectorMark>
+    var texts: core.Buffer<VectorText>
+    var clips: core.Buffer<VectorClip>
+    var known: core.HashMap<Int, Int>
+    var documents: SvgCache
+    // The box around every mark, including hidden ones, in layout coordinates.
+    var ink: Rect = Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+    var inked: Bool = false
+    var bend: Transform = Transform()
+
+    func scale(_ t: Transform) -> f64 { return core.sqrt(core.abs(t.xx * t.yy - t.xy * t.yx)) }
+    func stroke(_ mark: VectorMark, _ outline: f64) -> f64 {
+        let scale = self.scale(mark.place)
+        return if scale > 0.0 { 2.0 * (mark.bold + outline) / scale } else { 0.0 }
+    }
+    mutating func face_index(_ face: borrowing FontFace) -> Result<Int, ShapeError> {
+        for i in 0..<self.faces.count() { if same_face(face, self.faces[i]) { return .ok(i) } }
+        append(&self.faces, face)?
+        return .ok(self.faces.count() - 1)
+    }
+    mutating func remember(_ key: Int, _ value: Int) -> Result<(), ShapeError> {
+        if case .err(_) = self.known.try_insert(key, value) { return .err(failure(.allocation, 0)) }
+        return .ok(())
+    }
+    mutating func glyph(_ face: Int, _ id: Int, _ italic: Bool) -> Result<Int, ShapeError> {
+        let key = (face * 65536 + id) * 4 + (if italic { 1 } else { 0 })
+        if let hit = self.known.get(key) { let found = hit.pointee; return .ok(found) }
+        var path = Outline(edges: allocate<Edge>(0, core.system_allocator())?, tolerance: 1.0, recording: true)
+        if self.faces[face].has_table(tag("glyf")) { tt_outline(self.faces[face], id, &path)? }
+        else { cff_outline(self.faces[face], id, &path)? }
+        let first = self.commands.count()
+        if let list = core.replace(&path.commands, .none) {
+            for command in list.span() {
+                var c = command
+                if italic {
+                    c = PathCommand(kind: c.kind, a: [c.a[0] + 0.2 * c.a[1], c.a[1]], b: [c.b[0] + 0.2 * c.b[1], c.b[1]],
+                        end: [c.end[0] + 0.2 * c.end[1], c.end[1]])
+                }
+                append(&self.commands, c)?
+            }
+        }
+        let index = self.finish_shape(first)?
+        self.remember(key, index)?
+        return .ok(index)
+    }
+    mutating func inline_image(_ image: InlineImage) -> Result<Int, ShapeError> {
+        for i in 0..<self.images.count() {
+            if let png = self.images[i].png, png.count() == image.png.count() && core.bytes_equal(png.span(), image.png.span()) { return .ok(i) }
+        }
+        append(&self.images, VectorImage(face: 0, glyph: BitmapGlyph(offset: 0, length: 0, ppem: 1, x: 0, y: 0, mirrored: false),
+            width: image.width, height: image.height, png: .some(image.png)))?
+        return .ok(self.images.count() - 1)
+    }
+    mutating func finish_shape(_ first: Int) -> Result<Int, ShapeError> {
+        var low: Point = [0.0, 0.0]
+        var high: Point = [0.0, 0.0]
+        for i in first..<self.commands.count() {
+            let c = self.commands[i]
+            if i == first { low = c.end; high = c.end }
+            for n in 0..<3 {
+                if n < 2 && c.kind != path_curve { continue }
+                let p = if n == 0 { c.a } else if n == 1 { c.b } else { c.end }
+                for axis in 0..<2 {
+                    low[axis] = core.min(low[axis], p[axis])
+                    high[axis] = core.max(high[axis], p[axis])
+                }
+            }
+        }
+        append(&self.shapes, VectorShape(first: first, end: self.commands.count(), low: low, high: high))?
+        return .ok(self.shapes.count() - 1)
+    }
+    mutating func line(_ stroke: LineStroke, _ from: f64, _ to: f64, _ vertical: Bool, _ guide: PathGuide?) -> Result<Int, ShapeError> {
+        let first = self.commands.count()
+        var path = stroke_path(stroke, from, to, vertical)?
+        if let curve = guide { path = curve.bend(path.span(), self.bend, stroke.thickness * 4.0)? }
+        for c in path.span() { append(&self.commands, c)? }
+        return self.finish_shape(first)
+    }
+    mutating func lengthen(_ index: Int, _ end: f64, _ vertical: Bool) {
+        let shape = self.shapes[index]
+        let axis = if vertical { 1 } else { 0 }
+        for i in 1..<3 {
+            var point = self.commands[shape.first + i].end
+            point[axis] = end
+            self.commands[shape.first + i] = PathCommand(kind: path_line, end: point)
+        }
+        var high = shape.high
+        high[axis] = end
+        self.shapes[index] = VectorShape(first: shape.first, end: shape.end, low: shape.low, high: high, reach: shape.reach)
+    }
+    mutating func image(_ face: Int, _ id: Int, _ glyph: BitmapGlyph) -> Result<Int, ShapeError> {
+        let key = (face * 65536 + id) * 4 + 2
+        if let hit = self.known.get(key) { let found = hit.pointee; return .ok(found) }
+        let picture = decode_png(self.faces[face].table(glyph.table)?.slice(glyph.offset, glyph.length)?)?
+        append(&self.images, VectorImage(face: face, glyph: glyph, width: picture.width, height: picture.height))?
+        self.remember(key, self.images.count() - 1)?
+        return .ok(self.images.count() - 1)
+    }
+
+    // Pages cannot blend like fonts do, so a glyph made of gradients becomes a picture. It keeps its place in font units.
+    mutating func painting(_ face: Int, _ id: Int, _ palette: Int, _ ink: Ink) -> Result<Int, ShapeError> {
+        let scale = f64(page_glyph_pixels) / f64(self.faces[face].units_per_em())
+        guard let painted = self.faces[face].painted_glyph(id, Transform(xx: scale, yy: -scale), palette, ink,
+            &self.documents)? else { return .ok(-1) }
+        let mask = painted.mask
+        guard let colors = mask.color else { return .ok(-2) }
+        var plain = allocate<u8>(colors.count(), core.system_allocator())?
+        for i in 0..<colors.count() {
+            let a = Int(mask.coverage[i / 4])
+            let c = Int(colors[i])
+            append(&plain, if i % 4 == 3 { u8(a) } else if a == 0 { u8(0) } else { u8(core.min(255, (c * 255 + a / 2) / a)) })?
+        }
+        let png = encode_png(plain.span(), width: mask.width, height: mask.height, compact: true)?
+        // The corner is in picture pixels from the glyph origin.
+        let place = BitmapGlyph(offset: 0, length: 0, ppem: page_glyph_pixels, x: mask.left, y: mask.top, mirrored: false)
+        append(&self.images, VectorImage(face: face, glyph: place, width: mask.width, height: mask.height,
+            png: .some(freeze(consume png)?)))?
+        return .ok(self.images.count() - 1)
+    }
+    func picture(_ index: Int) -> Result<core.Array<u8>, ShapeError> {
+        let image = self.images[index]
+        if let png = image.png { return .ok(png) }
+        let stored = self.faces[image.face].table(image.glyph.table)?.slice(image.glyph.offset, image.glyph.length)?
+        var bytes = allocate<u8>(stored.data.count, core.system_allocator())?
+        for b in stored.data { append(&bytes, b)? }
+        return .ok(freeze(consume bytes)?)
+    }
+
+    // Paint a mark in each color that crosses it. The low and high corners are in the mark's units.
+    mutating func paint(_ brush: borrowing HighlightBrush, _ mark: VectorMark, _ low: Point, _ high: Point, _ local: Transform,
+        _ page: Transform, _ across: Bool, _ own: Ink?, _ fixed: Bool) -> Result<(), ShapeError> {
+        let bent = local.then(self.bend)
+        var corner = bent.apply(low)
+        var box = Rect(x: corner[0], y: corner[1], width: 0.0, height: 0.0)
+        for n in 1..<4 {
+            corner = bent.apply([if n % 2 == 0 { low[0] } else { high[0] }, if n < 2 { low[1] } else { high[1] }])
+            box = union_rect(box, Rect(x: corner[0], y: corner[1], width: 0.0, height: 0.0))
+        }
+        box = Rect(x: box.x - mark.bold, y: box.y - mark.bold, width: box.width + 2.0 * mark.bold, height: box.height + 2.0 * mark.bold)
+        self.ink = if self.inked { union_rect(self.ink, box) } else { box }
+        self.inked = true
+        if brush.list.count() == 0 {
+            let plain = if let _ = own { false } else { mark.shape >= 0 }
+            return append(&self.marks, VectorMark(shape: mark.shape, image: mark.image, place: mark.place, ink: mark.ink,
+                bold: mark.bold, clip: mark.clip, plain: plain))
+        }
+        var near = 0.0
+        var far = 0.0
+        for n in 0..<4 {
+            let p = local.apply([if n % 2 == 0 { low[0] } else { high[0] }, if n < 2 { low[1] } else { high[1] }])
+            let at = if across { p[0] } else { p[1] }
+            near = if n == 0 { at } else { core.min(near, at) }
+            far = if n == 0 { at } else { core.max(far, at) }
+        }
+        near -= mark.bold
+        far += mark.bold
+        var a = 0
+        while a + 1 < brush.steps.count() && brush.steps[a + 1].at <= near { a += 1 }
+        var b = a + 1
+        while b < brush.steps.count() && brush.steps[b].at < far { b += 1 }
+        var i = a
+        while i < b {
+            let paint = brush.paint(brush.steps[i], own, fixed)
+            let ink = brush.resolved(paint)
+            var end = i + 1
+            while end < b {
+                let next = brush.paint(brush.steps[end], own, fixed)
+                if next.visible != paint.visible || brush.resolved(next) != ink { break }
+                end += 1
+            }
+            if paint.visible {
+                // An opaque color runs on for a pixel beneath the next one, so no seam shows between them.
+                var beneath = 0.0
+                if ink.alpha == 255 && end < b {
+                    let next = brush.paint(brush.steps[end], own, fixed)
+                    if next.visible && brush.resolved(next).alpha == 255 { beneath = 1.0 }
+                }
+                var clip = -1
+                if i > a || end < b {
+                    let from = if i > a { brush.steps[i].at } else { near - 1.0e4 }
+                    let to = if end < b { brush.steps[end].at + beneath } else { far + 1.0e4 }
+                    let side = 1.0e5
+                    let corners: [Point; 4] = if across {
+                        [page.apply([from, -side]), page.apply([to, -side]), page.apply([to, side]), page.apply([from, side])]
+                    } else { [page.apply([-side, from]), page.apply([side, from]), page.apply([side, to]), page.apply([-side, to])] }
+                    append(&self.clips, VectorClip(corners: corners))?
+                    clip = self.clips.count() - 1
+                }
+                append(&self.marks, VectorMark(shape: mark.shape, image: mark.image, place: mark.place, ink: ink,
+                    bold: mark.bold, clip: clip, plain: if let _ = paint.ink { false } else { mark.shape >= 0 }))?
+            }
+            i = end
+        }
+        return .ok(())
+    }
+}
+
+func vector_scene(_ p: borrowing Paragraph, _ width: Int, _ height: Int, _ x: Int, _ y: Int, _ ink: Ink, _ transform: Transform,
+    _ highlights: core.Array<Highlight>?, _ effects: Effects, _ path: TextPath?) -> Result<VectorScene, ShapeError> {
+    if !transform.valid() || !valid_effects(effects, x, y) || width <= 0 || height <= 0 ||
+        width > max_surface_pixels / height { return .err(failure(.limit, 0)) }
+    let alloc = core.system_allocator()
+    guard let known = core.try_hash_map<Int, Int>(capacity: 0, allocator: alloc) else { return .err(failure(.allocation, 0)) }
+    var scene = VectorScene(width: f64(width), height: f64(height), faces: allocate<FontFace>(2, alloc)?,
+        shapes: allocate<VectorShape>(32, alloc)?, commands: allocate<PathCommand>(256, alloc)?,
+        images: allocate<VectorImage>(0, alloc)?, marks: allocate<VectorMark>(p.cells.count(), alloc)?,
+        texts: allocate<VectorText>(p.cells.count(), alloc)?, clips: allocate<VectorClip>(0, alloc)?, known: consume known,
+        documents: svg_cache()?)
+    var brush = highlight_brush(p, highlights, ink, transform)?
+    let vertical = p.writing_mode != .horizontal_tb
+    var bars = [VectorBar(), VectorBar()]
+    let guide = path_guide(p, path)?
+    let canvas = transform.then(Transform(tx: f64(x), ty: f64(y)))
+    var page = canvas
+    for run in p.runs.span() {
+        let scale = run.size / f64(run.shape.face.units_per_em())
+        let face = scene.face_index(run.shape.face)?
+        let layered = run.shape.face.has_color_layers()
+        let pictured = run.shape.face.has_bitmaps()
+        let graphed = run.shape.face.has_color_paints()
+        let upright = vertical && !run.sideways
+        let matrix = if run.sideways { Transform(xx: 0.0, xy: scale, yx: scale, yy: 0.0) } else { Transform(xx: scale, yy: -scale) }
+        var pen_x = 0
+        var pen_y = 0
+        var cluster = 0
+        var texts_in_run = 0
+        brush.begin(p, run)?
+        for i in 0..<run.shape.glyphs.count() {
+            let g = run.shape.glyphs[i]
+            if scene.marks.count() > max_color_stamps { return .err(failure(.limit, run.source.start)) }
+            if let curve = guide, i == 0 || run.shape.glyphs[i - 1].cluster.start != g.cluster.start {
+                let half = f64(cluster_advance(run.shape, i)) * scale * 0.5
+                scene.bend = curve.cluster(run.x + f64(pen_x) * scale + half, half)
+                page = scene.bend.then(canvas)
+            }
+            let style = painted_style(p, run, g.cluster.start)
+            if !run.generated() { brush.cluster(p, run.source.start + g.cluster.start, run.source.start + g.cluster.end)? }
+            if let size = run.object {
+                if let object = style.object, let image = object.image {
+                    let box = object_bounds(run, size, vertical)
+                    let local = Transform(xx: box.width / f64(image.width), yy: box.height / f64(image.height), tx: box.x, ty: box.y)
+                    scene.paint(brush, VectorMark(image: scene.inline_image(image)?, place: local.then(page), ink: ink), [0.0, 0.0],
+                        [f64(image.width), f64(image.height)], local, page, !vertical, style.ink, true)?
+                }
+                continue
+            }
+            let dx = f64(pen_x + g.x_offset) * scale
+            let dy = f64(pen_y + g.y_offset) * scale
+            let origin = Transform(tx: run.x + (if run.sideways { dy } else { dx }), ty: run.y + (if run.sideways { dx } else { -dy }))
+            var image: BitmapGlyph? = .none
+            // Pages have no fixed resolution, so use the largest picture.
+            if pictured { image = run.shape.face.bitmap_glyph(g.id, f64(max_surface_pixels))? }
+            if let picture = image {
+                let index = scene.image(face, g.id, picture)?
+                let w = f64(scene.images[index].width)
+                let h = f64(scene.images[index].height)
+                let corner = bitmap_corner(run.shape.face, picture, run.size, scene.images[index].height)?
+                let ratio = run.size / f64(picture.ppem)
+                let turn = if run.sideways { Transform(xx: 0.0, xy: -1.0, yx: 1.0, yy: 0.0) } else { Transform() }
+                let local = Transform(xx: if picture.mirrored { -ratio } else { ratio }, yy: ratio,
+                    tx: corner[0] + (if picture.mirrored { w * ratio } else { 0.0 }), ty: corner[1]).then(turn).then(origin)
+                scene.paint(brush, VectorMark(image: index, place: local.then(page), ink: ink), [0.0, 0.0], [w, h], local, page,
+                    !vertical, style.ink, true)?
+            }
+            var drawing = -1
+            if graphed {
+                var color = ink
+                if let own = style.ink { color = own }
+                drawing = scene.painting(face, g.id, style.palette, color)?
+            }
+            if drawing >= 0 {
+                let picture = scene.images[drawing]
+                let ratio = f64(run.shape.face.units_per_em()) / f64(page_glyph_pixels)
+                // Picture rows run downward and font units upward.
+                let local = Transform(xx: ratio, yy: -ratio, tx: f64(picture.glyph.x) * ratio, ty: -f64(picture.glyph.y) * ratio)
+                    .then(if style.italic { Transform(xy: 0.2) } else { Transform() }).then(matrix).then(origin)
+                scene.paint(brush, VectorMark(image: drawing, place: local.then(page), ink: ink), [0.0, 0.0],
+                    [f64(picture.width), f64(picture.height)], local, page, !vertical, style.ink, true)?
+            }
+            var layers: ColorGlyph? = .none
+            if layered { layers = run.shape.face.color_glyph(g.id)? }
+            var count = if let _ = image { 0 } else { 1 }
+            if drawing != -1 { count = 0; layers = .none }
+            if let stack = layers { count = stack.count }
+            for n in 0..<count {
+                var id = g.id
+                var own = style.ink
+                var fixed = false
+                var bold = style.bold
+                if let stack = layers {
+                    let layer = run.shape.face.color_layer(stack.first + n, style.palette)?
+                    id = layer.glyph
+                    bold = false
+                    if let color = layer.ink { own = .some(color); fixed = true }
+                }
+                let index = scene.glyph(face, id, style.italic)?
+                let shape = scene.shapes[index]
+                if shape.first == shape.end { continue }
+                let local = matrix.then(origin)
+                var color = ink
+                if let custom = own { color = custom }
+                scene.paint(brush, VectorMark(shape: index, place: local.then(page), ink: color,
+                    bold: if bold { core.min(32.0, run.size / 36.0) } else { 0.0 }), shape.low, shape.high, local, page, !vertical, own, fixed)?
+            }
+            let before = if upright { -pen_y } else { pen_x }
+            pen_x += g.x_advance
+            pen_y += g.y_advance
+            let after = if upright { -pen_y } else { pen_x }
+            let reading = if let _ = run.ruby { true } else { false }
+            if (style.underline || style.strikethrough) && !reading && after > before {
+                let start = if vertical { run.y } else { run.x }
+                let from = start + f64(before) * scale
+                let to = start + f64(after) * scale
+                for strike in [false, true] {
+                    if !(if strike { style.strikethrough } else { style.underline }) { continue }
+                    let kind = if strike { LineStyle.solid } else { style.underline_style }
+                    let across = line_across(run, vertical, strike)
+                    let cross = across.0
+                    let thickness = across.1
+                    var own = style.ink
+                    var fixed = false
+                    if !strike, let custom = style.underline_ink { own = .some(custom); fixed = true }
+                    var color = ink
+                    if let custom = own { color = custom }
+                    let n = if strike { 1 } else { 0 }
+                    let last = bars[n]
+                    let follows = last.stroke.continues(from, cross, thickness, kind, 0.01)
+                    let joined = follows && last.shape >= 0 && last.ink == color
+                    let stroke = LineStroke(style: kind, origin: if follows { last.stroke.origin } else { from }, end: to,
+                        cross: cross, thickness: thickness)
+                    var straight = true
+                    if let _ = guide { straight = false }
+                    if joined && straight && kind == .solid && brush.list.count() == 0 {
+                        scene.lengthen(last.shape, to, vertical)
+                        bars[n].stroke = stroke
+                        scene.ink = union_rect(scene.ink, if vertical { Rect(x: cross, y: from, width: thickness, height: to - from) }
+                            else { Rect(x: from, y: cross, width: to - from, height: thickness) })
+                        continue
+                    }
+                    // Bars that a highlight colors one by one overlap by a pixel instead, so no seam shows.
+                    let whole = kind == .dotted || kind == .dashed
+                    let lead = if joined && !whole && color.alpha == 255 { 1.0 } else { 0.0 }
+                    let index = scene.line(stroke, from - lead, to, vertical, guide)?
+                    bars[n] = VectorBar(shape: index, stroke: stroke, ink: color)
+                    let shape = scene.shapes[index]
+                    if shape.first == shape.end { continue }
+                    scene.paint(brush, VectorMark(shape: index, place: page, ink: color), shape.low, shape.high, Transform(), page,
+                        !vertical, own, fixed)?
+                }
+            }
+            // Text covers each whole cluster once. Readings and generated marks are not part of the source.
+            let last = i + 1 == run.shape.glyphs.count() || run.shape.glyphs[i + 1].cluster.start != g.cluster.start
+            if !last { continue }
+            let wide = f64(after - cluster) * scale
+            var alone = 0.0
+            var first = texts_in_run == 0
+            if let _ = guide { alone = f64(cluster) * scale; first = true }
+            cluster = after
+            if run.generated() { continue }
+            // Upright characters in a column are read downward too, so select them like a turned line.
+            let box = if !vertical { Transform(xx: run.size, yy: -run.size, tx: run.x + alone, ty: run.y) }
+                else { Transform(xx: 0.0, xy: run.size, yx: run.size, yy: 0.0, tx: run.x - (if upright { run.size * 0.38 } else { 0.0 }), ty: run.y) }
+            append(&scene.texts, VectorText(source: text.ByteRange(start: run.source.start + g.cluster.start,
+                end: run.source.start + g.cluster.end), place: box.then(page), first: first, width: wide / run.size))?
+            texts_in_run += 1
+        }
+    }
+    for mark in scene.marks.span() {
+        if mark.shape >= 0 {
+            scene.shapes[mark.shape].reach = core.max(scene.shapes[mark.shape].reach, scene.stroke(mark, effects.outline))
+        }
+    }
+    return .ok(consume scene)
+}
+
+// Three box filters of the raster renderer spread as much as this Gaussian.
+func blur_deviation(_ radius: Int) -> f64 {
+    var variance = 0.0
+    for i in 0..<3 {
+        let r = f64((radius + i) / 3)
+        variance += ((2.0 * r + 1.0) * (2.0 * r + 1.0) - 1.0) / 12.0
+    }
+    return core.sqrt(variance)
+}
+
+func put(_ out: inout core.Buffer<u8>, _ value: StaticString) -> Result<(), ShapeError> {
+    for b in core.string_bytes(value) { append(&out, b)? }
+    return .ok(())
+}
+func put_integer(_ out: inout core.Buffer<u8>, _ value: Int) -> Result<(), ShapeError> {
+    var digits = [u8(0); 20]
+    var n = 0
+    var v = if value < 0 { -value } else { value }
+    if value < 0 { append(&out, 45)? }
+    while v > 0 || n == 0 { digits[n] = u8(48 + v % 10); v = v / 10; n += 1 }
+    while n > 0 { n -= 1; append(&out, digits[n])? }
+    return .ok(())
+}
+// Plain decimals with up to six places. Neither format accepts every spelling of a float.
+func put_number(_ out: inout core.Buffer<u8>, _ value: f64) -> Result<(), ShapeError> {
+    if !(core.abs(value) < 1.0e9) { return .err(failure(.limit, 0)) }
+    let scaled = Int(core.floor(core.abs(value) * 1.0e6 + 0.5))
+    if value < 0.0 && scaled > 0 { append(&out, 45)? }
+    put_integer(&out, scaled / 1_000_000)?
+    var rest = scaled % 1_000_000
+    if rest == 0 { return .ok(()) }
+    append(&out, 46)?
+    var place = 100_000
+    while rest > 0 {
+        append(&out, u8(48 + rest / place))?
+        rest = rest % place
+        place = place / 10
+    }
+    return .ok(())
+}
+func put_numbers(_ out: inout core.Buffer<u8>, _ values: ReadSpan<f64>) -> Result<(), ShapeError> {
+    for i in 0..<values.count {
+        if i > 0 { append(&out, 32)? }
+        put_number(&out, values[i])?
+    }
+    return .ok(())
+}
+func put_transform(_ out: inout core.Buffer<u8>, _ t: Transform) -> Result<(), ShapeError> {
+    let values = [t.xx, t.yx, t.xy, t.yy, t.tx, t.ty]
+    return put_numbers(&out, core.read_span(values))
+}

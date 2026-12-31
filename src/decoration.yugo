@@ -1,0 +1,207 @@
+import core
+import math
+import simd
+
+public struct GradientStop {
+    // From 0 at the start of the gradient to 1 at its end.
+    public var at: f64 = 0.0
+    public var ink: Ink = Ink()
+}
+public struct Gradient {
+    // Coincident gradient stops create a hard edge.
+    public var stops: [GradientStop; 8] = [GradientStop(); 8]
+    public var count: Int = 0
+    // Clockwise from left to right, so 90 degrees runs from top to bottom.
+    public var degrees: f64 = 90.0
+}
+public struct Glow {
+    public var size: Int = 8
+    public var ink: Ink = Ink(red: 255, green: 255, blue: 255)
+}
+public struct Panel {
+    public var ink: Ink = Ink(alpha: 160)
+    public var pad_x: f64 = 8.0
+    public var pad_y: f64 = 4.0
+    public var radius: f64 = 0.0
+    public var each_line: Bool = false
+}
+const max_gradient_stops: Int = 8
+const max_glow_size: Int = 48
+const max_panel_length: f64 = 4096.0
+
+public func gradient(_ inks: ReadSpan<Ink>, degrees: f64 = 90.0) -> Result<Gradient, ShapeError> {
+    if inks.count < 2 || inks.count > max_gradient_stops { return .err(failure(.limit, 0)) }
+    var out = Gradient(count: inks.count, degrees: degrees)
+    for i in 0..<inks.count { out.stops[i] = GradientStop(at: f64(i) / f64(inks.count - 1), ink: inks[i]) }
+    return .ok(out)
+}
+func valid_decorations(_ effects: Effects) -> Bool {
+    if let g = effects.gradient {
+        if g.count < 2 || g.count > max_gradient_stops || !(core.abs(g.degrees) <= 36000.0) { return false }
+        var last = 0.0
+        for i in 0..<g.count {
+            let stop = g.stops[i]
+            if !(stop.at >= last && stop.at <= 1.0) { return false }
+            last = stop.at
+        }
+    }
+    if let g = effects.glow, g.size < 1 || g.size > max_glow_size { return false }
+    if let p = effects.panel {
+        if !(p.pad_x >= 0.0 && p.pad_x <= max_panel_length && p.pad_y >= 0.0 && p.pad_y <= max_panel_length &&
+            p.radius >= 0.0 && p.radius <= max_panel_length) { return false }
+    }
+    return true
+}
+// Blur alone fades too soon, so widen the text by this much first.
+func glow_spread(_ glow: Glow) -> f64 { return f64(glow.size) / 4.0 }
+
+struct GradientLine {
+    let from: Point
+    let to: Point
+}
+func gradient_line(_ g: Gradient, _ box: Rect) -> GradientLine {
+    let angle = g.degrees * 0.017453292519943295
+    let x = math.cos(angle)
+    let y = math.sin(angle)
+    let half = core.max(0.5, (core.abs(x) * box.width + core.abs(y) * box.height) * 0.5)
+    let cx = box.x + box.width * 0.5
+    let cy = box.y + box.height * 0.5
+    return GradientLine(from: [cx - x * half, cy - y * half], to: [cx + x * half, cy + y * half])
+}
+// Straight color and opacity at a position, from 0 to 255.
+func gradient_color(_ g: Gradient, _ at: f64) -> simd.Vector<f64, 4> {
+    var low = 0
+    while low + 1 < g.count && g.stops[low + 1].at <= at { low += 1 }
+    let a = g.stops[low]
+    let first: simd.Vector<f64, 4> = [f64(a.ink.red), f64(a.ink.green), f64(a.ink.blue), f64(a.ink.alpha)]
+    if at <= a.at || low + 1 == g.count { return first }
+    let b = g.stops[low + 1]
+    let second: simd.Vector<f64, 4> = [f64(b.ink.red), f64(b.ink.green), f64(b.ink.blue), f64(b.ink.alpha)]
+    let part = (at - a.at) / (b.at - a.at)
+    return first * (1.0 - part) + second * part
+}
+
+func panel_boxes(_ panel: Panel, _ paragraph: Paragraph?, _ ink: Rect) -> Result<core.Buffer<Rect>, ShapeError> {
+    var out = allocate<Rect>(1, core.system_allocator())?
+    if let p = paragraph {
+        let along_y = p.writing_mode != .horizontal_tb
+        for line in p.lines.span() {
+            if line.advance <= 0.0 { continue }
+            append(&out, line.bounds)?
+        }
+        if !panel.each_line && out.count() > 1 {
+            var all = out[0]
+            for r in out.span() { all = union_rect(all, r) }
+            out.clear()
+            append(&out, all)?
+        }
+        for i in 0..<out.count() { out[i] = padded(out[i], panel, along_y) }
+    } else if ink.width > 0.0 && ink.height > 0.0 { append(&out, padded(ink, panel, false))? }
+    return .ok(consume out)
+}
+func union_rect(_ a: Rect, _ b: Rect) -> Rect {
+    let x = core.min(a.x, b.x)
+    let y = core.min(a.y, b.y)
+    return Rect(x: x, y: y, width: core.max(a.x + a.width, b.x + b.width) - x,
+        height: core.max(a.y + a.height, b.y + b.height) - y)
+}
+// The first padding lies along the line, also in columns.
+func padded(_ r: Rect, _ panel: Panel, _ along_y: Bool) -> Rect {
+    let x = if along_y { panel.pad_y } else { panel.pad_x }
+    let y = if along_y { panel.pad_x } else { panel.pad_y }
+    return Rect(x: r.x - x, y: r.y - y, width: r.width + 2.0 * x, height: r.height + 2.0 * y)
+}
+// A rounded rectangle. All of them wind the same way, so overlapping boxes fill as one shape.
+func rounded_box(_ r: Rect, _ wanted: f64) -> Result<core.Buffer<PathCommand>, ShapeError> {
+    var out = allocate<PathCommand>(9, core.system_allocator())?
+    let c = core.min(wanted, core.min(r.width, r.height) * 0.5)
+    let k = c * 0.44771525
+    let right = r.x + r.width
+    let low = r.y + r.height
+    append(&out, PathCommand(kind: path_move, end: [r.x + c, r.y]))?
+    append(&out, PathCommand(kind: path_line, end: [right - c, r.y]))?
+    if c > 0.0 { append(&out, PathCommand(kind: path_curve, a: [right - k, r.y], b: [right, r.y + k], end: [right, r.y + c]))? }
+    append(&out, PathCommand(kind: path_line, end: [right, low - c]))?
+    if c > 0.0 { append(&out, PathCommand(kind: path_curve, a: [right, low - k], b: [right - k, low], end: [right - c, low]))? }
+    append(&out, PathCommand(kind: path_line, end: [r.x + c, low]))?
+    if c > 0.0 { append(&out, PathCommand(kind: path_curve, a: [r.x + k, low], b: [r.x, low - k], end: [r.x, low - c]))? }
+    append(&out, PathCommand(kind: path_line, end: [r.x, r.y + c]))?
+    if c > 0.0 { append(&out, PathCommand(kind: path_curve, a: [r.x, r.y + k], b: [r.x + k, r.y], end: [r.x + c, r.y]))? }
+    return .ok(consume out)
+}
+func panel_mask(_ display: borrowing DisplayList, _ panel: Panel) -> Result<GlyphMask, ShapeError> {
+    let boxes = panel_boxes(panel, display.paragraph, display.ink)?
+    var path = vector_path(transform: display.transform)?
+    for box in boxes.span() {
+        let outline = rounded_box(box, panel.radius)?
+        for c in outline.span() {
+            if c.kind == path_move { path.move(c.end[0], c.end[1])? }
+            else if c.kind == path_line { path.line(c.end[0], c.end[1])? }
+            else { path.curve(c.a[0], c.a[1], c.b[0], c.b[1], c.end[0], c.end[1])? }
+        }
+    }
+    return path.fill()
+}
+
+struct GradientPaint {
+    let gradient: Gradient
+    let axis_x: f64
+    let axis_y: f64
+    let shift: f64
+
+    // Color masks take four bytes per pixel, so a large layer is painted in strips.
+    func layer(_ out: inout DisplayBuilder, _ m: borrowing GlyphMask, _ x: Int, _ y: Int, _ clip: PixelRect?,
+        _ stencil: GlyphMask?) -> Result<(), ShapeError> {
+        if m.width == 0 || m.height == 0 { return .ok(()) }
+        if m.width * 4 > max_mask_pixels { return .err(failure(.limit, 0)) }
+        let step = core.min(m.height, max_mask_pixels / (m.width * 4))
+        var first = 0
+        while first < m.height {
+            let rows = core.min(step, m.height - first)
+            var coverage = blank_mask(m.width, rows)?
+            var pixels = blank_mask(m.width * 4, rows)?
+            for j in 0..<rows {
+                for i in 0..<m.width {
+                    let cover = f64(m.coverage[(first + j) * m.width + i])
+                    if cover == 0.0 { continue }
+                    let at = (f64(m.left + i) + 0.5) * self.axis_x + (f64(m.top + first + j) + 0.5) * self.axis_y + self.shift
+                    let color = gradient_color(self.gradient, at)
+                    let alpha = cover * color[3] / 255.0
+                    let n = j * m.width + i
+                    for c in 0..<3 { pixels[n * 4 + c] = u8(Int(color[c] * alpha / 255.0 + 0.5)) }
+                    coverage[n] = u8(Int(alpha + 0.5))
+                    pixels[n * 4 + 3] = coverage[n]
+                }
+            }
+            let strip = GlyphMask(left: m.left, top: m.top + first, width: m.width, height: rows,
+                coverage: freeze(consume coverage)?, color: .some(freeze(consume pixels)?))
+            clipped_layer(&out, strip, x, y, Ink(), clip, stencil)?
+            first += rows
+        }
+        return .ok(())
+    }
+    func moved(_ x: Int, _ y: Int) -> GradientPaint {
+        return GradientPaint(gradient: self.gradient, axis_x: self.axis_x, axis_y: self.axis_y,
+            shift: self.shift + f64(x) * self.axis_x + f64(y) * self.axis_y)
+    }
+}
+func gradient_paint(_ g: Gradient, _ display: borrowing DisplayList) -> Result<GradientPaint, ShapeError> {
+    var box = display.ink
+    if let p = display.paragraph { box = ink_box(p)? }
+    let line = gradient_line(g, box)
+    let dx = line.to[0] - line.from[0]
+    let dy = line.to[1] - line.from[1]
+    let length = dx * dx + dy * dy
+    let t = display.transform
+    let det = t.xx * t.yy - t.xy * t.yx
+    // A flattened transform draws nothing, so any color will do.
+    if det == 0.0 { return .ok(GradientPaint(gradient: g, axis_x: 0.0, axis_y: 0.0, shift: 0.0)) }
+    let axis_x = (dx * t.yy - dy * t.yx) / det / length
+    let axis_y = (dy * t.xx - dx * t.xy) / det / length
+    return .ok(GradientPaint(gradient: g, axis_x: axis_x, axis_y: axis_y,
+        shift: -(line.from[0] * dx + line.from[1] * dy) / length - t.tx * axis_x - t.ty * axis_y))
+}
+func ink_box(_ p: borrowing Paragraph) -> Result<Rect, ShapeError> {
+    let scene = vector_scene(p, 1, 1, 0, 0, Ink(), Transform(), .none, Effects(), .none)?
+    return .ok(scene.ink)
+}

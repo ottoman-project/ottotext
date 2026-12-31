@@ -1,0 +1,52 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+func ticks() -> Int uses system.Clock {
+    guard case .ok(let t) = system.Clock.monotonic() else { return -1 }
+    return t.seconds * 1_000_000_000 + t.nanoseconds
+}
+
+// Each trial starts from the same immutable layout; the edit and full-layout
+// clocks exclude file I/O, font parsing, initial layout and comparison.
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc), args.count() == 3,
+        case .ok(let path) = text.validate(args[1].span()), case .ok(let source) = text.validate(args[2].span()),
+        case .ok(let bytes) = io.read_file(path, max_bytes: ottotext.max_font_bytes, allocator: alloc),
+        case .ok(let face) = ottotext.load_face(consume bytes) else { return 2 }
+    let fonts = [face]
+    let styles = core.buffer<ottotext.StyleSpan>(capacity: 0)
+    guard case .ok(let base) = ottotext.layout_session(source, fonts: core.read_span(fonts), styles: styles.span(),
+        inline_extent: 480.0, size: 24.0, justification: .arabic) else { return 1 }
+    let length = text.byte_count(source)
+    for index in [0, length / 2, length] {
+        var at = index
+        while !text.is_scalar_boundary(source, at: at) { at -= 1 }
+        var session = base
+        let t0 = ticks()
+        guard case .ok(let changed) = session.replace(text.ByteRange(start: at, end: at), text.literal("ب")) else { return 1 }
+        let t1 = ticks()
+        guard case .ok(let cold) = ottotext.layout_paragraph(session.source().view(), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 480.0, size: 24.0, justification: .arabic) else { return 1 }
+        let t2 = ticks()
+        guard t0 >= 0 && t2 > t1 && t1 > t0 && changed.lines.count() == cold.lines.count() &&
+            changed.runs.count() == cold.runs.count() else { return 1 }
+        for n in 0..<cold.lines.count() {
+            let a = changed.lines[n]
+            let b = cold.lines[n]
+            if a.source != b.source || a.runs != b.runs || a.advance != b.advance || a.baseline != b.baseline { return 1 }
+        }
+        for n in 0..<cold.runs.count() {
+            let a = changed.runs[n]
+            let b = cold.runs[n]
+            if a.source != b.source || a.x != b.x || a.y != b.y || a.shape.glyphs.count() != b.shape.glyphs.count() { return 1 }
+            for j in 0..<a.shape.glyphs.count() { if a.shape.glyphs[j] != b.shape.glyphs[j] { return 1 } }
+        }
+        let stats = session.stats()
+        io.print_line("{\"offset\":\(at),\"bytes\":\(length),\"incremental_ns\":\(t1-t0),\"cold_ns\":\(t2-t1),\"itemized_bytes\":\(stats.itemized_bytes),\"shaped_runs\":\(stats.shaped_runs),\"reused_runs\":\(stats.reused_runs),\"reused_lines\":\(stats.reused_lines)}")
+    }
+    return 0
+}

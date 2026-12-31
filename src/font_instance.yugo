@@ -1,0 +1,234 @@
+import core
+
+public struct VariationAxis {
+    public let tag: Int
+    public let minimum: f64
+    public let default_value: f64
+    public let maximum: f64
+    public let name_id: Int
+}
+public struct AxisValue {
+    public let tag: Int
+    public let value: f64
+}
+public struct NamedInstance {
+    public let name_id: Int
+    public let values: core.Array<AxisValue>
+}
+
+func fixed_value(_ r: Reader, _ p: Int) -> Result<f64, ShapeError> {
+    let v = r.u32(p)?
+    return .ok(f64(if v >= 0x80000000 { v - 0x100000000 } else { v }) / 65536.0)
+}
+
+extension FontFace {
+    public func axis_count() -> Int {
+        return self.axis_count_
+    }
+    public func instance_count() -> Int {
+        return self.instance_count_
+    }
+
+    public func axis(_ index: Int) -> Result<VariationAxis, ShapeError> {
+        if index < 0 || index >= self.axis_count_ {
+            return .err(failure(.unsupported_run, index))
+        }
+        let r = self.table(tag("fvar"))?
+        let p = r.u16(4)? + index * r.u16(10)?
+        return .ok(
+            VariationAxis(
+                tag: r.u32(p)?,
+                minimum: fixed_value(r, p + 4)?,
+                default_value: fixed_value(r, p + 8)?,
+                maximum: fixed_value(r, p + 12)?,
+                name_id: r.u16(p + 18)?
+            )
+        )
+    }
+    public func named_instance(_ index: Int) -> Result<NamedInstance, ShapeError> {
+        if index < 0 || index >= self.instance_count_ {
+            return .err(failure(.unsupported_run, index))
+        }
+        let r = self.table(tag("fvar"))?
+        let p = r.u16(4)? + self.axis_count_ * r.u16(10)? + index * r.u16(14)?
+        var values = allocate<AxisValue>(self.axis_count_, core.system_allocator())?
+        for i in 0..<self.axis_count_ {
+            let axis = self.axis(i)?
+            let value = fixed_value(r, p + 4 + i * 4)?
+            if value < axis.minimum || value > axis.maximum {
+                return .err(failure(.invalid_font, p + 4 + i * 4))
+            }
+            append(&values, AxisValue(tag: axis.tag, value: value))?
+        }
+        return .ok(NamedInstance(name_id: r.u16(p)?, values: freeze(consume values)?))
+    }
+    public func instance(_ values: ReadSpan<AxisValue>, named: Int = -1) -> Result<FontFace,
+        ShapeError> {
+        if named < -1 || named >= self.instance_count_ {
+            return .err(failure(.unsupported_run, named))
+        }
+        if self.axis_count_ == 0 && values.count == 0 {
+            return .ok(self)
+        }
+        var preset: NamedInstance? = .none
+        if named >= 0 {
+            preset = .some(self.named_instance(named)?)
+        }
+        var coords = allocate<Int>(self.axis_count_, core.system_allocator())?
+        var precise = allocate<f64>(self.axis_count_, core.system_allocator())?
+        var design = allocate<f64>(self.axis_count_, core.system_allocator())?
+        var used = 0
+        if values.count > 256 {
+            return .err(failure(.limit, 0))
+        }
+        for i in 0..<self.axis_count_ {
+            let axis = self.axis(i)?
+            var value = axis.default_value
+            if let initial = preset {
+                value = initial.values[i].value
+            }
+            for entry in values {
+                if entry.tag == axis.tag {
+                    if !core.is_finite(entry.value) {
+                        return .err(failure(.unsupported_run, i))
+                    }
+                    value = core.max(axis.minimum, core.min(axis.maximum, entry.value))
+                    used += 1
+                }
+            }
+            append(&design, value)?
+            var n = 0.0
+            if value < axis.default_value {
+                n = (value - axis.default_value) / (axis.default_value - axis.minimum)
+            }
+            if value > axis.default_value {
+                n = (value - axis.default_value) / (axis.maximum - axis.default_value)
+            }
+            // Keep 16.16 precision until avar has mapped the value. The result is 2.14.
+            append(&precise, f64(ot_round(n * 65536.0)) / 4.0)?
+            append(&coords, ot_round(precise[i]))?
+        }
+        if used != values.count {
+            return .err(failure(.unsupported_run, 0))
+        }
+        if self.has_table(tag("avar")) {
+            map_axes(self.table(tag("avar"))?, precise.span(), &coords)?
+        }
+        var result = self
+        result.design_ = .some(freeze(consume design)?)
+        result.varied_ = false
+        for n in coords.span() {
+            if n != 0 {
+                result.varied_ = true
+            }
+        }
+        result.coords_ = .some(freeze(consume coords)?)
+        return .ok(result)
+    }
+    func coordinate(_ axis: Int) -> Int {
+        if let coords = self.coords_ {
+            return coords[axis]
+        }
+        return 0
+    }
+}
+func ot_round(_ x: f64) -> Int {
+    return Int(core.floor(x + 0.5))
+}
+
+func map_axes(_ r: Reader, _ precise: ReadSpan<f64>, _ coords: inout core.Buffer<Int>) -> Result<(), ShapeError> {
+    let major = r.u16(0)?
+    if major != 1 && major != 2 {
+        return .err(failure(.unsupported_font, 0))
+    }
+    if r.u16(6)? != coords.count() {
+        return .err(failure(.invalid_font, 6))
+    }
+    var p = 8
+    for i in 0..<coords.count() {
+        let count = r.u16(p)?
+        p += 2
+        var x0 = -16385
+        var y0 = -16384
+        let n = precise[i]
+        for _ in 0..<count {
+            let x = r.i16(p)?
+            let y = r.i16(p + 2)?
+            if x <= x0 || x < -16384 || x > 16384 || y < -16384 || y > 16384 {
+                return .err(failure(.invalid_font, p))
+            }
+            if f64(x0) < n && n <= f64(x) {
+                // OpenType rounds to 16.16 here, and only then to 2.14.
+                let mapped = f64(y0) + (n - f64(x0)) * f64(y - y0) / f64(x - x0)
+                coords[i] = ot_round(f64(ot_round(mapped * 4.0)) / 4.0)
+            }
+            x0 = x
+            y0 = y
+            p += 4
+        }
+    }
+    if major == 2 {
+        let map = r.u32(p)?
+        let store = r.u32(p + 4)?
+        if store != 0 {
+            var original = allocate<Int>(coords.count(), coords.allocator())?
+            for value in coords.span() {
+                append(&original, value)?
+            }
+            for i in 0..<coords.count() {
+                let idx = delta_index(r, map, i)?
+                let adjustment = store_delta(r, store, idx, original.span())?
+                coords[i] = core.max(
+                    -16384,
+                    core.min(16384, original[i] + ot_round(adjustment))
+                )
+            }
+        }
+    }
+    return .ok(())
+}
+
+extension FontFace {
+    public func name_bytes(_ id: Int) -> Result<core.Array<u8>, ShapeError> {
+        var out = allocate<u8>(0, core.system_allocator())?
+        if self.has_table(tag("name")) {
+            let r = self.table(tag("name"))?
+            var best = 0
+            var record = 0
+            for i in 0..<r.u16(2)? {
+                let p = 6 + 12 * i
+                if r.u16(p + 6)? != id {
+                    continue
+                }
+                let platform = r.u16(p)?
+                let encoding = r.u16(p + 2)?
+                let wide = platform == 0 || (platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10))
+                // Some fonts of macOS only have names in Mac Roman. Take English ones as a last resort.
+                let mac = platform == 1 && encoding == 0 && r.u16(p + 4)? == 0
+                if !wide && !mac { continue }
+                let rank = if mac { 1 } else if r.u16(p + 4)? == 0x409 { 3 } else { 2 }
+                if rank > best {
+                    best = rank
+                    record = p
+                }
+            }
+            if best > 0 {
+                let name = r.slice(r.u16(4)? + r.u16(record + 10)?, r.u16(record + 8)?)?
+                for b in name.data {
+                    if best == 1 {
+                        // The upper half of Mac Roman differs from Unicode. Names rarely use it.
+                        append(&out, 0)?
+                        append(&out, if b < 128 { b } else { 63 })?
+                    } else { append(&out, b)? }
+                }
+            }
+        }
+        return freeze(consume out)
+    }
+    public func axis_value(_ index: Int) -> Result<f64, ShapeError> {
+        if let values = self.design_, index >= 0 && index < values.count() {
+            return .ok(values[index])
+        }
+        return .ok(self.axis(index)?.default_value)
+    }
+}

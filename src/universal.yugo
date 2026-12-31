@@ -1,0 +1,375 @@
+import core
+import text
+import unicode
+
+// Component numbers must match the Universal Shaping Engine data in scripts/universal_scripts.py.
+const use_base: Int = 1
+const use_number: Int = 4
+const use_other_base: Int = 5
+const use_subjoined: Int = 11
+const use_halant: Int = 12
+const use_number_joiner: Int = 13
+const use_zwnj: Int = 14
+const use_left_vowel: Int = 22
+const use_left_modifier: Int = 23
+const use_final_above: Int = 24
+const use_final_below: Int = 25
+const use_final_right: Int = 26
+const use_medial_above: Int = 27
+const use_medial_below: Int = 28
+const use_medial_right: Int = 29
+const use_medial_left: Int = 30
+const use_mark_above: Int = 31
+const use_mark_below: Int = 32
+const use_vowel_above: Int = 33
+const use_vowel_below: Int = 34
+const use_vowel_right: Int = 35
+const use_modifier_above: Int = 37
+const use_modifier_below: Int = 38
+const use_modifier_right: Int = 39
+const use_symbol_above: Int = 41
+const use_symbol_below: Int = 42
+const use_with_stacker: Int = 43
+const use_stacker: Int = 44
+const use_end_above: Int = 45
+const use_end_below: Int = 46
+const use_end: Int = 47
+const use_sakot: Int = 48
+const use_halant_modifier: Int = 53
+const use_killer: Int = 56
+const use_repha: Int = 18
+const use_ignored: Int = 6
+const use_skipped: Int = 255
+
+func universal_script(_ script: Script) -> Bool {
+    if case .universal(_) = script { return true }
+    return false
+}
+func universal_index(_ script: Script) -> Int {
+    guard case .universal(let wanted) = script else { return -1 }
+    let tags = core.static_bytes(universal_tags())
+    for i in 0..<(tags.count / 4) {
+        if universal_tag_at(i) == wanted { return i }
+    }
+    return -1
+}
+func universal_tag_at(_ i: Int) -> Int {
+    let tags = core.static_bytes(universal_tags())
+    return (Int(tags[i * 4]) << 24) | (Int(tags[i * 4 + 1]) << 16) | (Int(tags[i * 4 + 2]) << 8) | Int(tags[i * 4 + 3])
+}
+func universal_joins(_ script: Script) -> Bool {
+    let i = universal_index(script)
+    return i >= 0 && (core.static_bytes(universal_flags())[i] & 1) != 0
+}
+func universal_property(_ code: Int) -> Int {
+    if scalar_props(code).script >= script_universal { return indic_property(code) }
+    if code == 0x25cc || (code >= 48 && code <= 57) { return use_base }
+    if code == 0x200c { return use_zwnj }
+    if code == 0x200d || code == 0x34f || (code >= 0xfe00 && code <= 0xfe0f) || (code >= 0xe0100 && code <= 0xe01ef) { return use_ignored }
+    if code == 0x2d || code == 0xa0 || code == 0xd7 || (code >= 0x2010 && code <= 0x2015) || code == 0x2022 ||
+        (code >= 0x25fb && code <= 0x25fe) { return use_other_base }
+    let flags = properties(code).flags
+    if (flags & 1) != 0 { return use_modifier_above }
+    return if (flags & 2) != 0 { 16 } else { 0 }
+}
+// Drop joiners from the grammar, and non-joiners in front of a mark.
+func skip_ignored(_ cats: inout core.Buffer<u8>, _ slots: ReadSpan<Slot>) {
+    var marked = false
+    var i = cats.count()
+    while i > 0 {
+        i -= 1
+        if cats[i] == u8(use_ignored) { cats[i] = u8(use_skipped); continue }
+        if cats[i] == u8(use_zwnj) && marked { cats[i] = u8(use_skipped) }
+        marked = (properties(slots[i].scalar).flags & 1) != 0
+    }
+}
+
+extension IndicCursor {
+    mutating func pass() {
+        self.at += 1
+        while self.at < self.input.count && Int(self.input[self.at]) == use_skipped { self.at += 1 }
+    }
+    mutating func one(_ k: Int) -> Bool {
+        if self.peek() != k { return false }
+        self.pass()
+        return true
+    }
+    mutating func all(_ k: Int) { while self.one(k) {} }
+    mutating func stacked_base() -> Bool {
+        let k = self.peek()
+        if k != use_halant && k != use_halant_modifier && k != use_stacker && k != use_sakot { return false }
+        let before = self.at
+        self.pass()
+        if self.one(use_base) { return true }
+        self.at = before
+        return false
+    }
+    mutating func symbol_tail() -> Bool {
+        let k = self.peek()
+        if k != use_symbol_above && k != use_symbol_below { return false }
+        self.all(use_symbol_above)
+        self.all(use_symbol_below)
+        return true
+    }
+    mutating func universal_tail() {
+        repeat_marks: while true {
+            self.all(use_mark_above)
+            self.all(use_mark_below)
+            if !self.one(use_subjoined) && !self.stacked_base() { break repeat_marks }
+        }
+        if self.one(use_stacker) || self.one(use_killer) { return }
+        let _ = self.one(use_medial_left)
+        let _ = self.one(use_medial_above)
+        let _ = self.one(use_medial_below)
+        let _ = self.one(use_medial_right)
+        if !self.one(use_halant) {
+            self.all(use_left_vowel)
+            self.all(use_vowel_above)
+            self.all(use_vowel_below)
+            self.all(use_vowel_right)
+        }
+        let _ = self.one(use_halant_modifier)
+        self.all(use_left_modifier)
+        self.all(use_modifier_above)
+        self.all(use_modifier_below)
+        self.all(use_modifier_right)
+        while self.one(use_sakot) {
+            if !self.one(use_base) { return }
+        }
+        self.all(use_final_above)
+        self.all(use_final_below)
+        self.all(use_final_right)
+        if self.one(use_end) { return }
+        self.all(use_end_above)
+        self.all(use_end_below)
+    }
+    mutating func universal(_ start: Int) -> IndicSyllable {
+        self.at = start
+        let first = self.peek()
+        if first == use_skipped { return IndicSyllable(end: start + 1, broken: false, reorder: false, loose: true) }
+        var broken = false
+        var reorder = true
+        if first == use_number {
+            self.pass()
+            while self.one(use_number_joiner) { if !self.one(use_number) { break } }
+            reorder = false
+        } else {
+            let prefixed = first == use_repha || first == use_with_stacker
+            if prefixed { self.pass() }
+            let k = self.peek()
+            if k == use_base { self.pass(); self.universal_tail() }
+            else if k == use_other_base || (k == 0 && !prefixed) {
+                self.pass()
+                if prefixed || !self.symbol_tail() { self.universal_tail() }
+            } else if first == use_with_stacker { return IndicSyllable(end: self.at, broken: false, reorder: false, loose: true) }
+            else {
+                broken = true
+                if k == use_number_joiner {
+                    while self.one(use_number_joiner) { if !self.one(use_number) { break } }
+                } else if !self.symbol_tail() { self.universal_tail() }
+            }
+        }
+        let bare = self.at
+        let _ = self.one(use_zwnj)
+        if self.at == start { self.pass(); return IndicSyllable(end: self.at, broken: false, reorder: false, loose: true) }
+        if first == use_end && self.at == bare {
+            self.at = start
+            self.pass()
+            if self.at == bare { return IndicSyllable(end: self.at, broken: false, reorder: false, loose: true) }
+            self.at = bare
+        }
+        return IndicSyllable(end: self.at, broken: broken, reorder: reorder)
+    }
+}
+
+func universal_halant(_ s: Slot) -> Bool {
+    let k = Int(s.indic_category)
+    return (k == use_halant || k == use_halant_modifier || k == use_stacker) && s.components == 1
+}
+func universal_after_base(_ s: Slot) -> Bool {
+    let k = Int(s.indic_category)
+    return (k >= use_left_vowel && k <= use_medial_left) || (k >= use_vowel_above && k <= use_modifier_right) ||
+        (k >= use_end_above && k <= use_end) || universal_halant(s)
+}
+func reorder_universal(_ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let n = buffer.slots.count()
+    spend(&buffer, n)?
+    if n > 1 && buffer.slots[0].indic_category == u8(use_repha) {
+        var target = 1
+        while target < n && !universal_after_base(buffer.slots[target]) { target += 1 }
+        indic_merge(&buffer, 0, target)?
+        indic_move(&buffer, 0, target - 1)?
+    }
+    var target = 0
+    for i in 0..<n {
+        let s = buffer.slots[i]
+        if universal_halant(s) { target = i + 1 }
+        else if (s.indic_category == u8(use_left_vowel) || s.indic_category == u8(use_left_modifier)) && target < i {
+            // Only the first of several glyphs for one sign moves.
+            if s.trailing { continue }
+            indic_merge(&buffer, target, i + 1)?
+            indic_move(&buffer, i, target)?
+        }
+    }
+    return .ok(())
+}
+
+func universal_syllable(_ plan: borrowing ShapePlan, _ data: Reader, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let reph = if buffer.slots[0].indic_category == u8(use_repha) { 1 } else { 3 }
+    for i in 0..<buffer.slots.count() { buffer.slots[i].form = if i < reph { mask_reph } else { 0 } }
+    let stages = plan.indic_probes
+    let _ = apply_indic_stages(plan, data, stages.whole.end, plan.indic_initial, &buffer)?
+    for i in 0..<buffer.slots.count() { buffer.slots[i].changed = false }
+    if stages.reph.first < stages.reph.end {
+        let _ = apply_indic_stages(plan, data, stages.reph.first, stages.reph.end, &buffer)?
+        for i in 0..<buffer.slots.count() {
+            if (buffer.slots[i].form & mask_reph) == 0 { break }
+            if buffer.slots[i].changed { buffer.slots[i].indic_category = u8(use_repha); break }
+        }
+        for i in 0..<buffer.slots.count() { buffer.slots[i].changed = false }
+    }
+    let _ = apply_indic_stages(plan, data, stages.pref.first, stages.pref.end, &buffer)?
+    for i in 0..<buffer.slots.count() {
+        // A letter in its form for the left side moves like a vowel sign there.
+        if buffer.slots[i].changed { buffer.slots[i].indic_category = u8(use_left_vowel); break }
+    }
+    let _ = apply_indic_stages(plan, data, stages.pref.end, plan.indic_final, &buffer)?
+    return .ok(())
+}
+func universal_stages(_ data: Reader, _ options: ShapeOptions, _ checks: inout PlanChecks, _ sub: inout core.Buffer<Stage>,
+    _ probes: inout IndicProbeStages) -> Result<[Int; 2], ShapeError> {
+    var ends: [Int; 2] = [0, 0]
+    let rtl = options.direction == .rtl
+    add_stage(data, if rtl { tag("rtla") } else { tag("ltra") }, 0, options, false, &checks, &sub)?
+    add_stage(data, if rtl { tag("rtlm") } else { tag("ltrm") }, if rtl { -1 } else { 0 }, options, false, &checks, &sub)?
+    probes.whole = IndicStageRange(first: 0, end: sub.count())
+    let early = [0, tag("locl"), tag("ccmp"), tag("nukt"), tag("akhn")]
+    add_indic_group(data, core.read_span(early), options, false, &checks, &sub)?
+    ends[0] = sub.count()
+    for f in [tag("rphf"), tag("pref")] {
+        let first = sub.count()
+        add_stage(data, f, 0, options, false, &checks, &sub)?
+        probes.record(f, first, sub.count())
+    }
+    let basic = [tag("rkrf"), tag("abvf"), tag("blwf"), tag("half"), tag("pstf"), tag("vatu"), tag("cjct")]
+    add_indic_group(data, core.read_span(basic), options, false, &checks, &sub)?
+    ends[1] = sub.count()
+    let forms = [tag("isol"), tag("fina"), tag("medi"), tag("init")]
+    for i in 0..<4 { add_stage(data, forms[i], i + 1, options, false, &checks, &sub)? }
+    let wide = [tag("abvs"), tag("blws"), tag("haln"), tag("pres"), tag("psts"), tag("calt"), tag("rclt"), tag("rlig"), tag("clig"), tag("liga")]
+    add_indic_group(data, wide[0..<(if options.standard_ligatures { 10 } else { 8 })], options, false, &checks, &sub)?
+    return .ok(ends)
+}
+
+// Syllables join their neighbors in scripts whose letters do not.
+struct SyllableForms {
+    var first: Int = 0
+    var end: Int = 0
+    var form: Int = 0
+    mutating func join(_ buffer: inout ShapeBuffer, _ first: Int, _ loose: Bool) {
+        let end = buffer.slots.count()
+        if loose {
+            for i in first..<end { buffer.slots[i].form = 0 }
+            self.form = 0
+        } else {
+            let joined = self.form != 0
+            if joined {
+                let last = if self.form == 2 { 3 } else { 4 }
+                for i in self.first..<self.end { buffer.slots[i].form = last }
+            }
+            self.form = if joined { 2 } else { 1 }
+            for i in first..<end { buffer.slots[i].form = self.form }
+        }
+        self.first = first
+        self.end = end
+    }
+}
+
+// Vowel signs with several parts come apart here, and are never put together again.
+func map_universal_cluster(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, _ cluster: text.View, _ start: Int, _ end: Int,
+    _ allocator: borrowing Allocator) -> Result<(), ShapeError> {
+    let first = buffer.slots.count()
+    let composed = core.map_error(unicode.normalize(cluster, form: .nfc, max_bytes: max_normalized_bytes, allocator: allocator), text_error)?
+    let source = composed.view()
+    var p = 0
+    while p < text.byte_count(source) {
+        let item = core.map_error(text.scalar_at(source, at: p), text_error)?
+        let part = split_text(source, p, item.next)?
+        p = item.next
+        if (properties(Int(item.value)).flags & 1) != 0 {
+            let pieces = core.map_error(unicode.normalize(part, form: .nfd, max_bytes: 256, allocator: allocator), text_error)?
+            if text.scalar_count(pieces.view()) > 1 && covers(face, pieces.view())? {
+                map_normalized_cluster(face, &buffer, pieces.view(), start, end, allocator)?
+                continue
+            }
+        }
+        map_normalized_cluster(face, &buffer, part, start, end, allocator)?
+    }
+    for i in (first + 1)..<buffer.slots.count() {
+        var at = i
+        while at > first && universal_mark_order(buffer.slots[at].scalar) > 0 &&
+            universal_mark_order(buffer.slots[at - 1].scalar) > universal_mark_order(buffer.slots[at].scalar) {
+            let before = buffer.slots[at - 1]
+            buffer.slots[at - 1] = buffer.slots[at]
+            buffer.slots[at] = before
+            at -= 1
+        }
+    }
+    return .ok(())
+}
+
+// HarfBuzz's combining classes for the Tibetan and Tai Tham marks around those it moves.
+func universal_mark_order(_ code: Int) -> Int {
+    switch code {
+        case 0xf39: return 127
+        case 0xf71: return 129
+        case 0xf74: return 131
+        case 0xf72, 0xf7a, 0xf7b, 0xf7c, 0xf7d, 0xf80: return 132
+        case 0xf18, 0xf19, 0xf35, 0xf37, 0x1a7f: return 220
+        case 0xf82, 0xf83, 0xf86, 0xf87, 0x1a75, 0x1a76, 0x1a77, 0x1a78, 0x1a79, 0x1a7a, 0x1a7b, 0x1a7c: return 230
+        case 0xfc6, 0x1a60: return 254
+        default: return 0
+    }
+}
+
+// Independent vowels that no sign should turn into the look of another vowel.
+func universal_vowel_boundary(_ a: Int, _ b: Int) -> Bool {
+    switch a {
+        case 0xd85: return b >= 0xdcf && b <= 0xdd1
+        case 0xd8b, 0xd8f, 0xd94: return b == 0xddf
+        case 0xd8d: return b == 0xdd8
+        case 0xd91: return b == 0xdca || b == 0xdd9 || b == 0xdda || (b >= 0xddc && b <= 0xdde)
+        case 0x11005: return b == 0x11038
+        case 0x1100b: return b == 0x1103e
+        case 0x1100f: return b == 0x11042
+        case 0x11200: return b == 0x1122c || b == 0x11231 || b == 0x11233
+        case 0x11206: return b == 0x1122c
+        case 0x1122c: return b == 0x11230 || b == 0x11231
+        case 0x11240: return b == 0x1122e
+        case 0x112b0: return b == 0x112e0 || (b >= 0x112e5 && b <= 0x112e8)
+        case 0x11481: return b == 0x114b0
+        case 0x1148b, 0x1148d: return b == 0x114ba
+        case 0x114aa: return b == 0x114b5 || b == 0x114b6
+        case 0x11600, 0x11601: return b == 0x11639 || b == 0x1163a
+        case 0x11680: return b == 0x116ad || b == 0x116b4 || b == 0x116b5
+        case 0x11686: return b == 0x116b2
+        default: return false
+    }
+}
+
+struct SupportedScript {
+    let script: Script = .latin
+    let found: Bool = true
+}
+// Whether any font holds rules for a universal script. Other scripts report a font without them as an error.
+func shaped_by(_ fonts: ReadSpan<FontFace>, _ script: Script) -> Result<Bool, ShapeError> {
+    if !universal_script(script) { return .ok(true) }
+    for i in 0..<fonts.count { if supports_indic(fonts[i], script)? { return .ok(true) } }
+    return .ok(false)
+}
+
+public func universal_script_for(_ wanted: Int) -> Script? {
+    let script = Script.universal(wanted)
+    return if universal_index(script) >= 0 { .some(script) } else { .none }
+}
+public func script_is_right_to_left(_ script: Script) -> Bool { return right_to_left(script) }

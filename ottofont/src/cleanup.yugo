@@ -1,0 +1,286 @@
+import core
+
+func copied_nodes(_ nodes: ReadSpan<Node>) -> core.Buffer<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count)
+    for n in nodes { out.append(n) }
+    return consume out
+}
+func same_spot(_ a: Spot, _ b: Spot) -> Bool { return core.abs(a.x - b.x) < 0.001 && core.abs(a.y - b.y) < 0.001 }
+func tidied(_ nodes: ReadSpan<Node>) -> core.Array<Node> {
+    var list = copied_nodes(nodes)
+    if nodes.count < 2 { return core.freeze(consume list) }
+    while true {
+        let n = list.count()
+        var found: Segment? = .none
+        for s in segments(list.span()).span() {
+            var still = same_spot(spot(list[s.from]), spot(list[s.to]))
+            for k in 1..<(s.controls + 1) { if !same_spot(spot(list[s.from]), spot(list[(s.from + k) % n])) { still = false } }
+            if still { found = .some(s); break }
+        }
+        guard let s = found else { return core.freeze(consume list) }
+        if s.from == s.to || n - s.controls < 2 { return empty_array<Node>() }
+        // The first point stays the first, and takes over how the curve arrives.
+        let gone = if s.to == 0 { s.from } else { s.to }
+        let kept = if s.to == 0 { s.to } else { s.from }
+        if s.to == 0 { list[kept].kind = list[gone].kind }
+        list[kept].smooth = list[kept].smooth && list[gone].smooth
+        var next = core.buffer<Node>(capacity: n)
+        for i in 0..<n {
+            let inside = (i - s.from + n) % n
+            if i != gone && (inside == 0 || inside > s.controls) { next.append(list[i]) }
+        }
+        list = consume next
+    }
+}
+func insert_in_place(_ nodes: ReadSpan<Node>, _ at: Nearest) -> core.Array<Node> {
+    let s = segments(nodes)[at.segment]
+    let made = insert_point(nodes, at)
+    if nodes[0].kind == .move || nodes[0].kind == .control || s.from == 0 { return made.0 }
+    let after = (nodes.count - s.to) % nodes.count
+    let rest = (s.from - s.to + nodes.count) % nodes.count
+    return start_at(made.0.span(), made.0.count() - rest + after)
+}
+// Points where a curve turns back horizontally or vertically, unless one of its ends is as far out.
+func with_extremes(_ nodes: ReadSpan<Node>) -> core.Array<Node> {
+    var list = copied_nodes(nodes)
+    var again = true
+    while again {
+        again = false
+        let all = segments(list.span())
+        for s in 0..<all.count() {
+            let parts = pieces(list.span(), all[s])
+            for k in 0..<parts.count() {
+                let a = parts[k].at(0.0)
+                let b = parts[k].at(1.0)
+                for axis in 0..<2 {
+                    for t in turning_points(parts[k], axis) {
+                        if again || t <= 0.0 || t >= 1.0 { continue }
+                        let p = parts[k].at(t)
+                        let from = if axis == 0 { core.abs(p.x - a.x) } else { core.abs(p.y - a.y) }
+                        let to = if axis == 0 { core.abs(p.x - b.x) } else { core.abs(p.y - b.y) }
+                        if from < 0.5 || to < 0.5 { continue }
+                        list = core.copy_to_buffer(insert_in_place(list.span(), Nearest(segment: s, piece: k, t: t, place: p, distance: 0.0)))
+                        again = true
+                    }
+                }
+                if again { break }
+            }
+            if again { break }
+        }
+    }
+    return core.freeze(consume list)
+}
+// Twice the area, positive for contours that run counterclockwise.
+func signed_area(_ nodes: ReadSpan<Node>) -> f64 {
+    var sum = 0.0
+    var first: Spot? = .none
+    var last = Spot()
+    for s in segments(nodes).span() {
+        for piece in pieces(nodes, s).span() {
+            if core.is_none(first) { first = .some(piece.at(0.0)); last = piece.at(0.0) }
+            let steps = switch piece { case .line(_, _): 1; default: curve_samples }
+            for i in 1..<(steps + 1) {
+                let p = piece.at(f64(i) / f64(steps))
+                sum += last.x * p.y - last.y * p.x
+                last = p
+            }
+        }
+    }
+    if let f = first { sum += last.x * f.y - last.y * f.x }
+    return sum
+}
+func lies_inside(_ inner: ReadSpan<Node>, _ outer: ReadSpan<Node>) -> Bool {
+    for s in segments(inner).span() { for piece in pieces(inner, s).span() { if winding(outer, piece.at(0.5)) == 0 { return false } } }
+    return true
+}
+// Which closed contours run the wrong way. Shapes run one way, holes in them the other, and shapes in holes the first way again.
+func wrong_directions(_ contours: ReadSpan<Contour>, _ clockwise: Bool) -> core.Buffer<Bool> {
+    var areas = core.buffer<f64>(capacity: contours.count)
+    for c in contours { areas.append(if c.open() { 0.0 } else { signed_area(c.nodes.span()) }) }
+    var out = core.buffer<Bool>(capacity: contours.count)
+    for i in 0..<contours.count {
+        if areas[i] == 0.0 { out.append(false); continue }
+        var depth = 0
+        for j in 0..<contours.count {
+            if core.abs(areas[j]) > core.abs(areas[i]) && lies_inside(contours[i].nodes.span(), contours[j].nodes.span()) { depth += 1 }
+        }
+        out.append((areas[i] < 0.0) != (clockwise != (depth % 2 == 1)))
+    }
+    return consume out
+}
+func beside(_ direction: Spot, _ p: Spot) -> f64 { return (direction.x * p.y - direction.y * p.x) / direction.length() }
+func harmonized(_ nodes: ReadSpan<Node>, _ chosen: ReadSpan<Int>) -> core.Array<Node> {
+    var out = copied_nodes(nodes)
+    let all = segments(nodes)
+    let n = nodes.count
+    for i in 0..<all.count() {
+        let a = all[i]
+        if nodes[0].kind == .move && i + 1 == all.count() { continue }
+        let b = all[(i + 1) % all.count()]
+        if a.controls != 2 || b.controls != 2 || nodes[a.to].kind != .curve || nodes[b.to].kind != .curve || !nodes[a.to].smooth { continue }
+        if chosen.count > 0 && !includes(chosen, a.to) { continue }
+        let near = spot(nodes[(a.to + n - 1) % n])
+        let far = spot(nodes[(a.to + n - 2) % n])
+        let next = spot(nodes[(a.to + 1) % n])
+        let last = spot(nodes[(a.to + 2) % n])
+        let along = next.minus(near)
+        if along.length() == 0.0 { continue }
+        // The bend at the point is the far handle's distance from the tangent, over the square of the near one's length.
+        let before = beside(along, far.minus(near))
+        let after = beside(along, last.minus(near))
+        if before * after <= 0.0 { continue }
+        let one = core.sqrt(core.abs(before))
+        out[a.to] = moved(out[a.to], snapped(near.toward(next, one / (one + core.sqrt(core.abs(after))))))
+    }
+    return core.freeze(consume out)
+}
+// Give both handles of a curve the same share of the way to where their lines meet. Without a choice, in all curves.
+func balanced(_ nodes: ReadSpan<Node>, _ chosen: ReadSpan<Int>) -> core.Array<Node> {
+    var out = copied_nodes(nodes)
+    let n = nodes.count
+    for s in segments(nodes).span() {
+        if s.controls != 2 || nodes[s.to].kind != .curve { continue }
+        let one = (s.from + 1) % n
+        let two = (s.from + 2) % n
+        if chosen.count > 0 && !includes(chosen, one) && !includes(chosen, two) && !(includes(chosen, s.from) && includes(chosen, s.to)) { continue }
+        let a = spot(nodes[s.from])
+        let d = spot(nodes[s.to])
+        let u = spot(nodes[one]).minus(a)
+        let v = spot(nodes[two]).minus(d)
+        let cross = u.x * v.y - u.y * v.x
+        // Handles that are nearly parallel meet too far away to say anything.
+        if core.abs(cross) <= 0.01 * u.length() * v.length() { continue }
+        let w = d.minus(a)
+        let p = (w.x * v.y - w.y * v.x) / cross
+        let q = (w.x * u.y - w.y * u.x) / cross
+        if p <= 0.0 || q <= 0.0 { continue }
+        let share = (1.0 / p + 1.0 / q) * 0.5
+        out[one] = moved(out[one], snapped(a.plus(u.times(p * share))))
+        out[two] = moved(out[two], snapped(d.plus(v.times(q * share))))
+    }
+    return core.freeze(consume out)
+}
+
+extension Editor {
+    // Change the contours with a selected point, or all of them. Points may come and go, so nothing stays selected unless told.
+    mutating func clean<F: Call<(core.Array<Node>, core.Array<Int>) -> core.Array<Node>>>(_ g: Glyph, _ nothing: StaticString, _ edit: F, keep: Bool = false) {
+        var list = core.buffer<Contour>(capacity: g.contours.count())
+        for i in 0..<g.contours.count() {
+            let c = g.contours[i]
+            let own = core.freeze(self.chosen(i))
+            if self.selection.count() > 0 && own.count() == 0 { list.append(c); continue }
+            let nodes = edit(c.nodes, own)
+            // Contours without any length go. Single points that were there before stay.
+            if nodes.count() > 1 || nodes.count() == c.nodes.count() { list.append(Contour(nodes: nodes, identifier: c.identifier)) }
+        }
+        var next = g
+        next.contours = core.freeze(consume list)
+        if next.contours == g.contours { self.say(nothing); return }
+        if !keep { self.selection.clear() }
+        self.change(next)
+    }
+    mutating func round_places(_ g: Glyph) {
+        var next = g
+        let all = self.selection.count() == 0
+        var contours = core.copy_to_buffer(g.contours)
+        for i in 0..<contours.count() { if all || self.chosen(i).count() > 0 { contours[i] = Contour(nodes: rounded_nodes(contours[i].nodes.span()), identifier: contours[i].identifier) } }
+        var parts = core.copy_to_buffer(g.components)
+        for i in 0..<parts.count() {
+            if !all && !self.is_selected(Item(kind: .component, index: i)) { continue }
+            let p = snapped(Spot(x: parts[i].place.dx, y: parts[i].place.dy))
+            parts[i].place.dx = p.x
+            parts[i].place.dy = p.y
+        }
+        var anchors = core.copy_to_buffer(g.anchors)
+        for i in 0..<anchors.count() {
+            if !all && !self.is_selected(Item(kind: .anchor, index: i)) { continue }
+            let p = snapped(Spot(x: anchors[i].x, y: anchors[i].y))
+            anchors[i].x = p.x
+            anchors[i].y = p.y
+        }
+        next.contours = core.freeze(consume contours)
+        next.components = core.freeze(consume parts)
+        next.anchors = core.freeze(consume anchors)
+        if next == g { self.say("All coordinates are whole units already"); return }
+        self.change(next)
+    }
+    mutating func correct_directions(_ g: Glyph) {
+        let wrong = wrong_directions(g.contours.span(), self.clockwise)
+        var list = core.copy_to_buffer(g.contours)
+        var turned = false
+        for i in 0..<list.count() {
+            if !wrong[i] || (self.selection.count() > 0 && self.chosen(i).count() == 0) { continue }
+            list[i] = Contour(nodes: reverse_contour(list[i].nodes.span()), identifier: list[i].identifier)
+            turned = true
+        }
+        if !turned { self.say("All contours run the right way already"); return }
+        var next = g
+        next.contours = core.freeze(consume list)
+        self.selection.clear()
+        self.change(next)
+    }
+    func selectable(_ g: Glyph) -> core.Buffer<Item> {
+        var out = core.buffer<Item>(capacity: 32)
+        for k in 0..<g.contours.count() { for i in 0..<g.contours[k].nodes.count() { if g.contours[k].nodes[i].kind != .control { out.append(Item(kind: .node, index: i, contour: k)) } } }
+        for i in 0..<g.components.count() { out.append(Item(kind: .component, index: i)) }
+        for i in 0..<g.anchors.count() { out.append(Item(kind: .anchor, index: i)) }
+        return consume out
+    }
+    mutating func invert_selection(_ g: Glyph) {
+        var out = core.buffer<Item>(capacity: 32)
+        for item in self.selectable(g).span() { if !self.is_selected(item) { out.append(item) } }
+        self.selection = consume out
+    }
+    mutating func step_point(_ g: Glyph, _ by: Int) {
+        var contour = -1
+        var at = 0
+        for s in self.selection.span() { if s.kind == .node { contour = s.contour; at = s.index } }
+        if contour < 0 {
+            for k in 0..<g.contours.count() { if contour < 0 && g.contours[k].nodes.count() > 0 { contour = k } }
+            if contour < 0 { self.say("There are no points"); return }
+            at = if by > 0 { g.contours[contour].nodes.count() - 1 } else { 0 }
+        }
+        let nodes = g.contours[contour].nodes
+        let n = nodes.count()
+        for _ in 0..<n {
+            at = (at + by + n) % n
+            if nodes[at].kind != .control { break }
+        }
+        self.selection.clear()
+        self.selection.append(Item(kind: .node, index: at, contour: contour))
+    }
+    func picked_parts() -> core.Array<Int> {
+        var out = core.buffer<Int>(capacity: 8)
+        for s in self.selection.span() {
+            if s.kind == .node { out.append(3 * s.contour) }
+            if s.kind == .component { out.append(3 * s.index + 1) }
+            if s.kind == .anchor { out.append(3 * s.index + 2) }
+        }
+        return glyph_set(out.span())
+    }
+    func picked_middle(_ g: Glyph) -> Spot {
+        let part = self.picked(g)
+        if let e = glyph_extent(self.document, part) { return Spot(x: core.floor((e.left + e.right) / 2.0), y: core.floor((e.bottom + e.top) / 2.0)) }
+        return if part.anchors.count() > 0 { Spot(x: part.anchors[0].x, y: part.anchors[0].y) } else { Spot() }
+    }
+    // Repeating the duplication also repeats the translation and rotation since the previous copy.
+    mutating func duplicate(_ g: Glyph, again: Bool) {
+        if self.selection.count() == 0 { self.say("Select something to duplicate"); return }
+        let middle = self.picked_middle(g)
+        var by = Spot(x: 20.0, y: 20.0)
+        var turn = Placement()
+        if again, let last = self.copied, last.glyph == (self.glyph ?? -1) && last.parts == self.picked_parts() {
+            by = middle.minus(last.middle)
+            turn = last.turn
+        }
+        self.paste(g, self.picked(g), by, group: self.group)
+        if turn != Placement(), let made = self.open_glyph() { self.transform(made, turn, group: self.group) }
+        self.copied = .some(CopiedPart(glyph: self.glyph ?? -1, parts: self.picked_parts(), middle: middle, turn: turn))
+    }
+}
+struct CopiedPart {
+    let glyph: Int
+    let parts: core.Array<Int>
+    let middle: Spot
+    var turn: Placement = Placement()
+}

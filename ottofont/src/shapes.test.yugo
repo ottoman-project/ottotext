@@ -1,0 +1,81 @@
+import core
+import test
+
+func plain_shape(_ nodes: core.Array<Node>) -> Contour { return Contour(nodes: nodes) }
+func two_of(_ a: core.Array<Node>, _ b: core.Array<Node>) -> core.Array<Contour> {
+    var list = core.buffer<Contour>(capacity: 2)
+    list.append(plain_shape(a))
+    list.append(plain_shape(b))
+    return core.freeze(consume list)
+}
+func total_area(_ list: core.Array<Contour>) -> f64 {
+    var sum = 0.0
+    for c in list.span() { sum += signed_area(c.nodes.span()) * 0.5 }
+    return sum
+}
+@test
+func two_squares_combine() {
+    let list = two_of(square(), place_nodes(square().span(), Placement(dx: 50.0, dy: 50.0)))
+    let same = [0, 0]
+    let apart = [0, 1]
+    let whole = test.expect_some(combined(list.span(), core.read_span(same), two_sets(), .union, false))
+    assert(whole.count() == 1 && whole[0].nodes.count() == 8 && total_area(whole) == 17500.0)
+    assert(whole[0].nodes[0].x == 0.0 && whole[0].nodes[0].y == 0.0)
+    assert(total_area(test.expect_some(combined(list.span(), core.read_span(apart), two_sets(), .subtract, false))) == 7500.0)
+    assert(total_area(test.expect_some(combined(list.span(), core.read_span(apart), two_sets(), .intersect, false))) == 2500.0)
+    assert(total_area(test.expect_some(combined(list.span(), core.read_span(apart), two_sets(), .exclude, false))) == 15000.0)
+    assert(total_area(test.expect_some(combined(list.span(), core.read_span(same), two_sets(), .union, true))) == -17500.0)
+}
+@test
+func squares_side_by_side_lose_their_common_side() {
+    let list = two_of(square(), place_nodes(square().span(), Placement(dx: 100.0)))
+    let same = [0, 0]
+    let whole = test.expect_some(combined(list.span(), core.read_span(same), two_sets(), .union, false))
+    assert(whole.count() == 1 && whole[0].nodes.count() == 4 && total_area(whole) == 20000.0)
+    let twice = test.expect_some(combined(two_of(square(), square()).span(), core.read_span(same), two_sets(), .union, false))
+    assert(twice.count() == 1 && total_area(twice) == 10000.0)
+}
+@test
+func contours_that_nothing_touches_stay_the_same() {
+    let list = two_of(round_shape(), place_nodes(quadratic_shape().span(), Placement(dx: 500.0)))
+    let same = [0, 0]
+    let out = test.expect_some(combined(list.span(), core.read_span(same), two_sets(), .union, false))
+    assert(out == list)
+}
+@test
+func strokes_and_offsets_have_the_right_size() {
+    let line: [(f64, f64, PointKind, Bool); 2] = [(0.0, 0.0, .move, false), (400.0, 0.0, .line, false)]
+    let single = one(plain_shape(path_nodes(core.read_span(line))))
+    let stroke = test.expect_some(stroked(single.span(), 40.0, false))
+    assert(stroke.count() == 1 && core.abs(total_area(stroke) - (400.0 * 40.0 + 3.14159 * 400.0)) < 12.0)
+    let e = test.expect_some(contour_extent(stroke[0].nodes.span(), .none))
+    assert(e.left == -20.0 && e.right == 420.0 && e.top == 20.0)
+    let box = core.freeze(core.buffer_repeating<Contour>(plain_shape(square()), count: 1))
+    let bold = test.expect_some(grown(box.span(), 10.0, false))
+    assert(bold.count() == 1 && bold[0].nodes.count() == 4 && total_area(bold) == 14400.0)
+    let light = test.expect_some(grown(box.span(), -10.0, false))
+    assert(light.count() == 1 && light[0].nodes.count() == 4 && total_area(light) == 6400.0)
+    test.expect_equal(test.expect_some(grown(box.span(), -60.0, false)).count(), 0)
+}
+@test
+func corners_become_arcs() {
+    let corner = [2]
+    let some = rounded_corners(square().span(), core.read_span(corner), 20.0)
+    expect_valid(some.span())
+    assert(some.count() == 7)
+    assert(core.abs(signed_area(some.span()) * 0.5 - (10000.0 - 0.2146 * 400.0)) < 10.0)
+    let all = rounded_corners(square().span(), empty_array<Int>().span(), 500.0)
+    expect_valid(all.span())
+    assert(core.abs(signed_area(all.span()) * 0.5 - 7854.0) < 60.0)
+    assert(rounded_corners(round_shape().span(), empty_array<Int>().span(), 10.0) == round_shape())
+}
+@test
+func slanting_keeps_the_baseline() {
+    var e = test_editor()
+    var g = test.expect_some(e.document.glyph(0))
+    g.contours = one(plain_shape(square()))
+    test.expect_ok(e.document.replace(0, g))
+    e.handle(Event(kind: .field, code: Int(Field.slant.raw_value()), value: .some(named("45"))))
+    let nodes = test.expect_some(e.document.glyph(0)).contours[0].nodes
+    assert(nodes[1].x == 100.0 && nodes[2].x == 200.0 && nodes[3].x == 100.0)
+}

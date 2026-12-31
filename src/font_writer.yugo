@@ -1,0 +1,273 @@
+import core
+
+// Big-endian font data. The first failure is kept and reported at the end, so callers need no check at every number.
+public struct TableWriter {
+    private var bytes_: core.Buffer<u8>
+    private var failed_: Bool = false
+
+    public func count() -> Int { return self.bytes_.count() }
+    public mutating func byte(_ value: Int) {
+        if self.failed_ { return }
+        if case .err(_) = append(&self.bytes_, u8(value & 255)) { self.failed_ = true }
+    }
+    // Signed values wrap, as fonts store them.
+    public mutating func half(_ value: Int) { self.byte(value >> 8); self.byte(value) }
+    public mutating func word(_ value: Int) { self.half(value >> 16); self.half(value) }
+    public mutating func bytes(_ value: ReadSpan<u8>) {
+        if self.failed_ { return }
+        if !core.try_append_bytes(&self.bytes_, value) { self.failed_ = true }
+    }
+    public mutating func align() { while self.bytes_.count() & 3 != 0 && !self.failed_ { self.byte(0) } }
+    public mutating func set_half(_ at: Int, _ value: Int) { if !self.failed_ { sfnt_half(self.bytes_.mutable_span(), at, value & 0xffff) } }
+    public mutating func set_word(_ at: Int, _ value: Int) { if !self.failed_ { sfnt_word(self.bytes_.mutable_span(), at, value & 0xffffffff) } }
+    public mutating func finish() -> Result<core.Array<u8>, ShapeError> {
+        if self.failed_ { return .err(failure(.allocation, 0)) }
+        return freeze(core.replace(&self.bytes_, allocate<u8>(0, core.system_allocator())?))
+    }
+}
+public func table_writer() -> Result<TableWriter, ShapeError> {
+    return .ok(TableWriter(bytes_: allocate<u8>(64, core.system_allocator())?))
+}
+public struct FontTable {
+    public let tag: Int
+    public let bytes: core.Array<u8>
+}
+public func font_tag(_ name: StaticString) -> Int {
+    let b = core.string_bytes(name)
+    return (Int(b[0]) << 24) | (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
+}
+public func font_file(_ tables: ReadSpan<FontTable>, cubic: Bool = false) -> Result<core.Buffer<u8>, ShapeError> {
+    if tables.count == 0 || tables.count > max_sfnt_tables { return .err(failure(.limit, 0)) }
+    var order = allocate<Int>(tables.count, core.system_allocator())?
+    for i in 0..<tables.count {
+        append(&order, i)?
+        var p = i
+        while p > 0 && tables[order[p - 1]].tag > tables[i].tag { order[p] = order[p - 1]; p -= 1 }
+        order[p] = i
+        if p > 0 && tables[order[p - 1]].tag == tables[i].tag { return .err(failure(.invalid_font, i)) }
+    }
+    var size = 12 + 16 * tables.count
+    for t in tables {
+        size += (t.bytes.count() + 3) & ~3
+        if size > max_font_bytes { return .err(failure(.limit, 0)) }
+    }
+    var out = allocate<u8>(size, core.system_allocator())?
+    woff2_space(&out, 12 + 16 * tables.count)?
+    sfnt_header(&out, 0, if cubic { tag("OTTO") } else { 0x10000 }, tables.count)
+    var head = -1
+    for i in 0..<order.count() {
+        let t = tables[order[i]]
+        let at = out.count()
+        woff2_bytes(&out, t.bytes.span())?
+        woff2_align(&out)?
+        if t.tag == tag("head") {
+            if t.bytes.count() < 54 { return .err(failure(.invalid_font, 0)) }
+            head = at
+            sfnt_word(out.mutable_span(), at + 8, 0)
+        }
+        let p = 12 + 16 * i
+        let sum = sfnt_checksum(Reader(data: out.span(), memo: nil), at, t.bytes.count(), t.tag)?
+        sfnt_word(out.mutable_span(), p, t.tag)
+        sfnt_word(out.mutable_span(), p + 4, sum)
+        sfnt_word(out.mutable_span(), p + 8, at)
+        sfnt_word(out.mutable_span(), p + 12, t.bytes.count())
+    }
+    if head < 0 { return .err(failure(.invalid_font, 0)) }
+    let whole = sfnt_checksum(Reader(data: out.span(), memo: nil), 0, out.count(), 0)?
+    sfnt_word(out.mutable_span(), head + 8, (0xb1b0afba - whole) & 0xffffffff)
+    return .ok(consume out)
+}
+
+public struct QuadraticPoint {
+    public let x: Int
+    public let y: Int
+    public let on_curve: Bool
+    public let last: Bool
+}
+// Another glyph as a part of this one: x' = xx * x + yx * y + dx.
+public struct GlyphPart {
+    public let glyph: Int
+    public let dx: Int
+    public let dy: Int
+    public let xx: f64 = 1.0
+    public let xy: f64 = 0.0
+    public let yx: f64 = 0.0
+    public let yy: f64 = 1.0
+    public func fits() -> Bool {
+        for v in [self.xx, self.xy, self.yx, self.yy] { if !(v >= -2.0 && v <= 2.0 - 1.0 / f2dot14_one) { return false } }
+        return fits_half(self.dx) && fits_half(self.dy)
+    }
+}
+public struct InkBounds: core.Equatable, core.Format {
+    public let left: Int = 0
+    public let bottom: Int = 0
+    public let right: Int = 0
+    public let top: Int = 0
+}
+func distance(_ n: Int) -> Int { return if n < 0 { -n } else { n } }
+func fits_half(_ value: Int) -> Bool { return value >= -32768 && value <= 32767 }
+
+// A glyf record without instructions. An empty glyph has no bytes.
+public func quadratic_glyph(_ points: ReadSpan<QuadraticPoint>, overlapping: Bool = false) -> Result<core.Array<u8>, ShapeError> {
+    var out = table_writer()?
+    if points.count == 0 { return out.finish() }
+    if points.count > max_outline_elements || !points[points.count - 1].last { return .err(failure(.limit, points.count)) }
+    var contours = 0
+    let box = point_box(points)
+    for p in points {
+        if !fits_half(p.x) || !fits_half(p.y) { return .err(failure(.limit, 0)) }
+        if p.last { contours += 1 }
+    }
+    if contours > 32767 { return .err(failure(.limit, contours)) }
+    out.half(contours)
+    for v in [box.left, box.bottom, box.right, box.top] { out.half(v) }
+    for i in 0..<points.count { if points[i].last { out.half(i) } }
+    out.half(0)
+    var i = 0
+    var at = (0, 0)
+    while i < points.count {
+        let flags = point_flags(points, i, at, overlapping)
+        at = (points[i].x, points[i].y)
+        var repeats = 0
+        while i + repeats + 1 < points.count && repeats < 255 && point_flags(points, i + repeats + 1, at, false) == (flags & ~64) {
+            repeats += 1
+            at = (points[i + repeats].x, points[i + repeats].y)
+        }
+        // Two equal flags are as short as one with a count.
+        if repeats > 1 { out.byte(flags | repeat_flag); out.byte(repeats) } else { for n in 0...repeats { out.byte(if n == 0 { flags } else { flags & ~64 }) } }
+        i += repeats + 1
+    }
+    for axis in 0..<2 {
+        var before = 0
+        for p in points {
+            let value = if axis == 0 { p.x } else { p.y }
+            let step = value - before
+            before = value
+            if step == 0 { continue }
+            if step >= -255 && step <= 255 { out.byte(distance(step)) }
+            else if fits_half(step) { out.half(step) }
+            else { return .err(failure(.limit, 0)) }
+        }
+    }
+    return out.finish()
+}
+func point_box(_ points: ReadSpan<QuadraticPoint>) -> InkBounds {
+    if points.count == 0 { return InkBounds() }
+    var low = (points[0].x, points[0].y)
+    var high = low
+    for p in points {
+        low = (core.min(low.0, p.x), core.min(low.1, p.y))
+        high = (core.max(high.0, p.x), core.max(high.1, p.y))
+    }
+    return InkBounds(left: low.0, bottom: low.1, right: high.0, top: high.1)
+}
+func point_flags(_ points: ReadSpan<QuadraticPoint>, _ i: Int, _ from: (Int, Int), _ overlapping: Bool) -> Int {
+    let p = points[i]
+    var flags = if p.on_curve { on_curve } else { 0 }
+    let x = p.x - from.0
+    let y = p.y - from.1
+    if x == 0 { flags |= x_same } else if distance(x) <= 255 { flags |= x_short | (if x > 0 { x_same } else { 0 }) }
+    if y == 0 { flags |= y_same } else if distance(y) <= 255 { flags |= y_short | (if y > 0 { y_same } else { 0 }) }
+    // Tells rasterizers on the first point that contours may overlap.
+    if overlapping && i == 0 { flags |= 64 }
+    return flags
+}
+public func composite_glyph(_ parts: ReadSpan<GlyphPart>, box: InkBounds) -> Result<core.Array<u8>, ShapeError> {
+    if parts.count == 0 { return .err(failure(.limit, 0)) }
+    var out = table_writer()?
+    out.half(-1)
+    for v in [box.left, box.bottom, box.right, box.top] {
+        if !fits_half(v) { return .err(failure(.limit, 0)) }
+        out.half(v)
+    }
+    for i in 0..<parts.count {
+        let part = parts[i]
+        if !part.fits() || part.glyph < 0 || part.glyph > 65535 { return .err(failure(.limit, i)) }
+        let skewed = part.xy != 0.0 || part.yx != 0.0
+        let scaled = part.xx != 1.0 || part.yy != 1.0
+        let matrix = if skewed { component_matrix } else if !scaled { 0 } else if part.xx == part.yy { component_scale } else { component_xy_scale }
+        // Bit 12 says that the offset is not scaled along with the part.
+        out.half(component_words | component_xy | 4096 | matrix | (if i + 1 < parts.count { more_components } else { 0 }) | (if i == 0 { 1024 } else { 0 }))
+        out.half(part.glyph)
+        out.half(part.dx)
+        out.half(part.dy)
+        if matrix != 0 { out.half(ot_round(part.xx * f2dot14_one)) }
+        if skewed { out.half(ot_round(part.xy * f2dot14_one)); out.half(ot_round(part.yx * f2dot14_one)) }
+        if matrix != 0 && matrix != component_scale { out.half(ot_round(part.yy * f2dot14_one)) }
+    }
+    return out.finish()
+}
+
+public struct CodeMapping {
+    public let code: Int
+    public let glyph: Int
+}
+// A cmap table for sorted, distinct code points.
+// Variation sequences are a format 14 subtable of the font that the glyph numbers come from.
+// A symbol font keeps its private code points under their own encoding.
+public func character_map(_ pairs: ReadSpan<CodeMapping>, variations: core.Array<u8>? = .none, symbol: Bool = false) -> Result<core.Array<u8>, ShapeError> {
+    for i in 0..<pairs.count {
+        let p = pairs[i]
+        if p.code < 0 || p.code > 0x10FFFF || p.glyph < 0 || p.glyph > 65535 || (i > 0 && pairs[i - 1].code >= p.code) { return .err(failure(.invalid_font, i)) }
+    }
+    let wide = pairs.count > 0 && pairs[pairs.count - 1].code > 0xFFFF
+    // Platform, encoding, and which subtable: 0 short, 1 long, 2 variations.
+    var records = allocate<(Int, Int, Int)>(5, core.system_allocator())?
+    if !symbol {
+        append(&records, (0, 3, 0))?
+        if wide { append(&records, (0, 4, 1))? }
+    }
+    if core.is_some(variations) { append(&records, (0, 5, 2))? }
+    append(&records, (3, if symbol { 0 } else { 1 }, 0))?
+    if wide { append(&records, (3, 10, 1))? }
+    var out = table_writer()?
+    out.half(0)
+    out.half(records.count())
+    for r in records.span() { out.half(r.0); out.half(r.1); out.word(0) }
+    for part in 0..<3 {
+        let at = out.count()
+        if part == 0 { short_map(&out, pairs)? } else if part == 1 { if wide { long_map(&out, pairs)? } } else if let v = variations { out.bytes(v.span()) }
+        for i in 0..<records.count() { if records[i].2 == part { out.set_word(8 + i * 8, at) } }
+    }
+    return out.finish()
+}
+func mapping_runs(_ pairs: ReadSpan<CodeMapping>, _ limit: Int) -> Result<core.Buffer<(Int, Int)>, ShapeError> {
+    var out = allocate<(Int, Int)>(16, core.system_allocator())?
+    var i = 0
+    while i < pairs.count && pairs[i].code < limit {
+        let first = i
+        i += 1
+        while i < pairs.count && pairs[i].code < limit && pairs[i].code == pairs[i - 1].code + 1 && pairs[i].glyph == pairs[i - 1].glyph + 1 { i += 1 }
+        append(&out, (first, i - 1))?
+    }
+    return .ok(consume out)
+}
+func short_map(_ out: inout TableWriter, _ pairs: ReadSpan<CodeMapping>) -> Result<(), ShapeError> {
+    // U+FFFF is not a character, and the closing segment uses it.
+    let runs = mapping_runs(pairs, 0xFFFF)?
+    let count = runs.count() + 1
+    let length = 16 + count * 8
+    // The length is only advisory in readers that meet larger tables.
+    var search = 2
+    var selector = 0
+    while search * 2 <= count * 2 { search *= 2; selector += 1 }
+    out.half(4); out.half(core.min(length, 65535)); out.half(0)
+    out.half(count * 2); out.half(search); out.half(selector); out.half(count * 2 - search)
+    for r in runs.span() { out.half(pairs[r.1].code) }
+    out.half(0xFFFF); out.half(0)
+    for r in runs.span() { out.half(pairs[r.0].code) }
+    out.half(0xFFFF)
+    for r in runs.span() { out.half(pairs[r.0].glyph - pairs[r.0].code) }
+    out.half(1)
+    for _ in 0..<count { out.half(0) }
+    return .ok(())
+}
+func long_map(_ out: inout TableWriter, _ pairs: ReadSpan<CodeMapping>) -> Result<(), ShapeError> {
+    let runs = mapping_runs(pairs, 0x110000)?
+    out.half(12); out.half(0)
+    out.word(16 + runs.count() * 12)
+    out.word(0)
+    out.word(runs.count())
+    for r in runs.span() { out.word(pairs[r.0].code); out.word(pairs[r.1].code); out.word(pairs[r.0].glyph) }
+    return .ok(())
+}

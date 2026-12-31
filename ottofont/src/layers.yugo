@@ -1,0 +1,96 @@
+import core
+import text
+
+const background_layer: StaticString = "public.background"
+
+func drawing_in(_ g: borrowing Glyph, _ layer: text.String) -> Glyph? {
+    for l in g.layers.span() { if l.layer == layer { return .some(l.glyph) } }
+    return .none
+}
+func with_layer(_ g: Glyph, _ layer: text.String, _ drawing: Glyph?) -> Glyph {
+    var out = core.buffer<LayerDrawing>(capacity: g.layers.count() + 1)
+    var known = false
+    for l in g.layers.span() {
+        if l.layer != layer { out.append(l); continue }
+        known = true
+        if let d = drawing { out.append(LayerDrawing(layer: layer, glyph: d)) }
+    }
+    if let d = drawing, !known { out.append(LayerDrawing(layer: layer, glyph: d)) }
+    var next = g
+    next.layers = core.freeze(consume out)
+    return next
+}
+func redrawn(_ g: Glyph, _ from: borrowing Glyph) -> Glyph {
+    var next = g
+    next.width = from.width
+    next.height = from.height
+    next.contours = from.contours
+    next.components = from.components
+    next.anchors = from.anchors
+    return next
+}
+extension Editor {
+    func layer_names() -> core.Array<text.String> {
+        var out = core.buffer<text.String>(capacity: 4)
+        var known = core.hash_set<text.String>(capacity: 8)
+        out.append(named(background_layer))
+        _ = known.insert(named(background_layer))
+        for id in self.document.order().span() {
+            guard let g = self.document.glyph(id) else { continue }
+            for l in g.layers.span() { if !known.contains(l.layer) { _ = known.insert(l.layer); out.append(l.layer) } }
+        }
+        return core.freeze(consume out)
+    }
+    func layer_label() -> text.String { return if same(self.layer.view(), background_layer) { named("background") } else { self.layer } }
+    mutating func type_layer(_ value: text.String) {
+        let name = trimmed_text(value.view(), 0, value.byte_count())
+        if name.byte_count() == 0 || same(name.view(), "background") { self.layer = named(background_layer); return }
+        if name == self.default_layer || same(name.view(), "public.default") { self.say("This is the layer that the font is made of"); return }
+        if !valid_name(name.view()) { self.say("A layer name needs 1 to 255 characters and no control characters"); return }
+        self.layer = name
+    }
+    mutating func change_layers(_ c: Command) {
+        if let why = self.locked { self.message = why; return }
+        if self.outlines_only { self.say("A finished font has no layers. Save it as a UFO to add them"); return }
+        var ids = core.buffer<Int>(capacity: 8)
+        if let id = self.glyph { ids.append(id) } else { for id in self.cells.span() { ids.append(id) } }
+        if ids.count() == 0 { self.say("First select the glyphs"); return }
+        var list = core.buffer<(Int, Glyph)>(capacity: ids.count())
+        for id in ids.span() {
+            guard let g = self.document.glyph(id) else { continue }
+            let old = drawing_in(g, self.layer)
+            if c == .copy_to_layer { list.append((id, with_layer(g, self.layer, .some(redrawn(old ?? blank_glyph(g.name), g))))); continue }
+            guard let d = old else { continue }
+            list.append((id, if c == .clear_layer { with_layer(g, self.layer, .none) } else { with_layer(redrawn(g, d), self.layer, .some(redrawn(d, g))) }))
+        }
+        if list.count() == 0 { self.say("This layer has no drawing here"); return }
+        // The selection may point at parts that are elsewhere now.
+        if c == .swap_layer { self.selection.clear(); self.gesture = .none; self.pen = -1; self.pending = .none }
+        if case .err(let e) = self.document.replace_all(list.span()) { self.report(e) }
+    }
+    mutating func layer_command(_ c: Command) -> Bool {
+        switch c {
+            case .copy_to_layer, .swap_layer, .clear_layer: self.change_layers(c)
+            case .show_layer: self.hide_layer = !self.hide_layer; self.say(if self.hide_layer { "Layers are hidden" } else { "Layers show behind the glyph" })
+            case .next_layer:
+                let names = self.layer_names()
+                var at = -1
+                for i in 0..<names.count() { if names[i] == self.layer { at = i } }
+                self.layer = names[(at + 1) % names.count()]
+                var out = make_text()
+                put_format(&out, "Layer: \(self.layer_label())")
+                self.message = finish_text(consume out)
+            default: return false
+        }
+        return true
+    }
+    func draw_layer(_ s: inout Scene, _ g: borrowing Glyph) {
+        if self.hide_layer { return }
+        guard let d = drawing_in(g, self.layer) else { return }
+        var list = core.buffer<Contour>(capacity: 8)
+        flattened(self.document, d, Placement(), &list)
+        if list.count() == 0 { return }
+        s.contours(list.span(), self.view)
+        s.stroke(.anchor)
+    }
+}

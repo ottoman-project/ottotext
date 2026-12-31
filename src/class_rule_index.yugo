@@ -1,0 +1,311 @@
+import core
+
+const min_indexed_neighbor_rules: Int = 8
+// At most 512 KiB of eight-byte headers and 256 KiB of four-byte postings per plan.
+const max_prepared_rules: Int = 64 * 1024
+const max_prepared_rule_sets: Int = max_prepared_rules / min_indexed_neighbor_rules
+// Index setup only pays off for long single-use runs. Reusable plans amortize it across calls.
+const min_single_use_rule_index_bytes: Int = 384
+
+enum FirstNeighbor: core.Equatable {
+    case back
+    case input
+    case ahead
+    case none
+}
+
+// RuleSet offsets and lookup-record counts are uint16 in OpenType. Preflight
+// bounds each context section to max_context_glyphs (64), so a byte suffices.
+struct RuleHeader {
+    let relative: u16
+    let records: u16
+    let back: u8
+    let extra_input: u8
+    let ahead: u8
+
+    // Both formats place two count words before the trailing input classes.
+    @inline(.always)
+    func input_list(_ set: Int) -> Int {
+        return set + Int(self.relative) + 4 + 2 * Int(self.back)
+    }
+
+    @inline(.always)
+    func records_at(_ set: Int, _ chained: Bool) -> Int {
+        let end = self.input_list(set) + 2 * Int(self.extra_input)
+        return if chained { end + 4 + 2 * Int(self.ahead) } else { end }
+    }
+}
+
+struct NeighborPostings {
+    let neighbor: FirstNeighbor
+    // A uint16 glyph or class value followed by a uint16 ordinal sorts ties in font order.
+    let postings: core.Array<u32>
+}
+
+struct IndexedRuleSet {
+    let key: Int
+    let headers: core.Array<RuleHeader>
+    let by_neighbor: NeighborPostings? = .none
+}
+
+// The low bits distinguish the table and the two interpretations of rule bytes.
+// Formats 1 and 2 share the rule layout. An aliased set stores the expected
+// numbers verbatim. Each caller compares glyph IDs or resolves its own ClassDef.
+func rule_set_key(_ offset: Int, _ chained: Bool, _ positioning: Bool) -> Int {
+    return offset * 4 + (if chained { 1 } else { 0 }) + (if positioning { 2 } else { 0 })
+}
+
+// One-shot calls may prepare class rules for long inputs. Only reusable
+// plans also retain format 1 glyph rules.
+enum RulePreparation: core.Equatable {
+    case none
+    case classes
+    case glyphs_and_classes
+}
+
+struct PreparedRuleSets {
+    let sets: core.Array<IndexedRuleSet>
+    let includes_glyphs: Bool
+}
+
+struct PlanChecks {
+    var coords: core.Array<Int>? = .none
+    var budget: ShapeBuffer
+    var rule_sets: core.Buffer<IndexedRuleSet>
+    var context_keys: core.Buffer<Int>
+    var preparation: RulePreparation
+    var remaining_sets: Int = max_prepared_rule_sets
+    var remaining_rules: Int
+}
+
+struct NeighborTest {
+    let neighbor: FirstNeighbor
+    let value: Int
+}
+
+@inline(.always)
+func rule_header(_ data: Reader, _ set: Int, _ relative: Int, _ chained: Bool) -> Result<RuleHeader,
+    ShapeError> {
+    let rule = set + relative
+    let back = if chained { data.u16(rule)? } else { 0 }
+    var cursor = rule
+    if chained {
+        if back > max_context_glyphs {
+            return .err(failure(.limit, cursor))
+        }
+        if !data.contains(cursor + 2, back * 2) {
+            return .err(failure(.invalid_font, cursor))
+        }
+        cursor += 2 + back * 2
+    }
+    let input = data.u16(cursor)?
+    if input == 0 || input > max_context_glyphs {
+        return .err(failure(.limit, cursor))
+    }
+    var records = 0
+    if !chained {
+        records = data.u16(cursor + 2)?
+        cursor += 2
+    }
+    if !data.contains(cursor + 2, (input - 1) * 2) {
+        return .err(failure(.invalid_font, cursor))
+    }
+    var ahead = 0
+    if chained {
+        cursor += 2 + (input - 1) * 2
+        ahead = data.u16(cursor)?
+        if ahead > max_context_glyphs {
+            return .err(failure(.limit, cursor))
+        }
+        if !data.contains(cursor + 2, ahead * 2) {
+            return .err(failure(.invalid_font, cursor))
+        }
+        records = data.u16(cursor + 2 + ahead * 2)?
+    }
+    return .ok(
+        RuleHeader(
+            relative: u16(relative),
+            records: u16(records),
+            back: u8(back),
+            extra_input: u8(input - 1),
+            ahead: u8(ahead)
+        )
+    )
+}
+
+func first_neighbor_test(_ data: Reader, _ rule: Int, _ header: RuleHeader) -> Result<NeighborTest,
+    ShapeError> {
+    if header.back > 0 {
+        return .ok(NeighborTest(neighbor: .back, value: data.u16(rule + 2)?))
+    }
+    if header.extra_input > 0 {
+        return .ok(NeighborTest(neighbor: .input, value: data.u16(rule + 4)?))
+    }
+    if header.ahead > 0 {
+        return .ok(NeighborTest(neighbor: .ahead, value: data.u16(rule + 6)?))
+    }
+    return .ok(NeighborTest(neighbor: .none, value: 0))
+}
+
+func compile_rule_set(
+    _ data: Reader,
+    _ rules: borrowing IndexedRuleSet,
+    _ allocator: borrowing Allocator
+) -> Result<IndexedRuleSet, ShapeError> {
+    let set = rules.key / 4
+    let count = rules.headers.count()
+    if count < min_indexed_neighbor_rules {
+        return .ok(rules)
+    }
+    var postings = allocate<u32>(count, allocator)?
+    var neighbor = FirstNeighbor.none
+    var first_value = 0
+    var diverse = false
+    for i in 0..<count {
+        let header = rules.headers[i]
+        let test = first_neighbor_test(data, set + Int(header.relative), header)?
+        if i == 0 {
+            neighbor = test.neighbor
+            first_value = test.value
+        }
+        if neighbor == .none || test.neighbor != neighbor {
+            return .ok(rules)
+        }
+        diverse = diverse || first_value != test.value
+        postings.append((u32(test.value) << 16) | u32(i))
+    }
+    if !diverse {
+        return .ok(rules)
+    }
+    var ascending = { [] (a: borrowing u32, b: borrowing u32) -> Bool in return a < b }
+    core.sort(postings.mutable_span(), &ascending)
+    let index = NeighborPostings(neighbor: neighbor, postings: freeze(consume postings)?)
+    return .ok(
+        IndexedRuleSet(key: rules.key, headers: rules.headers, by_neighbor: .some(index))
+    )
+}
+
+func prepare_rule_sets(
+    _ face: borrowing FontFace,
+    _ keys: inout core.Buffer<IndexedRuleSet>,
+    includes_glyphs: Bool
+) -> Result<PreparedRuleSets?, ShapeError> {
+    if keys.count() == 0 {
+        return .ok(.none)
+    }
+    var ascending = { [] (a: borrowing IndexedRuleSet, b: borrowing IndexedRuleSet)
+            -> Bool in
+        return a.key < b.key
+    }
+    core.sort(keys.mutable_span(), &ascending)
+    var sets = allocate<IndexedRuleSet>(0, keys.allocator())?
+    var previous = -1
+    for rules in keys.span() {
+        let key = rules.key
+        if key == previous {
+            continue
+        }
+        previous = key
+        let data = face.table(if (key & 2) == 0 { tag("GSUB") } else { tag("GPOS") })?
+        append(&sets, compile_rule_set(data, rules, keys.allocator())?)?
+    }
+    return .ok(
+        .some(PreparedRuleSets(sets: freeze(consume sets)?, includes_glyphs: includes_glyphs))
+    )
+}
+
+// Repeated calls from the same lookup revisit a small group of sets. A
+// cached ordinal is usable only when its full key matches the current table.
+const rule_set_cache_slots: Int = 16
+func indexed_rule_set(_ sets: ReadSpan<IndexedRuleSet>, _ key: Int, _ buffer: inout ShapeBuffer)
+    -> Int {
+    let offset = key / 4
+    let slot = ((offset >> 1) ^ (offset >> 7)) & (rule_set_cache_slots - 1)
+    let previous = Int(buffer.recent_sets[slot])
+    if previous < sets.count && sets[previous].key == key {
+        return previous
+    }
+    var low = 0
+    var high = sets.count
+    while low < high {
+        let mid = low + (high - low) / 2
+        if sets[mid].key < key {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < sets.count && sets[low].key == key {
+        buffer.recent_sets[slot] = u16(low)
+        return low
+    }
+    return -1
+}
+
+struct RuleCandidates {
+    let postings: core.Array<u32>
+    let value: Int
+    let first: Int
+    let miss_work: Int
+    let slot: Int
+
+    @inline(.always)
+    func ordinal(_ position: Int) -> Int {
+        if position < self.postings.count() {
+            let posting = self.postings[position]
+            if Int(posting >> 16) == self.value {
+                return Int(posting & 0xffff)
+            }
+        }
+        return self.postings.count()
+    }
+}
+
+// Every rule in an indexed set performs this same test first. Probe with the
+// scalar budget so a limit or font error occurs at the same point. On success
+// the candidate loop accounts for all visits, including this first one.
+func rule_candidates(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ set: borrowing NeighborPostings,
+    _ back: Int,
+    _ input: Int,
+    _ ahead: Int
+) -> Result<RuleCandidates, ShapeError> {
+    let before = buffer.work
+    spend(&buffer, 1)?
+    let slot = next_slot(face, &buffer, lookup, at, if set.neighbor == .back { -1 } else { 1 },
+        context: set.neighbor != .input)?
+    var value = -1
+    var low = set.postings.count()
+    if slot >= 0 {
+        let classes = switch set.neighbor { case .back: back case .ahead: ahead default: input }
+        let glyph = buffer.slots[slot].glyph
+        value = if classes == 0 { glyph } else { class_def(data, classes, glyph)? }
+        let target = u32(value) << 16
+        low = 0
+        var high = set.postings.count()
+        while low < high {
+            let mid = low + (high - low) / 2
+            if set.postings[mid] < target {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+    }
+    let work = before - buffer.work
+    buffer.work = before
+    return .ok(
+        RuleCandidates(
+            postings: set.postings,
+            value: value,
+            first: low,
+            miss_work: work,
+            slot: slot
+        )
+    )
+}

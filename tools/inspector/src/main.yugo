@@ -1,0 +1,1487 @@
+import core
+import io
+import system
+import text
+import ottotext
+import platform
+import system_fonts
+
+enum Backend: core.Equatable {
+    case cpu
+    case metal
+    case auto
+}
+const margin: Int = 12
+const max_input: Int = 64 * 1024
+const initial_sample: StaticString = "عثمانلی پچژگڭ"
+func add_sample(_ window: *mut platform.OTWindow, _ title: StaticString, _ value: StaticString) {
+    let name = core.string_bytes(title)
+    let bytes = core.string_bytes(value)
+    unsafe { platform.ot_add_sample(window, &name[0], i32(name.count), &bytes[0], i32(bytes.count)) }
+}
+func upload(_ gpu: *mut platform.OTGPU, _ display: borrowing ottotext.DisplayList, _ text_ink: ottotext.Ink) -> Bool {
+    guard case .ok(let atlas) = ottotext.build_atlas(display) else {
+        return false
+    }
+    unsafe {
+        platform.ot_gpu_reset(gpu)
+    }
+    for page in atlas.pages.span() {
+        unsafe {
+            if platform.ot_gpu_page(gpu, i32(page.width), i32(page.height), if page.color { 1 } else { 0 }) != 0 {
+                return false
+            }
+        }
+    }
+    for tile in atlas.tiles.span() {
+        var pixels = tile.mask.coverage
+        if let own = tile.mask.color { pixels = own }
+        let bytes = pixels.span()
+        unsafe {
+            if platform.ot_gpu_tile(
+                gpu,
+                i32(tile.page),
+                i32(tile.x),
+                i32(tile.y),
+                i32(tile.mask.width),
+                i32(tile.mask.height),
+                &bytes[0]
+            ) != 0 {
+                return false
+            }
+        }
+    }
+    for quad in atlas.quads.span() {
+        let tile = atlas.tiles[quad.tile]
+        var ink = text_ink
+        if let own = quad.ink { ink = own }
+        let rgba = (u32(ink.red) << 24) | (u32(ink.green) << 16) | (u32(ink.blue) << 8) | u32(ink.alpha)
+        unsafe {
+            if platform.ot_gpu_quad(
+                gpu,
+                i32(tile.page),
+                i32(quad.x),
+                i32(quad.y),
+                i32(tile.mask.width),
+                i32(tile.mask.height),
+                i32(tile.x),
+                i32(tile.y),
+                rgba
+            ) != 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+func paragraph_left(_ p: borrowing ottotext.Paragraph, _ width: Int, _ inset: Int = margin) -> Int {
+    if p.writing_mode == .vertical_rl {
+        return width - inset - Int(core.ceil(p.lines[p.lines.count() - 1].bottom))
+    }
+    return inset
+}
+func frame(
+    _ display: borrowing ottotext.DisplayList,
+    _ gpu: *mut platform.OTGPU,
+    _ required: Bool,
+    _ w: Int,
+    _ h: Int, _ left: Int, _ top: Int, _ metal: inout Bool,
+    _ ink: ottotext.Ink = ottotext.Ink()
+) -> Optional<core.Buffer<u8>> {
+    metal = false
+    if w <= 0 || h <= 0 || w > ottotext.max_surface_pixels / h {
+        return .none
+    }
+    var out = core.buffer<u8>(capacity: w * h * 4)
+    if !core.try_resize_buffer<u8>(&out, count: w * h * 4, fill: 0) {
+        return .none
+    }
+    if gpu != nil && upload(gpu, display, ink) {
+        unsafe {
+            if platform.ot_gpu_draw(
+                gpu,
+                i32(w),
+                i32(h),
+                i32(left),
+                i32(top),
+                &out[0]
+            ) == 0 {
+                metal = true
+                return .some(consume out)
+            }
+        }
+    }
+    if required {
+        return .none
+    }
+    guard case .ok(_) = ottotext.paint(
+        display,
+        into: out.mutable_span(),
+        width: w,
+        height: h,
+        stride: w * 4,
+        x: left,
+        y: top,
+        ink: ink
+    ) else {
+        return .none
+    }
+    return .some(consume out)
+}
+struct ParagraphSettings {
+    var justify: ottotext.Justification = .none
+    var letters: f64 = 0.0
+    var words: f64 = 0.0
+    var lines: f64 = 0.0
+    var max_lines: Int = 0
+    var palette: Int = 0
+    var punctuation: ottotext.PunctuationSpacing = .full
+    var autospace: Bool = false
+    var line_breaks: ottotext.LineBreaking = .greedy
+    var ruby: Bool = false
+    var paragraphs: f64 = 0.0
+    var indent: f64 = 0.0
+    var tabs: f64 = 0.0
+    var alignment: ottotext.TextAlignment = .natural
+    var direction: ottotext.BaseDirection = .auto
+    var overflow: ottotext.TextOverflow = .ellipsis
+    var stops: core.Array<f64>? = .none
+    var patterns: Int = 0
+    var image_height: f64 = 0.0
+    var image_drop: f64 = 0.0
+    var along: f64 = 0.0
+    var inset: Int = margin
+    func same(_ other: ParagraphSettings) -> Bool {
+        return self.justify == other.justify && self.letters == other.letters && self.words == other.words &&
+            self.lines == other.lines && self.max_lines == other.max_lines && self.palette == other.palette &&
+            self.punctuation == other.punctuation && self.autospace == other.autospace &&
+            self.line_breaks == other.line_breaks && self.ruby == other.ruby &&
+            self.paragraphs == other.paragraphs && self.indent == other.indent && self.tabs == other.tabs &&
+            self.overflow == other.overflow && same_stops(self.stops, other.stops) && self.patterns == other.patterns &&
+            self.image_height == other.image_height && self.image_drop == other.image_drop && self.along == other.along &&
+            self.alignment == other.alignment && self.direction == other.direction && self.inset == other.inset
+    }
+    // An empty source has no span to carry these to text typed later.
+    func styled() -> Bool { return self.letters != 0.0 || self.words != 0.0 || self.palette != 0 }
+}
+func same_stops(_ a: core.Array<f64>?, _ b: core.Array<f64>?) -> Bool {
+    guard let x = a, let y = b else {
+        if let _ = a { return false }
+        if let _ = b { return false }
+        return true
+    }
+    if x.count() != y.count() { return false }
+    for i in 0..<x.count() { if x[i] != y[i] { return false } }
+    return true
+}
+func listed_stops(_ window: *mut platform.OTWindow) -> core.Array<f64>? {
+    var list = core.buffer<f64>(capacity: 4)
+    for i in 0..<64 {
+        var at = -1.0
+        unsafe { at = platform.ot_tab_stop(window, i32(i)) }
+        if at < 0.0 { break }
+        list.append(at)
+    }
+    if list.count() == 0 { return .none }
+    return .some(core.freeze(consume list))
+}
+func paragraph_settings(_ window: *mut platform.OTWindow) -> ParagraphSettings {
+    var s = ParagraphSettings(stops: listed_stops(window))
+    unsafe {
+        let choice = platform.ot_justify(window)
+        s.justify = if choice == 1 { .arabic } else if choice == 2 { .full } else { .none }
+        s.letters = platform.ot_spacing(window, 0)
+        s.words = platform.ot_spacing(window, 1)
+        s.lines = platform.ot_spacing(window, 2)
+        s.overflow = if platform.ot_clip(window) != 0 { .clip } else { .ellipsis }
+        s.image_height = platform.ot_effect(window, i32(platform.OT_IMAGE_HEIGHT))
+        s.image_drop = platform.ot_effect(window, i32(platform.OT_IMAGE_DROP))
+        s.paragraphs = platform.ot_spacing(window, 3)
+        s.indent = platform.ot_spacing(window, 4)
+        s.tabs = platform.ot_spacing(window, 5)
+        let side = platform.ot_alignment(window)
+        s.alignment = if side == 1 { .left } else if side == 2 { .center } else if side == 3 { .right } else { .natural }
+        let order = platform.ot_direction(window)
+        s.direction = if order == 1 { .ltr } else if order == 2 { .rtl } else { .auto }
+        s.max_lines = Int(platform.ot_max_lines(window))
+        s.palette = Int(platform.ot_palette(window))
+        let marks = platform.ot_punctuation(window)
+        s.punctuation = if marks == 1 { .adjacent } else if marks == 2 { .edges } else { .full }
+        let breaks = platform.ot_line_breaks(window)
+        s.line_breaks = if breaks == 1 { .optimal } else if breaks == 2 { .balanced } else { .greedy }
+        s.autospace = platform.ot_autospace(window) != 0
+        s.ruby = platform.ot_ruby(window) != 0
+        if platform.ot_box(window) > 0 { s.inset = margin + Int(platform.ot_effect(window, i32(platform.OT_PADDING))) }
+    }
+    return s
+}
+func style_flags(_ s: ottotext.StyleSpan) -> Int {
+    var bits = (if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 }) + (if s.underline { 4 } else { 0 }) +
+        (if s.strikethrough { 8 } else { 0 })
+    let line = switch s.underline_style { case .solid: 0 case .double: 1 case .dotted: 2 case .dashed: 3 case .wavy: 4 }
+    let place = switch s.position { case .normal: 0 case .raised: 1 case .lowered: 2 }
+    bits += line << Int(platform.OT_LINE_SHIFT)
+    bits += place << Int(platform.OT_POSITION_SHIFT)
+    bits += s.combine_digits << Int(platform.OT_DIGITS_SHIFT)
+    if s.combine { bits += Int(platform.OT_COMBINE) }
+    if let _ = s.underline_ink { bits += Int(platform.OT_LINE_COLORED) }
+    if let e = s.emphasis {
+        let mark = switch e.mark { case .dot: 1 case .circle: 2 case .double_circle: 3 case .triangle: 4 case .sesame: 5 }
+        bits += mark << Int(platform.OT_EMPHASIS_SHIFT)
+        if e.open { bits += Int(platform.OT_OPEN) }
+        if let _ = e.ink { bits += Int(platform.OT_EMPHASIS_COLORED) }
+    }
+    return bits
+}
+func line_ink(_ s: ottotext.StyleSpan) -> ottotext.Ink { return if let c = s.underline_ink { c } else { ottotext.Ink() } }
+func mark_ink(_ s: ottotext.StyleSpan) -> ottotext.Ink {
+    if let e = s.emphasis, let c = e.ink { return c }
+    return ottotext.Ink()
+}
+struct StyleChange {
+    var changed: Int = 0
+    var on: Int = 0
+    var line: ottotext.Ink = ottotext.Ink()
+    var mark: ottotext.Ink = ottotext.Ink()
+    func apply(_ s: ottotext.StyleSpan) -> ottotext.StyleSpan {
+        var out = s
+        let bits = (style_flags(s) & ~self.changed) | (self.on & self.changed)
+        out.bold = bits & 1 != 0
+        out.italic = bits & 2 != 0
+        out.underline = bits & 4 != 0
+        out.strikethrough = bits & 8 != 0
+        let line = (bits & Int(platform.OT_LINE_MASK)) >> Int(platform.OT_LINE_SHIFT)
+        out.underline_style = if line == 1 { .double } else if line == 2 { .dotted } else if line == 3 { .dashed } else if line == 4 { .wavy } else { .solid }
+        let place = (bits & Int(platform.OT_POSITION_MASK)) >> Int(platform.OT_POSITION_SHIFT)
+        out.position = if place == 1 { .raised } else if place == 2 { .lowered } else { .normal }
+        out.combine_digits = (bits & Int(platform.OT_DIGITS_MASK)) >> Int(platform.OT_DIGITS_SHIFT)
+        out.combine = bits & Int(platform.OT_COMBINE) != 0
+        if self.changed & Int(platform.OT_LINE_COLORED) != 0 {
+            out.underline_ink = if bits & Int(platform.OT_LINE_COLORED) != 0 { .some(self.line) } else { .none }
+        }
+        if self.changed & Int(platform.OT_EMPHASIS_MASK) != 0 {
+            let mark = (bits & Int(platform.OT_EMPHASIS_MASK)) >> Int(platform.OT_EMPHASIS_SHIFT)
+            out.emphasis = .none
+            if mark > 0 {
+                out.emphasis = .some(ottotext.Emphasis(mark: if mark == 2 { .circle } else if mark == 3 { .double_circle }
+                    else if mark == 4 { .triangle } else if mark == 5 { .sesame } else { .dot },
+                    open: bits & Int(platform.OT_OPEN) != 0,
+                    ink: if bits & Int(platform.OT_EMPHASIS_COLORED) != 0 { .some(self.mark) } else { .none }))
+            }
+        }
+        return out
+    }
+}
+func same_style(_ a: ottotext.StyleSpan, _ b: ottotext.StyleSpan) -> Bool {
+    if let _ = a.object { return false }
+    if let _ = b.object { return false }
+    return style_flags(a) == style_flags(b) && line_ink(a) == line_ink(b) && mark_ink(a) == mark_ink(b)
+}
+func add_style(_ out: inout core.Buffer<ottotext.StyleSpan>, _ start: Int, _ end: Int, _ style: ottotext.StyleSpan) {
+    if start >= end { return }
+    let last = out.count() - 1
+    if last >= 0 && out[last].range.end == start && same_style(out[last], style) {
+        out[last].range = text.ByteRange(start: out[last].range.start, end: end)
+        return
+    }
+    var copy = style
+    copy.range = text.ByteRange(start: start, end: end)
+    out.append(copy)
+}
+func restyled(_ old: ReadSpan<ottotext.StyleSpan>, _ length: Int, _ base: ottotext.StyleSpan, _ cut: text.ByteRange, _ change: StyleChange)
+    -> core.Buffer<ottotext.StyleSpan> {
+    var whole = core.buffer<ottotext.StyleSpan>(capacity: old.count + 1)
+    var at = 0
+    for span in old {
+        let start = core.min(length, core.max(at, span.range.start))
+        let end = core.min(length, span.range.end)
+        add_style(&whole, at, start, base)
+        add_style(&whole, start, end, span)
+        at = core.max(start, end)
+    }
+    add_style(&whole, at, length, base)
+    var out = core.buffer<ottotext.StyleSpan>(capacity: whole.count() + 2)
+    for span in whole.span() {
+        let a = core.min(span.range.end, core.max(span.range.start, cut.start))
+        let b = core.max(a, core.min(span.range.end, cut.end))
+        add_style(&out, span.range.start, a, span)
+        add_style(&out, a, b, change.apply(span))
+        add_style(&out, b, span.range.end, span)
+    }
+    return consume out
+}
+// The style of the selection's start, or of the letter that typing would continue.
+func style_at(_ spans: ReadSpan<ottotext.StyleSpan>, _ base: ottotext.StyleSpan, _ anchor: Int, _ caret: Int) -> ottotext.StyleSpan {
+    let at = if anchor == caret { core.max(0, caret - 1) } else { core.min(anchor, caret) }
+    for span in spans { if span.range.start <= at && at < span.range.end { return span } }
+    return base
+}
+// Give each U+FFFC its image. The one at fresh takes the newest image, and so does one that lost its own, as after undo.
+func with_images(_ spans: ReadSpan<ottotext.StyleSpan>, _ source: text.View, _ newest: ottotext.InlineImage, _ fresh: Int)
+    -> core.Buffer<ottotext.StyleSpan> {
+    let bytes = text.bytes(source)
+    var out = core.buffer<ottotext.StyleSpan>(capacity: spans.count + 2)
+    for span in spans {
+        var plain = span
+        plain.object = .none
+        var at = span.range.start
+        for i in span.range.start..<core.max(span.range.start, span.range.end - 2) {
+            if bytes[i] != 0xef || bytes[i + 1] != 0xbf || bytes[i + 2] != 0xbc { continue }
+            add_style(&out, at, i, plain)
+            var place = span
+            var kept = false
+            if i != fresh, let _ = span.object { kept = true }
+            if !kept { place.object = .some(ottotext.InlineObject(width: 1.0, height: 1.0, image: .some(newest))) }
+            add_style(&out, i, i + 3, place)
+            at = i + 3
+        }
+        add_style(&out, at, span.range.end, plain)
+    }
+    return consume out
+}
+func text_ink(_ window: *mut platform.OTWindow) -> ottotext.Ink {
+    var rgba: u32 = 255
+    unsafe { rgba = platform.ot_text_color(window) }
+    return unpacked(rgba)
+}
+struct Look {
+    let ink: ottotext.Ink
+    let effects: ottotext.Effects
+    func decorated() -> Bool {
+        if self.effects.outline > 0.0 { return true }
+        if let _ = self.effects.gradient { return true }
+        if self.effects.blur > 0 { return true }
+        if let _ = self.effects.shadow { return true }
+        if let _ = self.effects.glow { return true }
+        return if let _ = self.effects.panel { true } else { false }
+    }
+    func split() -> Bool { return if let _ = self.effects.gradient { true } else { false } }
+    func blurred() -> Bool {
+        if self.effects.blur > 0 { return true }
+        if let s = self.effects.shadow, s.blur > 0 { return true }
+        return if let _ = self.effects.glow { true } else { false }
+    }
+}
+// Lengths are in points. The scale turns them into pixels of the screen.
+func window_look(_ window: *mut platform.OTWindow, _ exporting: Bool, _ scale: f64 = 1.0) -> Look {
+    var ink = if exporting { ottotext.Ink() } else { text_ink(window) }
+    var effects = ottotext.Effects()
+    unsafe {
+        let first = unpacked(platform.ot_effect_color(window, i32(platform.OT_FILL_COLOR)))
+        let fill = platform.ot_fill(window)
+        if fill == 1 { ink = first }
+        else if fill >= 2 {
+            let last = unpacked(platform.ot_effect_color(window, i32(platform.OT_SECOND_COLOR)))
+            let inks = [first, if fill == 3 { unpacked(platform.ot_effect_color(window, i32(platform.OT_MIDDLE_COLOR))) } else { last }, last]
+            let list = core.read_span(inks)
+            if case .ok(let g) = ottotext.gradient(list[0..<Int(fill)], degrees: platform.ot_effect(window, i32(platform.OT_ANGLE))) {
+                effects.gradient = .some(g)
+            }
+        }
+        effects.blur = Int(platform.ot_effect(window, i32(platform.OT_BLUR)) * scale)
+        effects.outline = platform.ot_effect(window, i32(platform.OT_OUTLINE)) * scale
+        effects.outline_ink = unpacked(platform.ot_effect_color(window, i32(platform.OT_OUTLINE_COLOR)))
+        let distance = Int(platform.ot_effect(window, i32(platform.OT_SHADOW)) * scale)
+        if distance > 0 {
+            effects.shadow = .some(ottotext.Shadow(x: distance, y: distance,
+                blur: Int(platform.ot_effect(window, i32(platform.OT_SHADOW_BLUR)) * scale),
+                ink: unpacked(platform.ot_effect_color(window, i32(platform.OT_SHADOW_COLOR)))))
+        }
+        let glow = Int(platform.ot_effect(window, i32(platform.OT_GLOW)) * scale)
+        if glow > 0 {
+            effects.glow = .some(ottotext.Glow(size: glow, ink: unpacked(platform.ot_effect_color(window, i32(platform.OT_GLOW_COLOR)))))
+        }
+        let fit = platform.ot_box(window)
+        if fit > 0 {
+            let pad = platform.ot_effect(window, i32(platform.OT_PADDING)) * scale
+            effects.panel = .some(ottotext.Panel(ink: unpacked(platform.ot_effect_color(window, i32(platform.OT_BOX_COLOR))),
+                pad_x: pad, pad_y: pad * 0.5, radius: platform.ot_effect(window, i32(platform.OT_RADIUS)) * scale, each_line: fit == 2))
+        }
+    }
+    return Look(ink: ink, effects: effects)
+}
+func draw_text(_ cache: inout ottotext.Renderer, _ p: borrowing ottotext.Paragraph, _ look: Look,
+    _ highlights: core.Array<ottotext.Highlight>?, _ bare: inout ottotext.Rect,
+    _ transform: ottotext.Transform = ottotext.Transform(), _ path: ottotext.TextPath? = .none) -> Result<ottotext.DisplayList, ottotext.ShapeError> {
+    let raw = cache.display(p, transform: transform, highlights: highlights, ink: look.ink, split: look.split(), path: path)?
+    bare = raw.ink
+    if !look.decorated() { return .ok(raw) }
+    return ottotext.overlay(raw, ink: look.ink, effects: look.effects)
+}
+func export_text(_ window: *mut platform.OTWindow, _ cache: inout ottotext.Renderer, _ p: borrowing ottotext.Paragraph,
+    _ source: text.View, _ transform: ottotext.Transform, _ curve: ottotext.TextPath?) -> StaticString uses system.Files {
+    var raw = core.buffer<u8>(capacity: 4096)
+    if !core.try_resize_buffer<u8>(&raw, count: 4096, fill: 0) { return "Not enough memory to export." }
+    var format: i32 = 0
+    var length: i32 = 0
+    unsafe { length = platform.ot_export(window, &format, &raw[0], 4096) }
+    let bytes = raw.span()
+    guard length > 0, case .ok(let path) = text.validate(bytes[0..<Int(length)]) else { return "This file name cannot be used." }
+    let look = window_look(window, true)
+    if format == 2 && look.blurred() {
+        return "PDF cannot hold a glow, soft shadow or blur. Turn them off, or choose PNG or SVG."
+    }
+    let highlights = word_highlights(window, source)
+    var bare = ottotext.Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+    guard case .ok(let display) = draw_text(&cache, p, look, highlights, &bare, transform, curve) else { return "Could not draw this text." }
+    if display.stamps.count() == 0 { return "There is no text to export." }
+    let w = Int(core.ceil(display.ink.width)) + 2 * margin
+    let h = Int(core.ceil(display.ink.height)) + 2 * margin
+    let x = margin - Int(display.ink.x)
+    let y = margin - Int(display.ink.y)
+    var made: core.Buffer<u8>? = .none
+    if format == 1 {
+        if case .ok(let page) = ottotext.encode_svg(p, source: source, width: w, height: h, x: x, y: y, ink: look.ink,
+            effects: look.effects, transform: transform, highlights: highlights, path: curve) { made = .some(consume page) }
+    } else if format == 2 {
+        if case .ok(let page) = ottotext.encode_pdf(p, source: source, width: w, height: h, x: x, y: y, ink: look.ink,
+            effects: look.effects, transform: transform, highlights: highlights, path: curve) { made = .some(consume page) }
+    } else {
+        var metal = false
+        if let rgba = frame(display, nil, false, w, h, x, y, &metal, look.ink),
+            case .ok(let png) = ottotext.encode_png(rgba.span(), width: w, height: h) { made = .some(consume png) }
+    }
+    guard let file = consume made else { return "Could not export this text. Try a smaller size." }
+    guard case .ok(_) = io.write_file(path, file.span(), mode: .truncate, allocator: core.system_allocator()) else {
+        return "Could not write the file. Choose another folder."
+    }
+    return ""
+}
+struct TextChange {
+    let cut: text.ByteRange
+    let inserted: text.ByteRange
+}
+func text_change(_ before: text.View, _ after: text.View) -> TextChange {
+    let a = text.bytes(before)
+    let b = text.bytes(after)
+    var start = 0
+    while start < a.count && start < b.count && a[start] == b[start] { start += 1 }
+    while start > 0 && ((start < a.count && a[start] & 0xc0 == 0x80) || (start < b.count && b[start] & 0xc0 == 0x80)) { start -= 1 }
+    var x = a.count
+    var y = b.count
+    while x > start && y > start && a[x - 1] == b[y - 1] { x -= 1; y -= 1 }
+    while (x < a.count && a[x] & 0xc0 == 0x80) || (y < b.count && b[y] & 0xc0 == 0x80) { x += 1; y += 1 }
+    return TextChange(cut: text.ByteRange(start: start, end: x), inserted: text.ByteRange(start: start, end: y))
+}
+func packed(_ ink: ottotext.Ink) -> u32 {
+    return (u32(ink.red) << 24) | (u32(ink.green) << 16) | (u32(ink.blue) << 8) | u32(ink.alpha)
+}
+func unpacked(_ rgba: u32) -> ottotext.Ink {
+    return ottotext.Ink(red: u8((rgba >> 24) & 255), green: u8((rgba >> 16) & 255), blue: u8((rgba >> 8) & 255),
+        alpha: u8(rgba & 255))
+}
+func word_highlights(_ window: *mut platform.OTWindow, _ source: text.View) -> core.Array<ottotext.Highlight>? {
+    var share = 0.0
+    var mode: i32 = 0
+    var color: u32 = 0
+    unsafe {
+        share = platform.ot_highlight(window)
+        mode = platform.ot_highlight_mode(window)
+        color = platform.ot_effect_color(window, i32(platform.OT_HIGHLIGHT_COLOR))
+    }
+    if share <= 0.0 { return .none }
+    guard case .ok(let words) = ottotext.word_ranges(source),
+        case .ok(let list) = ottotext.highlight_words(words.span(), progress: f64(words.count()) * share,
+            mode: if mode == 1 { .word } else if mode == 2 { .reveal } else { .fill },
+            ink: if mode == 2 { .none } else { .some(unpacked(color)) }) else { return .none }
+    return .some(list)
+}
+func make_session(_ source: text.View, _ fonts: ReadSpan<ottotext.FontFace>, _ w: Int, _ h: Int,
+    _ mode: ottotext.WritingMode, _ size: f64, _ shaping: ottotext.ShapingMode, _ language: Int,
+    _ features: core.Array<ottotext.FeatureSetting>?, _ settings: ParagraphSettings, preferred: Int = 0,
+    ruby: core.Array<ottotext.Ruby>? = .none, styles: ReadSpan<ottotext.StyleSpan>, base: ottotext.StyleSpan,
+    hyphenation: core.Array<ottotext.Hyphenation>? = .none)
+    -> Result<ottotext.LayoutSession, ottotext.ShapeError> {
+    let length = text.byte_count(source)
+    var spans = restyled(styles, length, base, text.ByteRange(start: 0, end: 0), StyleChange())
+    for i in 0..<spans.count() {
+        spans[i].language_tag = language
+        spans[i].preferred_face = preferred
+        spans[i].letter_spacing = settings.letters
+        spans[i].word_spacing = settings.words
+        spans[i].palette = settings.palette
+        if var object = spans[i].object, let image = object.image {
+            let height = if settings.image_height > 0.0 { settings.image_height } else { size }
+            object.height = height
+            object.width = core.max(1.0, core.min(2000.0, height * f64(image.width) / f64(image.height)))
+            object.descent = settings.image_drop
+            spans[i].object = .some(object)
+        }
+    }
+    let extent = if settings.along > 0.0 { settings.along } else { f64(core.max(1, (if mode == .horizontal_tb { w } else { h }) - 2 * settings.inset)) }
+    let room = core.max(0.0, extent - 1.0)
+    return ottotext.layout_session(
+        source,
+        fonts: fonts,
+        styles: spans.span(),
+        inline_extent: extent, writing_mode: mode,
+        // Automatic alignment centers text on a curve, as it does a single line.
+        size: size, alignment: if settings.along > 0.0 && settings.alignment == .natural { .center } else { settings.alignment }, direction: settings.direction, shaping: shaping, features: features, justification: settings.justify,
+        line_spacing: settings.lines, max_lines: settings.max_lines, overflow: settings.overflow, hyphenation: hyphenation,
+        punctuation: settings.punctuation, autospace: settings.autospace, line_breaks: settings.line_breaks, ruby: ruby,
+        tab_width: settings.tabs, tab_stops: settings.stops, indent: core.max(-room, core.min(room, settings.indent)), paragraph_spacing: settings.paragraphs
+    )
+}
+func show_origins(_ window: *mut platform.OTWindow, _ p: borrowing ottotext.Paragraph, _ left: Int, _ top: Int) {
+    unsafe { platform.ot_glyphs_clear(window) }
+    if case .ok(let glyphs) = p.glyph_origins() {
+        for g in glyphs.span() {
+            unsafe {
+                platform.ot_glyph(window, g.x + f64(left), g.y + f64(top), i32(g.glyph), i32(g.source.start), i32(g.source.end))
+            }
+        }
+    }
+}
+func show_carets(
+    _ window: *mut platform.OTWindow,
+    _ p: borrowing ottotext.Paragraph,
+    _ anchor: ottotext.Caret,
+    _ caret: ottotext.Caret, _ left: Int, _ top: Int
+) {
+    if let r = ottotext.caret_rect(p, caret) {
+        unsafe {
+            platform.ot_rect(
+                window,
+                r.x + f64(left),
+                r.y + f64(top),
+                r.width,
+                r.height,
+                0
+            )
+        }
+    } else {
+        // A line limit hides the caret's text, so nothing marks its place.
+        unsafe { platform.ot_rect(window, 0.0, 0.0, 0.0, 0.0, 0) }
+    }
+    // A line limit can hide part of an earlier selection.
+    let shown = p.lines[p.lines.count() - 1].source.end
+    let range = text.ByteRange(
+        start: core.min(shown, core.min(anchor.offset, caret.offset)),
+        end: core.min(shown, core.max(anchor.offset, caret.offset))
+    )
+    if case .ok(let rects) = ottotext.selection_rects(p, range) {
+        for r in rects.span() {
+            unsafe {
+                platform.ot_rect(
+                    window,
+                    r.x + f64(left),
+                    r.y + f64(top),
+                    r.width,
+                    r.height,
+                    1
+                )
+            }
+        }
+    }
+}
+func register_name(_ window: *mut platform.OTWindow, _ face: borrowing ottotext.FontFace, _ id: Int, _ preset: Bool) {
+    var ptr: *u8 = nil
+    if case .ok(let bytes) = face.name_bytes(id) {
+        let span = bytes.span()
+        unsafe {
+            if span.count > 0 { ptr = &span[0] }
+            if preset { platform.ot_type_preset(window, ptr, i32(span.count)) }
+            else { platform.ot_type_face(window, ptr, i32(span.count)) }
+        }
+        return
+    }
+    unsafe {
+        if preset { platform.ot_type_preset(window, nil, 0) }
+        else { platform.ot_type_face(window, nil, 0) }
+    }
+}
+func configure_axes(_ window: *mut platform.OTWindow, _ face: borrowing ottotext.FontFace) {
+    unsafe { platform.ot_type_reset(window) }
+    for i in 0..<face.instance_count() {
+        if case .ok(let named) = face.named_instance(i) { register_name(window, face, named.name_id, true) }
+    }
+    for i in 0..<face.axis_count() {
+        if case .ok(let axis) = face.axis(i), case .ok(let v) = face.axis_value(i) {
+            unsafe { platform.ot_type_axis(window, u32(axis.tag), axis.minimum, axis.maximum, v) }
+        }
+    }
+}
+struct FeatureMenuContext: core.Equatable {
+    let face: Int
+    var script: ottotext.Script = .latin
+    var language: Int
+}
+
+func update_context(_ window: *mut platform.OTWindow, _ p: borrowing ottotext.Paragraph?,
+    _ anchor: ottotext.Caret, _ caret: ottotext.Caret,
+    _ selected: Int, _ language: Int) -> FeatureMenuContext {
+    var context = FeatureMenuContext(face: selected, language: language)
+    var face = -1
+    var rtl = false
+    if let layout = p {
+        for run in layout.runs.span() {
+            if let _ = run.ruby { continue }
+            if run.ellipsis || run.hyphen || caret.offset < run.source.start || caret.offset > run.source.end { continue }
+            context.script = run.script
+            context.language = run.language_tag
+            face = run.face_index
+            rtl = run.level % 2 != 0
+            if (caret.offset != run.source.start || caret.affinity == .downstream) &&
+                (caret.offset != run.source.end || caret.affinity == .upstream) { break }
+        }
+    }
+    unsafe {
+        platform.ot_context(window, i32(face), u32(ottotext.script_tag(context.script)),
+            if rtl { 1 } else { 0 }, i32(anchor.offset), i32(caret.offset))
+    }
+    return context
+}
+
+func show_feature_menu(_ window: *mut platform.OTWindow, _ face: borrowing ottotext.FontFace,
+    _ context: FeatureMenuContext) {
+    let script = ottotext.script_tag(context.script)
+    switch face.layout_features(script_tag: script, language_tag: context.language) {
+        case .err(let error):
+            io.eprint_line(error)
+            unsafe { platform.ot_type_feature_list(window, u32(script), u32(context.language), -1) }
+        case .ok(let features):
+            unsafe { platform.ot_type_feature_list(window, u32(script), u32(context.language), i32(features.count())) }
+            for feature in features.span() {
+                unsafe { platform.ot_type_feature_item(window, u32(feature.tag), if feature.required { 1 } else { 0 }) }
+            }
+    }
+}
+func feature_status(_ window: *mut platform.OTWindow, _ message: StaticString) {
+    let bytes = core.string_bytes(message)
+    unsafe { platform.ot_status(window, &bytes[0], i32(bytes.count)) }
+}
+func preview_error(_ window: *mut platform.OTWindow, _ message: StaticString) {
+    let bytes = core.string_bytes(message)
+    unsafe { platform.ot_preview_error(window, &bytes[0], i32(bytes.count)) }
+}
+func show_summary(_ window: *mut platform.OTWindow, _ p: borrowing ottotext.Paragraph,
+    _ clipped: i32, _ metal: Bool) {
+    var glyphs = 0
+    var missing = 0
+    for run in p.runs.span() {
+        glyphs += run.shape.glyphs.count()
+        for glyph in run.shape.glyphs.span() { if glyph.missing { missing += 1 } }
+    }
+    unsafe {
+        platform.ot_summary(window, i32(p.lines.count()), i32(glyphs), i32(missing),
+            clipped, if metal { 1 } else { 0 })
+    }
+}
+func apply_control(_ window: *mut platform.OTWindow, _ existing: core.Array<ottotext.FeatureSetting>?,
+    _ source: text.View, _ anchor: Int, _ caret: Int) -> core.Array<ottotext.FeatureSetting>? {
+    var raw = [u8(0); 128]
+    var length: i32 = 0
+    unsafe { length = platform.ot_type_feature(window, &raw[0], 128) }
+    if length < 0 {
+        feature_status(window, "Feature expression is too long.")
+        return existing
+    }
+    let bytes = core.read_span(raw)
+    guard case .ok(let value) = text.validate(bytes[0..<Int(length)]),
+        case .ok(let parsed) = ottotext.parse_features(value) else {
+        feature_status(window, "Enter a four-character tag and an optional numeric value, such as smcp=1.")
+        return existing
+    }
+    var output = core.buffer<ottotext.FeatureSetting>(capacity: 4)
+    if let settings = existing { for entry in settings.span() { output.append(entry) } }
+    for entry in parsed.span() {
+        var setting = entry
+        if caret != anchor { setting.range = .some(text.ByteRange(start: core.min(caret, anchor), end: core.max(caret, anchor))) }
+        output.append(setting)
+    }
+    let result = core.freeze(consume output)
+    if result.count() > 256 {
+        feature_status(window, "The text already has too many feature settings.")
+        return existing
+    }
+    guard case .ok(_) = ottotext.validate_feature_ranges(.some(result), source) else {
+        feature_status(window, "Choose a range within the text, on UTF-8 character boundaries.")
+        return existing
+    }
+    feature_status(window, "Feature applied.")
+    return .some(result)
+}
+struct Extras {
+    var hyphenation: core.Array<ottotext.Hyphenation>? = .none
+    // Counts the pattern files, so that a new one starts a new layout.
+    var patterns: Int = 0
+    var image: ottotext.InlineImage? = .none
+    var waiting: Bool = false
+    mutating func load(_ kind: Int, _ name: text.View) -> Bool uses system.Files {
+        let limit = if kind == 2 { ottotext.max_hyphenation_bytes } else { 64 * 1024 * 1024 }
+        guard case .ok(let file) = io.read_file(name, max_bytes: limit, allocator: core.system_allocator()) else { return false }
+        if kind == 2 {
+            guard case .ok(let source) = text.validate(file.span()), case .ok(let patterns) = ottotext.load_hyphenation(source) else { return false }
+            var list = core.buffer<ottotext.Hyphenation>(capacity: 1)
+            list.append(patterns)
+            self.hyphenation = .some(core.freeze(consume list))
+            self.patterns += 1
+            return true
+        }
+        guard case .ok(let image) = ottotext.load_inline_image(consume file) else { return false }
+        self.image = .some(image)
+        self.waiting = true
+        return true
+    }
+}
+func add_files(_ extras: inout Extras, _ window: *mut platform.OTWindow, _ fonts: inout core.Buffer<ottotext.FontFace>,
+    _ selected: inout core.Buffer<ottotext.FontFace>) uses system.Files {
+    var raw = [u8(0); 4096]
+    while true {
+        var kind: i32 = 0
+        var length: i32 = 0
+        unsafe { length = platform.ot_take_file(window, &kind, &raw[0], 4096) }
+        if length < 0 { return }
+        let first = fonts.count()
+        let bytes = core.read_span(raw)
+        if case .ok(let name) = text.validate(bytes[0..<Int(length)]) {
+            if kind >= 2 {
+                let good = extras.load(Int(kind), name)
+                unsafe {
+                    platform.ot_file_result(window, 0, if good { 0 } else { 1 })
+                    if good && kind == 3 { platform.ot_insert_object(window) }
+                }
+                continue
+            }
+            if kind == 1 {
+                if let match = system_fonts.match(name), case .ok(let face) = match.load() { fonts.append(face) }
+            } else {
+                var budget = 64 * 1024 * 1024
+                for i in 0..<8 {
+                    guard case .ok(let file) = io.read_file(name, max_bytes: ottotext.max_font_bytes, allocator: core.system_allocator())
+                        else { break }
+                    let size = file.count()
+                    if i > 0 && size > budget { break }
+                    budget -= size
+                    let start = file.span()
+                    let collection = size > 4 && core.bytes_equal(start[0..<4], core.string_bytes("ttcf"))
+                    guard case .ok(let face) = ottotext.load_face(consume file, index: i) else { break }
+                    fonts.append(face)
+                    if !collection { break }
+                }
+            }
+        }
+        for n in first..<fonts.count() {
+            selected.append(fonts[n])
+            register_name(window, fonts[n], 4, false)
+        }
+        unsafe { platform.ot_file_result(window, i32(first), if fonts.count() == first { 1 } else { 0 }) }
+    }
+}
+func count_palettes(_ window: *mut platform.OTWindow, _ fonts: ReadSpan<ottotext.FontFace>, _ before: Int) -> Int {
+    var palettes = 0
+    for face in fonts {
+        if face.has_color_layers(), case .ok(let count) = face.palette_count() { palettes = core.max(palettes, count) }
+    }
+    if palettes != before { unsafe { platform.ot_palettes(window, i32(core.min(palettes, 64))) } }
+    return palettes
+}
+func follow_caret(_ window: *mut platform.OTWindow, _ p: borrowing ottotext.Paragraph, _ caret: ottotext.Caret,
+    _ left: Int, _ top: Int, _ scroll: f64, _ w: Int, _ h: Int) {
+    guard let r = ottotext.caret_rect(p, caret) else { return }
+    let horizontal = p.writing_mode == .horizontal_tb
+    let start = if horizontal { r.y + f64(top) } else { r.x + f64(left) }
+    let end = start + (if horizontal { r.height } else { r.width })
+    let room = f64(if horizontal { h } else { w })
+    var by = 0.0
+    if end > room { by = end - room + f64(margin) }
+    if start < 0.0 { by = start - f64(margin) }
+    if by == 0.0 { return }
+    if p.writing_mode == .vertical_rl { by = -by }
+    unsafe { platform.ot_scroll_to(window, scroll + by) }
+}
+func chosen_path(_ window: *mut platform.OTWindow, _ mode: ottotext.WritingMode) -> ottotext.TextPath? {
+    var raw = [u8(0); 4096]
+    var length: i32 = 0
+    unsafe { length = platform.ot_path(window, &raw[0], 4096) }
+    if length < 0 || mode != .horizontal_tb { return .none }
+    let bytes = core.read_span(raw)
+    var curve: ottotext.TextPath? = .none
+    if case .ok(let data) = text.validate(bytes[0..<Int(length)]), case .ok(let path) = ottotext.parse_text_path(data), path.length >= 1.0 {
+        curve = .some(path)
+    }
+    let failed = if let _ = curve { false } else { true }
+    unsafe { platform.ot_path_result(window, if failed { 1 } else { 0 }) }
+    return curve
+}
+func scaled(_ t: ottotext.Transform, _ scale: f64) -> ottotext.Transform {
+    return ottotext.Transform(xx: t.xx * scale, xy: t.xy * scale, yx: t.yx * scale, yy: t.yy * scale)
+}
+func add_samples(_ window: *mut platform.OTWindow) {
+    add_sample(window, "Ottoman Turkish", initial_sample)
+    add_sample(window, "Mixed scripts", "İstanbul — قسطنطينيه ۱۴۵۳ — 北京，Скопје.")
+    add_sample(window, "Latin", "Office fixtures — 12345")
+    add_sample(window, "Cyrillic", "Ѓорѓи, Љиљана и България")
+    add_sample(window, "Chinese", "简体中文，繁體中文。骨直令返")
+    add_sample(window, "Arabic", "السَّلَامُ عَلَيْكُمْ")
+    add_sample(window, "Hebrew", "בְּרֵאשִׁית — שלום 123")
+    add_sample(window, "Thai", "น้ำใจและความเป็นอยู่ที่ดี")
+    add_sample(window, "Bengali", "আমার সোনার বাংলা, আমি তোমায় ভালোবাসি")
+    add_sample(window, "Tamil", "யாதும் ஊரே யாவரும் கேளிர்")
+    add_sample(window, "Hindi", "नमस्ते दुनिया")
+    add_sample(window, "List", "Groceries\n•\tBread, butter and enough coffee to last the whole week\n•\tOlive oil")
+    add_sample(window, "Japanese with readings", "{東京|とう|きょう}に{行|い}きます。")
+}
+func find_fonts(_ lookup: inout system_fonts.Fallback, _ window: *mut platform.OTWindow, _ source: text.View, _ language: text.View,
+    _ fonts: inout core.Buffer<ottotext.FontFace>, _ selected: inout core.Buffer<ottotext.FontFace>) -> Bool uses system.Files {
+    guard case .ok(let added) = lookup.complete(source, fonts: &selected, language: language) else { return false }
+    for n in fonts.count()..<selected.count() {
+        fonts.append(selected[n])
+        register_name(window, selected[n], 4, false)
+    }
+    return added > 0
+}
+func pressed_style(_ window: *mut platform.OTWindow) -> StyleChange {
+    var on: i32 = 0
+    var change = StyleChange()
+    unsafe {
+        change.changed = Int(platform.ot_style(window, &on))
+        change.line = unpacked(platform.ot_effect_color(window, i32(platform.OT_UNDERLINE_COLOR)))
+        change.mark = unpacked(platform.ot_effect_color(window, i32(platform.OT_EMPHASIS_COLOR)))
+    }
+    change.on = Int(on)
+    return change
+}
+func chosen_instance(_ window: *mut platform.OTWindow, _ face: borrowing ottotext.FontFace, _ preset: Bool) -> ottotext.FontFace? {
+    var axes = core.buffer<ottotext.AxisValue>(capacity: face.axis_count())
+    var named = -1
+    if preset {
+        unsafe { named = Int(platform.ot_type_preset_index(window)) }
+        if named < -1 { return .none }
+    } else {
+        for j in 0..<face.axis_count() {
+            guard case .ok(let axis) = face.axis(j) else { return .none }
+            var v = 0.0
+            unsafe { v = platform.ot_type_value(window, i32(j)) }
+            axes.append(ottotext.AxisValue(tag: axis.tag, value: v))
+        }
+    }
+    guard case .ok(let instance) = face.instance(axes.span(), named: named) else { return .none }
+    if preset {
+        configure_axes(window, instance)
+        unsafe { platform.ot_type_select_preset(window, i32(named)) }
+    }
+    return .some(instance)
+}
+struct Placement {
+    var left: Int = 0
+    var top: Int = 0
+    var scroll: f64 = 0.0
+    var limit: f64 = 0.0
+}
+func placed(_ window: *mut platform.OTWindow, _ p: borrowing ottotext.Paragraph, _ settings: ParagraphSettings, _ w: Int, _ h: Int,
+    _ curved: Bool) -> Placement {
+    let bounds = p.lines[0].bounds
+    let single = p.lines.count() == 1
+    let horizontal = p.writing_mode == .horizontal_tb
+    // An alignment or indent needs the whole width of the line.
+    let free = settings.alignment == .natural && settings.indent == 0.0
+    var out = Placement()
+    out.left = if single && (free || !horizontal) { core.max(settings.inset, (w - Int(core.ceil(bounds.width))) / 2) } else { paragraph_left(p, w, settings.inset) }
+    out.top = if single && (free || horizontal) { core.max(settings.inset, (h - Int(core.ceil(bounds.height))) / 2) } else { settings.inset }
+    let depth = core.ceil(p.lines[p.lines.count() - 1].bottom) + f64(2 * settings.inset)
+    if !curved { out.limit = depth - f64(if horizontal { h } else { w }) }
+    unsafe { out.scroll = platform.ot_scroll(window, out.limit) }
+    if horizontal { out.top -= Int(out.scroll) } else if p.writing_mode == .vertical_rl { out.left += Int(out.scroll) } else { out.left -= Int(out.scroll) }
+    return out
+}
+func turned(_ spot: Placement, _ turn: ottotext.Transform, _ ink: ottotext.Rect, _ curved: Bool, _ scale: f64, _ w: Int, _ h: Int) -> [f64; 2] {
+    let mid_x = f64(w) * 0.5
+    let mid_y = f64(h) * 0.5
+    if curved { return [mid_x - (ink.x + ink.width * 0.5) / scale, mid_y - (ink.y + ink.height * 0.5) / scale] }
+    let x = f64(spot.left) - mid_x
+    let y = f64(spot.top) - mid_y
+    return [turn.xx * x + turn.xy * y + mid_x, turn.yx * x + turn.yy * y + mid_y]
+}
+func inspect(
+    _ supplied: ReadSpan<ottotext.FontFace>,
+    _ gpu: *mut platform.OTGPU,
+    _ required: Bool,
+    _ initial: text.View, _ initial_mode: ottotext.WritingMode, _ initial_justify: ottotext.Justification, _ initial_shaping: ottotext.ShapingMode, _ initial_language: Int, _ features: core.Array<ottotext.FeatureSetting>?,
+    _ initial_name: text.View, _ initial_hinting: ottotext.Hinting
+) -> Int uses system.Files {
+    var window: *mut platform.OTWindow = nil
+    unsafe {
+        window = platform.ot_open()
+    }
+    if window == nil {
+        return 1
+    }
+    defer {
+        unsafe {
+            platform.ot_close(window)
+        }
+    }
+    var fonts = core.buffer<ottotext.FontFace>(capacity: supplied.count)
+    var selected_fonts = core.buffer<ottotext.FontFace>(capacity: supplied.count)
+    var lookup = system_fonts.fallback()
+    for face in supplied {
+        fonts.append(face)
+        selected_fonts.append(face)
+        register_name(window, face, 4, false)
+    }
+    var selected = 0
+    var preferred = 0
+    var shown_menu = FeatureMenuContext(face: -1, language: 0)
+    var mode = initial_mode
+    unsafe { platform.ot_set_writing_mode(window, if mode == .vertical_rl { 1 } else if mode == .vertical_lr { 2 } else { 0 }) }
+    var settings = ParagraphSettings(justify: initial_justify)
+    unsafe { platform.ot_set_justify(window, if initial_justify == .arabic { 1 } else if initial_justify == .full { 2 } else { 0 }) }
+    var palettes = count_palettes(window, supplied, -1)
+    var language = initial_language
+    let name_bytes = text.bytes(initial_name)
+    var hinting = initial_hinting
+    unsafe {
+        if name_bytes.count > 0 { platform.ot_set_language(window, &name_bytes[0], i32(name_bytes.count)) }
+        platform.ot_set_hinting(window, if hinting == .vertical { 1 } else if hinting == .full { 2 } else { 0 })
+    }
+    var base = ottotext.StyleSpan(range: text.ByteRange(start: 0, end: 0))
+    var shaping = initial_shaping
+    unsafe { platform.ot_set_gpu_shaping(window, if shaping == .gpu { 1 } else { 0 }) }
+    var extras = Extras()
+    var marks_loaded = false
+    var curved = false
+    var turn = ottotext.Transform()
+    var curve: ottotext.TextPath? = .none
+    var scroll = 0.0
+    var view_width = 0
+    var view_height = 0
+    configure_axes(window, selected_fonts[0])
+    var active_features = features
+    add_samples(window)
+    let bytes = text.bytes(initial)
+    if bytes.count > 0 {
+        unsafe {
+            platform.ot_set_input(window, &bytes[0], i32(bytes.count))
+        }
+    }
+    var buffer = core.buffer<u8>(capacity: max_input)
+    if !core.try_resize_buffer<u8>(&buffer, count: max_input, fill: 0) {
+        return 1
+    }
+    var replacements = core.buffer<u8>(capacity: max_input)
+    if !core.try_resize_buffer<u8>(&replacements, count: max_input, fill: 0) { return 1 }
+    var session: ottotext.LayoutSession? = .none
+    var last_extent = 0
+    var last_size = 0.0
+    var left = margin
+    var top = margin
+    var current: Optional<ottotext.Paragraph> = .none
+    var caret = ottotext.Caret(offset: 0, affinity: .downstream)
+    var anchor = caret
+    guard case .ok(var cache) = ottotext.renderer(hinting: hinting) else {
+        return 1
+    }
+    while true {
+        var event: i32 = 0
+        unsafe {
+            event = platform.ot_poll(window)
+        }
+        if (event & i32(platform.OT_QUIT)) != 0 {
+            return 0
+        }
+        if (event & i32(platform.OT_CHANGED)) != 0 {
+            let prior_mode = mode
+            let prior_settings = settings
+            settings = paragraph_settings(window)
+            let prior_preferred = preferred
+            let prior_language = language
+            if (event & i32(platform.OT_FILES)) != 0 { add_files(&extras, window, &fonts, &selected_fonts) }
+            let prior_shaping = shaping
+            var count: i32 = 0
+            var w = 0
+            var h = 0
+            var size = 0.0
+            unsafe {
+                count = platform.ot_input(window, &buffer[0], i32(max_input))
+                w = Int(platform.ot_width(window))
+                h = Int(platform.ot_height(window))
+                size = platform.ot_size(window)
+                preferred = Int(platform.ot_preferred_face(window))
+                let choice = platform.ot_writing_mode(window)
+                mode = if choice == 1 { .vertical_rl } else if choice == 2 { .vertical_lr } else { .horizontal_tb }
+            }
+            var degrees = 0.0
+            unsafe {
+                shaping = if platform.ot_gpu_shaping(window) != 0 { .gpu } else { .cpu }
+                settings.patterns = if platform.ot_hyphenate(window) != 0 { extras.patterns } else { 0 }
+                degrees = platform.ot_effect(window, i32(platform.OT_ROTATE))
+            }
+            turn = ottotext.rotation(degrees * 0.017453292519943295)
+            if degrees == 0.0 { turn = ottotext.Transform() }
+            curve = chosen_path(window, mode)
+            curved = false
+            if let path = curve { curved = true; settings.along = path.length }
+            if count < 0 {
+                preview_error(window, "Text is too long. Shorten it to 64 KiB or less.")
+                current = .none
+                continue
+            }
+            var typed_name = [u8(0); 64]
+            var name_length: i32 = 0
+            unsafe { name_length = platform.ot_language(window, &typed_name[0], 64) }
+            var language_name = initial_name
+            let typed_bytes = core.read_span(typed_name)
+            if name_length >= 0, case .ok(let name) = text.validate(typed_bytes[0..<Int(name_length)]) {
+                language_name = name
+                language = ottotext.language_tag(name)
+            }
+            var choice: i32 = 0
+            var scale = 1.0
+            unsafe {
+                choice = platform.ot_hinting(window)
+                // Fonts are fitted to whole pixels only at their own size, and glows have a limit in pixels.
+                if choice == 0 && platform.ot_effect(window, i32(platform.OT_GLOW)) <= 24.0 { scale = platform.ot_scale(window) }
+            }
+            if !(scale >= 1.0 && scale <= 2.0) { scale = 1.0 }
+            let wanted: ottotext.Hinting = if choice == 1 { .vertical } else if choice == 2 { .full } else { .none }
+            if wanted != hinting {
+                guard case .ok(let fresh) = ottotext.renderer(hinting: wanted) else { return 1 }
+                cache = consume fresh
+                hinting = wanted
+            }
+            let input_bytes = buffer.span()
+            guard case .ok(let typed) = text.validate(input_bytes[0..<Int(count)]),
+                let plain = ottotext.marked_text(typed, false) else {
+                continue
+            }
+            // Markup that is not finished yet stays ordinary text.
+            var marked = plain
+            if settings.ruby, let parsed = ottotext.marked_text(typed, true) { marked = parsed }
+            let source = marked.source.view()
+            let grew = find_fonts(&lookup, window, source, language_name, &fonts, &selected_fonts)
+            palettes = count_palettes(window, fonts.span(), palettes)
+            if (event & i32(platform.OT_FACE)) != 0 {
+                unsafe { selected = Int(platform.ot_type_face_index(window)) }
+                if selected < 0 || selected >= fonts.count() { selected = 0 }
+                configure_axes(window, selected_fonts[selected])
+            }
+            if (event & i32(platform.OT_PRESET | platform.OT_AXES)) != 0 {
+                guard let instance = chosen_instance(window, fonts[selected], (event & i32(platform.OT_PRESET)) != 0) else { continue }
+                selected_fonts[selected] = instance
+            }
+            let extent = if mode == .horizontal_tb { w } else { h }
+            var rebuild = grew || extent != last_extent || size != last_size || mode != prior_mode ||
+                !settings.same(prior_settings) || preferred != prior_preferred || language != prior_language || shaping != prior_shaping ||
+                (event & i32(platform.OT_FACE | platform.OT_AXES | platform.OT_PRESET | platform.OT_FEATURE)) != 0
+            last_size = size
+            last_extent = extent
+            if (event & i32(platform.OT_RESET_TEXT)) != 0 {
+                session = .none
+                rebuild = true
+                if let _ = current, let old = active_features {
+                    var globals = core.buffer<ottotext.FeatureSetting>(capacity: old.count())
+                    for entry in old.span() { if let _ = entry.range { continue }; globals.append(entry) }
+                    active_features = .some(core.freeze(consume globals))
+                }
+                caret = ottotext.Caret(offset: 0, affinity: .downstream)
+                anchor = caret
+            }
+            var fresh = -1
+            if settings.ruby || prior_settings.ruby {
+                // The field holds markup, so find what changed in the text itself. New readings need a new layout.
+                while true {
+                    var a: i32 = 0
+                    var b: i32 = 0
+                    var n: i32 = 0
+                    unsafe { n = platform.ot_edit(window, &a, &b, &replacements[0], i32(max_input)) }
+                    if n == -1 { break }
+                    rebuild = true
+                }
+                if var editor = session {
+                    let before = editor.source()
+                    if !text.equal(before.view(), source) {
+                        let change = text_change(before.view(), source)
+                        let part = text.bytes(source)
+                        guard case .ok(let inserted) = text.validate(part[change.inserted.start..<change.inserted.end]) else { return 1 }
+                        if case .ok(_) = editor.replace(change.cut, inserted) {
+                            caret = editor.edited_caret(caret, range: change.cut, inserted: text.byte_count(inserted))
+                            anchor = editor.edited_caret(anchor, range: change.cut, inserted: text.byte_count(inserted))
+                            active_features = editor.features()
+                        }
+                        rebuild = true
+                    }
+                }
+            } else if (event & i32(platform.OT_TEXT)) != 0 {
+                while true {
+                    var a: i32 = 0
+                    var b: i32 = 0
+                    var n: i32 = 0
+                    unsafe { n = platform.ot_edit(window, &a, &b, &replacements[0], i32(max_input)) }
+                    if n == -1 { break }
+                    guard n >= 0, var editor = session else { rebuild = true; continue }
+                    let part = replacements.span()
+                    guard case .ok(let inserted) = text.validate(part[0..<Int(n)]) else { return 1 }
+                    let cut = text.ByteRange(start: Int(a), end: Int(b))
+                    if extras.waiting && text.equal(inserted, text.literal("\u{FFFC}")) { fresh = Int(a); extras.waiting = false; rebuild = true }
+                    if (language != 0 || preferred != 0 || style_flags(base) != 0 || settings.styled()) && editor.source().byte_count() == 0 { rebuild = true }
+                    switch editor.replace(cut, inserted) {
+                        case .err(let error): io.eprint_line(error); session = .none; rebuild = true
+                        case .ok(_):
+                            caret = editor.edited_caret(caret, range: cut, inserted: Int(n))
+                            anchor = editor.edited_caret(anchor, range: cut, inserted: Int(n))
+                            active_features = editor.features()
+                            session = .some(editor)
+                    }
+                }
+                if let editor = session, !text.equal(editor.source().view(), source) { rebuild = true }
+            }
+            if (event & i32(platform.OT_FEATURE)) != 0 {
+                active_features = apply_control(window, active_features, source, anchor.offset, caret.offset)
+            }
+            if (event & i32(platform.OT_SELECT)) != 0 && !settings.ruby, let editor = session {
+                var a: i32 = 0
+                var b: i32 = 0
+                unsafe { platform.ot_selection(window, &a, &b) }
+                anchor = editor.edited_caret(ottotext.Caret(offset: Int(a), affinity: .downstream), range: text.ByteRange(start: Int(a), end: Int(a)), inserted: 0)
+                caret = editor.edited_caret(ottotext.Caret(offset: Int(b), affinity: .downstream), range: text.ByteRange(start: Int(b), end: Int(b)), inserted: 0)
+            }
+            var styles = core.freeze(core.buffer<ottotext.StyleSpan>(capacity: 0))
+            if let editor = session { styles = editor.styles() }
+            if (event & i32(platform.OT_STYLE)) != 0 {
+                var change = pressed_style(window)
+                // The marks come from a font, which the text itself may not need.
+                if !marks_loaded && change.on & Int(platform.OT_EMPHASIS_MASK) != 0 {
+                    marks_loaded = true
+                    let _ = find_fonts(&lookup, window, text.literal("•●◉▲﹅◦○◎△﹆"), language_name, &fonts, &selected_fonts)
+                }
+                let length = text.byte_count(source)
+                var cut = text.ByteRange(start: core.min(anchor.offset, caret.offset), end: core.max(anchor.offset, caret.offset))
+                if cut.start == cut.end {
+                    // Fitting all of the text into one character would only hide it.
+                    change.on &= ~Int(platform.OT_COMBINE)
+                    base = change.apply(base)
+                    cut = text.ByteRange(start: 0, end: length)
+                }
+                styles = core.freeze(restyled(styles.span(), length, base, cut, change))
+                rebuild = true
+            }
+            if rebuild, let image = extras.image {
+                let whole = restyled(styles.span(), text.byte_count(source), base, text.ByteRange(start: 0, end: 0), StyleChange())
+                styles = core.freeze(with_images(whole.span(), source, image, fresh))
+            }
+            if case .none = session { rebuild = true }
+            if rebuild {
+                switch make_session(source, selected_fonts.span(), w, h, mode, size, shaping, language,
+                    active_features, settings, preferred: preferred, ruby: .some(marked.ruby), styles: styles.span(), base: base,
+                    hyphenation: if settings.patterns > 0 { extras.hyphenation } else { .none }) {
+                    case .err(let error):
+                        io.eprint_line(error)
+                        preview_error(window, "Layout failed. Try a shorter sample or different font settings.")
+                        current = .none
+                        session = .none
+                    case .ok(let editor): session = .some(editor)
+                }
+            }
+            if let editor = session {
+                let p = editor.paragraph()
+                let look = window_look(window, false, scale)
+                var ink = ottotext.Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+                guard case .ok(let display) = draw_text(&cache, p, look, word_highlights(window, source), &ink,
+                    scaled(turn, scale), curve) else {
+                    preview_error(window, "Could not draw this text. Try a different font or a smaller size.")
+                    current = .none
+                    continue
+                }
+                let spot = placed(window, p, settings, w, h, curved)
+                left = spot.left
+                top = spot.top
+                scroll = spot.scroll
+                let horizontal = mode == .horizontal_tb
+                view_width = w
+                view_height = h
+                let shift = turned(spot, turn, ink, curved, scale, w, h)
+                let wide = Int(core.round(f64(w) * scale))
+                let high = Int(core.round(f64(h) * scale))
+                var metal = false
+                guard let rgba = frame(display, gpu, required, wide, high, Int(core.round(shift[0] * scale)),
+                    Int(core.round(shift[1] * scale)), &metal, look.ink) else {
+                    preview_error(window, "Could not render the preview. Try a smaller window or the CPU renderer.")
+                    current = .none
+                    continue
+                }
+                let view = rgba.span()
+                unsafe { platform.ot_show(window, &view[0], i32(wide), i32(high)) }
+                let x = ink.x / scale + shift[0]
+                let y = ink.y / scale + shift[1]
+                let across = x < 0 || x + ink.width / scale > f64(w)
+                let down = y < 0 || y + ink.height / scale > f64(h)
+                let scrolls = spot.limit > 0.0
+                show_summary(window, p, if (across && (horizontal || !scrolls)) || (down && (!horizontal || !scrolls)) { 1 }
+                    else if scrolls { 2 } else { 0 }, metal)
+                show_origins(window, p, left, top)
+                current = .some(p)
+            }
+        }
+        if (event & i32(platform.OT_EXPORT)) != 0 {
+            var message: StaticString = "There is no text to export."
+            if let p = current, let editor = session {
+                let shown = editor.source()
+                message = export_text(window, &cache, p, shown.view(), turn, curve)
+            }
+            let note = core.string_bytes(message)
+            unsafe { platform.ot_export_result(window, if note.count > 0 { &note[0] } else { nil }, i32(note.count)) }
+        }
+        if event != 0 {
+            if let p = current {
+                if (event & i32(platform.OT_CLICK | platform.OT_DRAG)) != 0 && !curved {
+                    var x = 0.0
+                    var y = 0.0
+                    unsafe {
+                        x = platform.ot_pointer_x(window)
+                        y = platform.ot_pointer_y(window)
+                    }
+                    caret = ottotext.hit_test(p, x: x - f64(left), y: y - f64(top))
+                    if (event & i32(platform.OT_CLICK)) != 0 {
+                        anchor = caret
+                    }
+                } else if (event & i32(platform.OT_LEFT | platform.OT_RIGHT | platform.OT_UP | platform.OT_DOWN)) != 0 {
+                    let move: ottotext.CaretMovement = if (event & i32(platform.OT_RIGHT)) != 0 { .right }
+                        else if (event & i32(platform.OT_LEFT)) != 0 { .left }
+                        else if (event & i32(platform.OT_DOWN)) != 0 { .down } else { .up }
+                    caret = ottotext.move_caret_visually(p, caret, movement: move)
+                    if (event & i32(platform.OT_EXTEND)) == 0 { anchor = caret }
+                }
+                let moved = platform.OT_CLICK | platform.OT_DRAG | platform.OT_LEFT | platform.OT_RIGHT | platform.OT_UP | platform.OT_DOWN
+                if (event & i32(moved)) != 0 && !settings.ruby {
+                    unsafe { platform.ot_set_selection(window, i32(core.min(anchor.offset, caret.offset)), i32(core.max(anchor.offset, caret.offset))) }
+                }
+                if (event & i32(platform.OT_SELECT | platform.OT_LEFT | platform.OT_RIGHT | platform.OT_UP | platform.OT_DOWN | platform.OT_DRAG)) != 0 && !curved {
+                    follow_caret(window, p, caret, left, top, scroll, view_width, view_height)
+                }
+                show_carets(window, p, anchor, caret, left, top)
+            }
+            if let editor = session {
+                let spans = editor.styles()
+                let style = style_at(spans.span(), base, anchor.offset, caret.offset)
+                unsafe { platform.ot_set_style(window, i32(style_flags(style)), packed(line_ink(style)), packed(mark_ink(style))) }
+            }
+            let context = update_context(window, current, anchor, caret, selected, language)
+            if context != shown_menu {
+                show_feature_menu(window, selected_fonts[selected], context)
+                shown_menu = context
+            }
+        }
+    }
+}
+// Full-HD cached redraw. Exclude atlas upload, shader compilation and CPU readback.
+// Each draw waits for command-buffer completion, so the time includes submission.
+func timed_draw(_ gpu: *mut platform.OTGPU, _ display: borrowing ottotext.DisplayList) -> Int
+    uses system.Clock {
+    if gpu == nil || !upload(gpu, display, ottotext.Ink()) {
+        return 1
+    }
+    let width: i32 = 1920
+    let height: i32 = 1080
+    let frames = 120
+    let warmup = 10
+    var times = core.buffer<Int>(capacity: frames)
+    for i in 0..<(frames + warmup) {
+        guard case .ok(let a) = system.Clock.monotonic() else {
+            return 1
+        }
+        unsafe {
+            if platform.ot_gpu_draw(gpu, width, height, i32(margin - i %
+                    4), i32(margin), nil) != 0 {
+                return 1
+            }
+        }
+        guard case .ok(let b) = system.Clock.monotonic() else {
+            return 1
+        }
+        if i >= warmup {
+            times.append(
+                (b.seconds - a.seconds) * 1_000_000_000 + b.nanoseconds - a.nanoseconds
+            )
+        }
+    }
+    var before = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(times.mutable_span(), &before)
+    let median = times[frames / 2]
+    let p95 = times[(frames * 95 + 99) / 100 - 1]
+    io.print_line(
+        "{\"frames\":\(frames),\"quads\":\(display.stamps.count()),\"width\":\(width),\"height\":\(height),\"median_ns\":\(median),\"p95_ns\":\(p95)}"
+    )
+    return 0
+}
+func main() -> Int {
+    let a = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: a) else {
+        return 1
+    }
+    var mode = ottotext.WritingMode.horizontal_tb
+    var typography = ottotext.typography_options()
+    var fonts = core.buffer<ottotext.FontFace>(capacity: 4)
+    var source = text.literal(initial_sample)
+    var output = text.literal("")
+    var shaping = ottotext.ShapingMode.cpu
+    var language = 0
+    var language_name = text.literal("")
+    var installed = false
+    var backend = Backend.auto
+    var justify = ottotext.Justification.none
+    var timed = false
+    var paint = ottotext.EffectOptions()
+    var words = ottotext.WordOptions()
+    var painted = false
+    var i = 1
+    while i < args.count() {
+        guard case .ok(let arg) = text.validate(args[i].span()) else {
+            return 2
+        }
+        i += 1
+        if ottotext.typography_flag(arg) {
+            guard i < args.count(), case .ok(let v) = text.validate(args[i].span()),
+                case .ok(_) = typography.set(arg, v) else { return 2 }
+            i += 1
+            continue
+        }
+        if ottotext.effect_flag(arg) || ottotext.word_flag(arg) {
+            guard i < args.count(), case .ok(let v) = text.validate(args[i].span()),
+                (if ottotext.effect_flag(arg) { paint.set(arg, v) } else { words.set(arg, v) }) else { return 2 }
+            i += 1
+            if !text.equal(arg, text.literal("--hinting")) { painted = true }
+            continue
+        }
+        if text.equal(arg, text.literal("--gpu-shaping")) {
+            shaping = .gpu
+            continue
+        }
+        if text.equal(arg, text.literal("--system-fonts")) {
+            installed = true
+            continue
+        }
+        if text.equal(arg, text.literal("--benchmark")) {
+            timed = true
+            continue
+        }
+        if text.equal(arg, text.literal("--lang")) || text.equal(arg, text.literal("--language")) ||
+            text.equal(arg, text.literal("--snapshot")) || text.equal(arg, text.literal("--writing-mode")) ||
+            text.equal(arg, text.literal("--text")) || text.equal(arg, text.literal("--justify")) ||
+            text.equal(arg, text.literal("--backend")) {
+            if i == args.count() {
+                return 2
+            }
+            guard case .ok(let value) = text.validate(args[i].span()) else {
+                return 2
+            }
+            i += 1
+            if text.equal(arg, text.literal("--justify")) {
+                guard let choice = ottotext.parse_justification(value) else { return 2 }
+                justify = choice
+            } else if text.equal(arg, text.literal("--writing-mode")) {
+                guard let choice = ottotext.parse_writing_mode(value) else { return 2 }
+                mode = choice
+            } else if text.equal(arg, text.literal("--snapshot")) {
+                output = value
+            } else if text.equal(arg, text.literal("--lang")) {
+                language = ottotext.language_tag(value)
+                language_name = value
+            } else if text.equal(arg, text.literal("--language")) {
+                guard case .ok(let tag) = ottotext.opentype_tag(value) else { return 2 }
+                language = tag
+            } else if text.equal(arg, text.literal("--text")) {
+                source = value
+            } else if text.equal(value, text.literal("cpu")) {
+                backend = .cpu
+            } else if text.equal(value, text.literal("metal")) {
+                backend = .metal
+            } else if !text.equal(value, text.literal("auto")) {
+                return 2
+            }
+        } else {
+            guard case .ok(let bytes) = io.read_file(
+                arg,
+                max_bytes: ottotext.max_font_bytes,
+                allocator: a
+            ) else {
+                return 1
+            }
+            guard case .ok(let face) = ottotext.load_face(consume bytes) else {
+                return 1
+            }
+            guard case .ok(let selected) = typography.select(face) else { io.eprint_line("Invalid font instance"); return 2 }
+            fonts.append(selected)
+        }
+    }
+    let features = typography.take_features()
+    if painted && text.byte_count(output) == 0 {
+        io.eprint_line("Colors and effects on the command line need --snapshot. In the window, use the Effects panel.")
+        return 2
+    }
+    if !words.valid() || paint.anchor != .origin || typography.pending_face() ||
+        (fonts.count() == 0 && !installed && (timed || text.byte_count(output) != 0)) {
+        io.eprint_line(
+            "usage: ottoinspect [FONT...] [--system-fonts] [--text TEXT] [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--justify none|arabic|full] [--lang BCP47 | --language OT_TAG] [--backend auto|cpu|metal] [--features TAG[START:END]=N] [--variations TAG=VALUE] [--instance N] [--gpu-shaping] [--snapshot FILE [effect and highlight options of otto render]]"
+        )
+        return 2
+    }
+    if installed || fonts.count() == 0 {
+        var lookup = system_fonts.fallback()
+        guard case .ok(_) = lookup.complete(source, fonts: &fonts, language: language_name), fonts.count() > 0 else {
+            io.eprint_line("No system fonts are available")
+            return 1
+        }
+    }
+    var gpu: *mut platform.OTGPU = nil
+    if backend != .cpu {
+        unsafe {
+            gpu = platform.ot_gpu_create()
+        }
+    }
+    if gpu == nil && backend == .metal {
+        io.eprint_line("Metal device or pipeline unavailable")
+        return 1
+    }
+    defer {
+        unsafe {
+            platform.ot_gpu_close(gpu)
+        }
+    }
+    let plain = core.buffer<ottotext.StyleSpan>(capacity: 0)
+    if timed {
+        guard case .ok(let session) = make_session(source, fonts.span(), 1920, 1080, mode, 18.0, shaping, language, features, ParagraphSettings(justify: justify), styles: plain.span(),
+        base: ottotext.StyleSpan(range: text.ByteRange(start: 0, end: 0))),
+            case .ok(var cache) = ottotext.renderer(),
+            case .ok(let display) = cache.display(session.paragraph()) else {
+            return 1
+        }
+        return timed_draw(gpu, display)
+    }
+    if text.byte_count(output) == 0 {
+        return inspect(fonts.span(), gpu, backend == .metal, source, mode, justify, shaping, language, features, language_name, paint.hinting)
+    }
+    let width = 1200
+    let height = 400
+    switch make_session(source, fonts.span(), width, height, mode, 72.0, shaping, language, features, ParagraphSettings(justify: justify), styles: plain.span(),
+        base: ottotext.StyleSpan(range: text.ByteRange(start: 0, end: 0))) {
+        case .err(let error):
+            io.eprint_line(error)
+            return 1
+        case .ok(let editor):
+            let p = editor.paragraph()
+            guard case .ok(var cache) = ottotext.renderer(hinting: paint.hinting) else {
+                return 1
+            }
+            let look = Look(ink: paint.ink, effects: paint.finished())
+            var bare = ottotext.Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+            guard case .ok(let display) = draw_text(&cache, p, look, words.highlights(source), &bare, paint.transform) else {
+                return 1
+            }
+            var metal = false
+            guard let rgba = frame(display, gpu, backend == .metal, width, height, paragraph_left(p, width), margin, &metal, look.ink) else {
+                return 1
+            }
+            guard case .ok(let png) = ottotext.encode_png(
+                rgba.span(),
+                width: width,
+                height: height
+            ) else {
+                return 1
+            }
+            guard case .ok(_) = io.write_file(output, png.span(), mode: .truncate, allocator: a) else {
+                return 1
+            }
+            return 0
+    }
+}

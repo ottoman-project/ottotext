@@ -1,0 +1,115 @@
+import core
+import text
+
+struct ScalarProps {
+    let bidi: Int
+    let script: Int
+    let line: Int
+    let flags: Int
+}
+func scalar_props(_ c: Int) -> ScalarProps {
+    let directory = core.static_bytes(#embed_bytes("assets/layout_index.bin"))
+    let pages = core.static_bytes(#embed_bytes("assets/layout_pages.bin"))
+    let p = (c >> 8) * 2
+    let page = Int(directory[p]) + 256 * Int(directory[p + 1])
+    let slot = page * 1024 + (c & 255) * 4
+    return ScalarProps(
+        bidi: Int(pages[slot]),
+        script: Int(pages[slot + 1]),
+        line: Int(pages[slot + 2]),
+        flags: Int(pages[slot + 3])
+    )
+}
+struct LineChar {
+    let code: Int = 0
+    let kind: Int = -1
+    let flags: Int = 0
+    let before_spaces: Int = -1
+    let before_numeric: Int = -1
+    let regional: Int = 0
+    let start: Int = 0
+    let raw_previous: Int = -1
+}
+func lb_info(_ rows: ReadSpan<LineChar>, _ at: Int) -> LineChar {
+    if at < 0 || at >= rows.count {
+        return LineChar()
+    }
+    return rows[at]
+}
+func mandatory(_ kind: Int) -> Bool {
+    return kind == lb_bk || kind == lb_cr || kind == lb_lf || kind == lb_nl
+}
+
+// Sorted original byte boundaries. The terminal boundary is present even in an empty paragraph.
+public func line_breaks(_ input: text.View) -> Result<core.Array<Int>, ShapeError> {
+    let alloc = core.system_allocator()
+    let length = text.byte_count(input)
+    var rows = allocate<LineChar>(text.scalar_count(input), alloc)?
+    var p = 0
+    var raw_previous = -1
+    while p < length {
+        let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+        let props = scalar_props(Int(c.value))
+        var kind = props.line
+        var flags = props.flags
+        var code = Int(c.value)
+        let index = rows.count()
+        let prev = lb_info(rows.span(), index - 1)
+        if kind == lb_cm || kind == lb_zwj {
+            if index > 0 && !mandatory(prev.kind) && prev.kind != lb_sp && prev.kind != lb_zw {
+                raw_previous = kind
+                p = c.next
+                continue
+            }
+            kind = lb_al
+            flags = 0
+            code = 0x41
+        }
+        let spaces = if kind == lb_sp { prev.before_spaces } else { index }
+        let numeric = if kind == lb_sy || kind == lb_is { prev.before_numeric } else { index }
+        let regionals = if kind == lb_ri { prev.regional + 1 } else { 0 }
+        append(
+            &rows,
+            LineChar(
+                code: code,
+                kind: kind,
+                flags: flags,
+                before_spaces: spaces,
+                before_numeric: numeric,
+                regional: regionals,
+                start: p,
+                raw_previous: raw_previous
+            )
+        )?
+        raw_previous = props.line
+        p = c.next
+    }
+    let words = word_breaks(input, alloc)?
+    var word = 0
+    var breaks = allocate<Int>(rows.count() + 1, alloc)?
+    for r in 1..<rows.count() {
+        let a = rows[r - 1]
+        let b = rows[r]
+        var yes = false
+        if a.kind == lb_cr && b.kind == lb_lf {
+            yes = false
+        } else if mandatory(a.kind) {
+            yes = true
+        } else if mandatory(b.kind) || b.kind == lb_sp || b.kind == lb_zw {
+            yes = false
+        } else if lb_info(rows.span(), a.before_spaces).kind == lb_zw {
+            yes = true
+        } else if b.raw_previous == lb_zwj {
+            yes = false
+        } else {
+            yes = line_opportunity(rows.span(), r)
+            while word < words.count() && words[word] < b.start { word += 1 }
+            if word < words.count() && words[word] == b.start { yes = true }
+        }
+        if yes {
+            append(&breaks, b.start)?
+        }
+    }
+    append(&breaks, length)?
+    return freeze(consume breaks)
+}

@@ -1,0 +1,142 @@
+import core
+
+struct VerticalMetrics {
+    let advance: Int
+    let x: Int
+    let y: Int
+}
+
+struct VerticalMetricRecord {
+    let advance: Int
+    let bearing: Int
+}
+
+extension FontFace {
+    func vertical_delta(_ glyph: Int, _ field: Int) -> Result<Int, ShapeError> {
+        if self.varied_ && self.has_table(tag("VVAR")), let coords = self.coords_ {
+            let table = self.table(tag("VVAR"))?
+            if table.u32(0)? != 0x10000 || !table.contains(0, 24) { return .err(failure(.invalid_font, 0)) }
+            let map = table.u32(field)?
+            if map != 0 || field == 8 {
+                let index = delta_index(table, map, glyph)?
+                return .ok(ot_round(store_delta(table, table.u32(4)?, index, coords.span())?))
+            }
+        }
+        return .ok(0)
+    }
+
+    func vorg(_ glyph: Int) -> Result<Int, ShapeError> {
+        let table = self.table(tag("VORG"))?
+        let count = table.u16(6)?
+        if table.u32(0)? != 0x10000 || !table.contains(8, count * 4) {
+            return .err(failure(.invalid_font, 0))
+        }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if table.u16(8 + mid * 4)? < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < count && table.u16(8 + lo * 4)? == glyph {
+            return table.i16(10 + lo * 4)
+        }
+        return table.i16(4)
+    }
+
+    func horizontal_line_height() -> Result<Int, ShapeError> {
+        let hhea = self.table(tag("hhea"))?
+        var asc = hhea.i16(4)?
+        var desc = hhea.i16(6)?
+        if self.has_table(tag("OS/2")) {
+            let os = self.table(tag("OS/2"))?
+            if os.contains(62, 10) && (os.u16(62)? & 128) != 0 {
+                asc = os.i16(68)?
+                desc = os.i16(70)?
+            }
+        }
+        return .ok(asc + self.line_delta(tag("hasc"))? - desc - self.line_delta(tag("hdsc"))?)
+    }
+
+    func vertical_metric_record(_ glyph: Int) -> Result<VerticalMetricRecord, ShapeError> {
+        let n = self.table(tag("vhea"))?.u16(34)?
+        let v = self.table(tag("vmtx"))?
+        if n < 1 || n > self.glyph_count() || !v.contains(0, n * 4 + (self.glyph_count() - n) * 2) {
+            return .err(failure(.invalid_font, 34))
+        }
+        let bearing = if glyph < n { glyph * 4 + 2 } else { n * 4 + (glyph - n) * 2 }
+        return .ok(VerticalMetricRecord(advance: v.u16(core.min(glyph, n - 1) * 4)?, bearing: v.i16(bearing)?))
+    }
+
+    func glyph_header(_ glyph: Int) -> Result<Reader, ShapeError> from self {
+        let loca = self.table(tag("loca"))?
+        let format = self.table(tag("head"))?.i16(50)?
+        if format != 0 && format != 1 { return .err(failure(.invalid_font, 50)) }
+        let a = glyph_location(loca, glyph, format == 1)?
+        let b = glyph_location(loca, glyph + 1, format == 1)?
+        return self.table(tag("glyf"))?.slice(a, b - a)
+    }
+
+    func vertical_metrics(_ glyph: Int) -> Result<VerticalMetrics, ShapeError> {
+        let x = self.advance(glyph)? / 2
+        let has_metrics = self.has_table(tag("vhea")) && self.has_table(tag("vmtx"))
+        let has_vorg = self.has_table(tag("VORG"))
+        let glyf = self.has_table(tag("glyf"))
+        let synthesize_origin = !has_vorg && (!has_metrics || !glyf)
+        let height = if !has_metrics || synthesize_origin { self.horizontal_line_height()? } else { 0 }
+        var record = VerticalMetricRecord(advance: height, bearing: 0)
+        if has_metrics { record = self.vertical_metric_record(glyph)? }
+        var advance = record.advance + (if has_metrics { self.vertical_delta(glyph, 8)? } else { 0 })
+        var low = 0
+        var high = 0
+        var origin = 0
+        let vary_points = self.varied_ && self.has_table(tag("gvar"))
+        if glyf && (!has_vorg || (vary_points && has_metrics && !self.has_table(tag("VVAR")))) {
+            let header = self.glyph_header(glyph)?
+            let empty = header.data.count == 0
+            if !empty {
+                high = header.i16(8)?
+                low = header.i16(4)?
+            }
+            origin = high + record.bearing
+            if vary_points || (has_metrics && !empty && header.i16(0)? < 0) {
+                var points = allocate<TTPoint>(32, core.system_allocator())?
+                var budget = max_outline_elements
+                let phantom = tt_points(self, glyph, &points, 0, &budget)?
+                if has_metrics && phantom.metric_component >= 0 {
+                    record = self.vertical_metric_record(phantom.metric_component)?
+                    let inherited = self.glyph_header(phantom.metric_component)?
+                    origin = record.bearing + (if inherited.data.count == 0 { 0 } else { inherited.i16(8)? })
+                }
+                if vary_points && has_metrics && !self.has_table(tag("VVAR")) {
+                    advance = record.advance + phantom.vertical_advance
+                }
+                origin += phantom.vertical_origin
+                if synthesize_origin && points.count() != 0 {
+                    low = ot_round(points[0].xy[1])
+                    high = low
+                    for pt in points.span() {
+                        low = core.min(low, ot_round(pt.xy[1]))
+                        high = core.max(high, ot_round(pt.xy[1]))
+                    }
+                }
+            }
+        } else if synthesize_origin {
+            var path = Outline(edges: allocate<Edge>(32, core.system_allocator())?, tolerance: 0.25)
+            cff_outline(self, glyph, &path)?
+            if path.edges.count() > 0 {
+                low = ot_round(path.edges[0].a[1])
+                high = low
+                for edge in path.edges.span() {
+                    low = core.min(low, ot_round(core.min(edge.a[1], edge.b[1])))
+                    high = core.max(high, ot_round(core.max(edge.a[1], edge.b[1])))
+                }
+            }
+        }
+        if has_vorg {
+            origin = self.vorg(glyph)? + self.vertical_delta(glyph, 20)?
+        } else if synthesize_origin {
+            origin = high + ((height - high + low) >> 1)
+        }
+        return .ok(VerticalMetrics(advance: advance, x: x, y: origin))
+    }
+}

@@ -1,0 +1,356 @@
+import core
+import text
+
+// Paint for part of a laid-out paragraph. Highlights never change shaping or layout.
+public struct Highlight {
+    public var range: text.ByteRange
+    // The color of the part already reached. None keeps the text's own color.
+    public var ink: Ink? = .none
+    // How much of the range is reached, from 0 to 1 in reading order.
+    public var sweep: f64 = 1.0
+    // Leave out the part not reached yet, together with its outline and shadow.
+    public var hide_rest: Bool = false
+}
+public enum HighlightMode: core.Equatable {
+    case fill
+    case word
+    case reveal
+}
+public func parse_highlight_mode(_ name: text.View) -> HighlightMode? {
+    if text.equal(name, text.literal("fill")) { return .some(.fill) }
+    if text.equal(name, text.literal("word")) { return .some(.word) }
+    if text.equal(name, text.literal("reveal")) { return .some(.reveal) }
+    return .none
+}
+
+// Words without their surrounding spaces. Thai words come from the dictionary, and Chinese
+// and Japanese characters stand alone with their punctuation.
+public func word_ranges(_ input: text.View) -> Result<core.Array<text.ByteRange>, ShapeError> {
+    let breaks = line_breaks(input)?
+    var out = allocate<text.ByteRange>(breaks.count(), core.system_allocator())?
+    var start = -1
+    var end = 0
+    var kind = -1
+    var n = 0
+    var p = 0
+    while p < text.byte_count(input) {
+        let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+        let props = scalar_props(Int(c.value))
+        let blank = props.bidi == bidi_ws || props.bidi == bidi_b || props.bidi == bidi_s || props.line == lb_zw
+        while n < breaks.count() && breaks[n] < p { n += 1 }
+        // Lines can break after a hyphen or slash, but the word continues.
+        let joined = kind == lb_hy || kind == lb_hh || kind == lb_ba || kind == lb_sy || kind == lb_b2
+        if start >= 0 && (blank || (breaks[n] == p && !joined)) {
+            append(&out, text.ByteRange(start: start, end: end))?
+            start = -1
+        }
+        if !blank {
+            if start < 0 { start = p }
+            end = c.next
+            if props.line != lb_cm && props.line != lb_zwj { kind = props.line }
+        } else { kind = -1 }
+        p = c.next
+    }
+    if start >= 0 { append(&out, text.ByteRange(start: start, end: end))? }
+    return freeze(consume out)
+}
+
+// Highlights for a moment in a sequence of words. Progress counts words, so 2.5 is halfway through the third.
+public func highlight_words(_ words: ReadSpan<text.ByteRange>, progress: f64, mode: HighlightMode = .fill, ink: Ink? = .none)
+    -> Result<core.Array<Highlight>, ShapeError> {
+    if !(progress >= 0.0 && progress <= f64(max_text_bytes)) { return .err(failure(.limit, 0)) }
+    var out = allocate<Highlight>(2, core.system_allocator())?
+    if words.count == 0 { return freeze(consume out) }
+    let at = core.min(words.count, Int(core.floor(progress)))
+    let part = progress - f64(at)
+    if mode == .fill {
+        let start = if at < words.count { words[at].start } else { words[at - 1].end }
+        if words[0].start < start { append(&out, Highlight(range: text.ByteRange(start: words[0].start, end: start), ink: ink))? }
+    }
+    if at < words.count {
+        let sweep = if mode == .word { 1.0 } else { part }
+        append(&out, Highlight(range: words[at], ink: ink, sweep: sweep, hide_rest: mode == .reveal))?
+        let end = words[words.count - 1].end
+        if mode == .reveal && words[at].end < end {
+            append(&out, Highlight(range: text.ByteRange(start: words[at].end, end: end), sweep: 0.0, hide_rest: true))?
+        }
+    }
+    return freeze(consume out)
+}
+
+struct PaintStep {
+    let at: f64
+    let index: Int
+    let reached: Bool
+}
+struct StepPaint {
+    let ink: Ink?
+    let visible: Bool
+}
+
+struct HighlightBrush {
+    let list: core.Array<Highlight>
+    let ink: Ink
+    var sums: core.Buffer<f64>
+    var bases: core.Buffer<Int>
+    var goals: core.Buffer<f64>
+    var axis_x: f64 = 1.0
+    var axis_y: f64 = 0.0
+    var shift: f64 = 0.0
+    var steps: core.Buffer<PaintStep>
+    var cursor: Int = 0
+    var first: Int = 0
+    var last: Int = 0
+    var near: Int = 0
+    var split: Bool = false
+
+    mutating func aim(_ transform: Transform, _ across: Bool) {
+        let det = transform.xx * transform.yy - transform.xy * transform.yx
+        // A flattened transform draws nothing, so any axis will do.
+        self.axis_x = if det == 0.0 { 1.0 } else if across { transform.yy / det } else { -transform.yx / det }
+        self.axis_y = if det == 0.0 { 0.0 } else if across { -transform.xy / det } else { transform.xx / det }
+        self.shift = -(transform.tx * self.axis_x + transform.ty * self.axis_y)
+    }
+    func find(_ at: Int) -> Int {
+        var lo = 0
+        var hi = self.list.count()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.list[mid].range.end <= at { lo = mid + 1 } else { hi = mid }
+        }
+        return if lo < self.list.count() && self.list[lo].range.start <= at { lo } else { -1 }
+    }
+    func reached(_ index: Int, _ at: Int) -> f64 {
+        let h = self.list[index]
+        if self.bases[index] < 0 { return if h.sweep >= 1.0 { 1.0 } else { 0.0 } }
+        let i = self.bases[index] + at - h.range.start
+        let before = self.sums[i]
+        let width = self.sums[i + 1] - before
+        if width <= 0.0 { return if self.goals[index] >= before { 1.0 } else { 0.0 } }
+        return core.min(1.0, core.max(0.0, (self.goals[index] - before) / width))
+    }
+    func paint(_ step: PaintStep, _ own: Ink?, _ fixed: Bool) -> StepPaint {
+        if step.index < 0 { return StepPaint(ink: own, visible: true) }
+        let h = self.list[step.index]
+        if !step.reached { return StepPaint(ink: own, visible: !h.hide_rest) }
+        if !fixed, let ink = h.ink { return StepPaint(ink: .some(ink), visible: true) }
+        return StepPaint(ink: own, visible: true)
+    }
+    func resolved(_ paint: StepPaint) -> Ink {
+        if let ink = paint.ink { return ink }
+        return self.ink
+    }
+    mutating func step(_ at: f64, _ index: Int, _ reached: Bool) -> Result<(), ShapeError> {
+        let n = self.steps.count()
+        if n > 0 && self.steps[n - 1].index == index && self.steps[n - 1].reached == reached { return .ok(()) }
+        return append(&self.steps, PaintStep(at: at, index: index, reached: reached))
+    }
+    // Runs and cells share one visual order, so each run owns the next contiguous cells inside it.
+    mutating func begin(_ p: borrowing Paragraph, _ run: borrowing VisualRun) -> Result<(), ShapeError> {
+        if self.list.count() == 0 { return .ok(()) }
+        self.steps.clear()
+        if let base = run.ruby {
+            // The line's own runs come first, so the annotated cells lie just before the cursor. A reading sweeps with them.
+            self.last = self.cursor
+            while self.last > 0 && (p.cells[self.last - 1].start < base.start || p.cells[self.last - 1].start >= base.end) { self.last -= 1 }
+            self.first = self.last
+            while self.first > 0 && p.cells[self.first - 1].start >= base.start && p.cells[self.first - 1].start < base.end { self.first -= 1 }
+            self.near = self.first
+            return self.cluster(p, base.start, base.end)
+        }
+        if run.generated() {
+            // A hyphen or ellipsis changes together with the grapheme before it.
+            let index = self.find(run.paint_at)
+            return self.step(0.0, index, index < 0 || self.reached(index, run.paint_at) >= 1.0)
+        }
+        while self.cursor < p.cells.count() && !(p.cells[self.cursor].start >= run.source.start &&
+            p.cells[self.cursor].end <= run.source.end) { self.cursor += 1 }
+        self.first = self.cursor
+        while self.cursor < p.cells.count() && p.cells[self.cursor].start >= run.source.start &&
+            p.cells[self.cursor].end <= run.source.end { self.cursor += 1 }
+        self.last = self.cursor
+        self.near = self.first
+        return .ok(())
+    }
+    mutating func cluster(_ p: borrowing Paragraph, _ start: Int, _ end: Int) -> Result<(), ShapeError> {
+        if self.list.count() == 0 { return .ok(()) }
+        self.steps.clear()
+        var lo = self.near
+        while lo < self.last && (p.cells[lo].start < start || p.cells[lo].start >= end) { lo += 1 }
+        if lo == self.last {
+            lo = self.first
+            while lo < self.last && (p.cells[lo].start < start || p.cells[lo].start >= end) { lo += 1 }
+        }
+        if lo == self.last { return self.step(0.0, -1, true) }
+        self.near = lo
+        var hi = lo + 1
+        while hi < self.last && p.cells[hi].start >= start && p.cells[hi].start < end { hi += 1 }
+        // A glyph can reach past its cluster. Follow the sweep through its whole range on this line.
+        let left = self.find(p.cells[lo].start)
+        let right = self.find(p.cells[hi - 1].start)
+        if left >= 0 && self.bases[left] >= 0 {
+            while lo > self.first && self.find(p.cells[lo - 1].start) == left { lo -= 1 }
+        }
+        if right >= 0 && self.bases[right] >= 0 {
+            while hi < self.last && self.find(p.cells[hi].start) == right { hi += 1 }
+        }
+        for k in lo..<hi {
+            let c = p.cells[k]
+            let index = self.find(c.start)
+            let part = if index < 0 { 1.0 } else { self.reached(index, c.start) }
+            if part <= 0.0 || part >= 1.0 { self.step(c.left, index, part >= 1.0)?; continue }
+            self.step(c.left, index, !c.rtl)?
+            let edge = if c.rtl { c.right - (c.right - c.left) * part } else { c.left + (c.right - c.left) * part }
+            self.step(edge, index, c.rtl)?
+        }
+        return .ok(())
+    }
+    // Fixed colors, as in emoji, can be hidden but not recolored. A negative key means the mask is not cached.
+    func add(_ out: inout DisplayBuilder, _ mask: borrowing GlyphMask, _ x: Int, _ y: Int, _ cached: Int, _ face: Int,
+        _ own: Ink?, _ fixed: Bool) -> Result<(), ShapeError> {
+        let key = if cached < 0 { out.unique_key() } else { cached }
+        if self.list.count() == 0 || mask.width == 0 || mask.height == 0 { return out.add(mask, x, y, key, face, own) }
+        let slope = core.sqrt(self.axis_x * self.axis_x + self.axis_y * self.axis_y)
+        let px = f64(x + mask.left)
+        let py = f64(y + mask.top)
+        let near = px * self.axis_x + py * self.axis_y + self.shift
+        let across = f64(mask.width) * self.axis_x
+        let down = f64(mask.height) * self.axis_y
+        let low = near + core.min(0.0, across) + core.min(0.0, down) - slope
+        let high = near + core.max(0.0, across) + core.max(0.0, down) + slope
+        var a = 0
+        while a + 1 < self.steps.count() && self.steps[a + 1].at <= low { a += 1 }
+        var b = a + 1
+        while b < self.steps.count() && self.steps[b].at < high { b += 1 }
+        var hidden = false
+        var shown: StepPaint? = .none
+        var recolored = false
+        var opacity = 0
+        var even = true
+        for i in a..<b {
+            let paint = self.paint(self.steps[i], own, fixed)
+            if !paint.visible { hidden = true; continue }
+            let ink = self.resolved(paint)
+            if let prior = shown {
+                if self.resolved(prior) != ink { recolored = true }
+                if Int(ink.alpha) != opacity { even = false }
+            } else { shown = .some(paint); opacity = Int(ink.alpha) }
+        }
+        guard let paint = shown else {
+            // An empty mask keeps the bounds, so anchored text stays put while it appears.
+            return out.add(GlyphMask(left: mask.left, top: mask.top, width: mask.width, height: mask.height,
+                coverage: freeze(blank_mask(mask.width, mask.height)?)?), x, y, out.unique_key(), face, own)
+        }
+        if !hidden && !recolored { return out.add(mask, x, y, key, face, paint.ink) }
+        if recolored && (self.split || !even) {
+            // One image has a single opacity, and cannot take a gradient. Split at whole pixels instead, which leaves no seam.
+            for i in a..<b {
+                let part = self.paint(self.steps[i], own, fixed)
+                if !part.visible { continue }
+                out.add(self.blend(mask, x, y, a, b, i, own, fixed, false)?, x, y, out.unique_key(), face, part.ink)?
+            }
+            return .ok(())
+        }
+        let ink: Ink? = if recolored { .some(Ink(alpha: u8(opacity))) } else { paint.ink }
+        return out.add(self.blend(mask, x, y, a, b, -1, own, fixed, recolored)?, x, y, out.unique_key(), face, ink)
+    }
+    func blend(_ mask: borrowing GlyphMask, _ x: Int, _ y: Int, _ a: Int, _ b: Int, _ only: Int, _ own: Ink?, _ fixed: Bool,
+        _ recolored: Bool) -> Result<GlyphMask, ShapeError> {
+        var coverage = blank_mask(mask.width, mask.height)?
+        var imaged = recolored
+        if let _ = mask.color { imaged = true }
+        var pixels = blank_mask(if imaged { mask.width * 4 } else { 0 }, if imaged { mask.height } else { 0 })?
+        let slope = core.sqrt(self.axis_x * self.axis_x + self.axis_y * self.axis_y)
+        for j in 0..<mask.height {
+            for i in 0..<mask.width {
+                let at = j * mask.width + i
+                let cover = f64(mask.coverage[at])
+                if cover == 0.0 { continue }
+                let c = (f64(x + mask.left + i) + 0.5) * self.axis_x + (f64(y + mask.top + j) + 0.5) * self.axis_y + self.shift
+                var red = 0.0
+                var green = 0.0
+                var blue = 0.0
+                var visible = 0.0
+                for n in a..<b {
+                    var weight = 1.0
+                    if only >= 0 { weight = if n == only { 1.0 } else { 0.0 } }
+                    if n > a {
+                        var over = core.min(1.0, core.max(0.0, (c - self.steps[n].at) / slope + 0.5))
+                        if only >= 0 { over = if c >= self.steps[n].at { 1.0 } else { 0.0 } }
+                        red *= 1.0 - over
+                        green *= 1.0 - over
+                        blue *= 1.0 - over
+                        visible *= 1.0 - over
+                        weight *= over
+                    }
+                    let paint = self.paint(self.steps[n], own, fixed)
+                    if !paint.visible { continue }
+                    visible += weight
+                    if recolored {
+                        let ink = self.resolved(paint)
+                        red += weight * f64(ink.red)
+                        green += weight * f64(ink.green)
+                        blue += weight * f64(ink.blue)
+                    }
+                }
+                coverage[at] = u8(Int(cover * visible + 0.5))
+                if let source = mask.color {
+                    for channel in 0..<4 { pixels[at * 4 + channel] = u8(Int(f64(source[at * 4 + channel]) * visible + 0.5)) }
+                } else if recolored {
+                    pixels[at * 4] = u8(Int(cover * red / 255.0 + 0.5))
+                    pixels[at * 4 + 1] = u8(Int(cover * green / 255.0 + 0.5))
+                    pixels[at * 4 + 2] = u8(Int(cover * blue / 255.0 + 0.5))
+                    pixels[at * 4 + 3] = coverage[at]
+                }
+            }
+        }
+        var color: core.Array<u8>? = .none
+        if imaged { color = .some(freeze(consume pixels)?) }
+        return .ok(GlyphMask(left: mask.left, top: mask.top, width: mask.width, height: mask.height,
+            coverage: freeze(consume coverage)?, color: color))
+    }
+}
+
+func highlight_brush(_ p: borrowing Paragraph, _ highlights: core.Array<Highlight>?, _ ink: Ink, _ transform: Transform)
+    -> Result<HighlightBrush, ShapeError> {
+    let alloc = core.system_allocator()
+    var list = allocate<Highlight>(0, alloc)?
+    var bases = allocate<Int>(0, alloc)?
+    var goals = allocate<f64>(0, alloc)?
+    var sums = allocate<f64>(0, alloc)?
+    if let entries = highlights {
+        var end = 0
+        for h in entries.span() {
+            if h.range.start < end || h.range.end < h.range.start || h.range.end > max_text_bytes {
+                return .err(failure(.unsupported_run, h.range.start))
+            }
+            if !(h.sweep >= 0.0 && h.sweep <= 1.0) { return .err(failure(.limit, h.range.start)) }
+            end = h.range.end
+            if h.range.start == end { continue }
+            append(&list, h)?
+            append(&goals, 0.0)?
+            if h.sweep == 0.0 || h.sweep == 1.0 { append(&bases, -1)?; continue }
+            append(&bases, sums.count())?
+            for _ in h.range.start..<(end + 1) { append(&sums, 0.0)? }
+        }
+    }
+    var brush = HighlightBrush(list: freeze(consume list)?, ink: ink, sums: consume sums, bases: consume bases,
+        goals: consume goals, steps: allocate<PaintStep>(4, alloc)?)
+    brush.aim(transform, p.writing_mode == .horizontal_tb)
+    if brush.sums.count() == 0 { return .ok(consume brush) }
+    for cell in p.cells.span() {
+        let index = brush.find(cell.start)
+        if index >= 0 && brush.bases[index] >= 0 {
+            brush.sums[brush.bases[index] + cell.start - brush.list[index].range.start + 1] += cell.right - cell.left
+        }
+    }
+    for index in 0..<brush.list.count() {
+        let base = brush.bases[index]
+        if base < 0 { continue }
+        let h = brush.list[index]
+        let count = h.range.end - h.range.start
+        for i in 0..<count { brush.sums[base + i + 1] += brush.sums[base + i] }
+        brush.goals[index] = brush.sums[base + count] * h.sweep
+    }
+    return .ok(consume brush)
+}

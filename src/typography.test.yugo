@@ -1,0 +1,173 @@
+import core
+import test
+import text
+
+func variable_latin_face() -> FontFace {
+    let bytes = core.static_bytes(
+        #embed_bytes("../tests/fonts/source-sans/SourceSans3VF-Upright.otf")
+    )
+    let data = test.expect_some(
+        core.try_copy_span_to_buffer(bytes, allocator: core.system_allocator())
+    )
+    return test.expect_ok(load_face(consume data))
+}
+
+@test
+func instance_masks_and_workers_retain_selected_settings() {
+    let face = variable_latin_face()
+    let settings = test.expect_ok(parse_variations(text.literal("wght=800")))
+    let heavy = test.expect_ok(face.instance(settings.span()))
+    assert(test.expect_ok(heavy.axis_value(0)) == 800.0)
+    assert(
+        test.expect_ok(face.axis_value(0)) == test.expect_ok(face.axis(0)).default_value
+    )
+    let fonts = [face, heavy]
+    let styles = [StyleSpan(range: text.ByteRange(start: 1, end: 2), preferred_face: 1)]
+    let p = test.expect_ok(
+        layout_paragraph(
+            text.literal("aa"),
+            fonts: core.read_span(fonts),
+            styles: core.read_span(styles),
+            width: 300.0,
+            size: 54.0
+        )
+    )
+    test.expect_equal(p.runs.count(), 2)
+    var cache = test.expect_ok(renderer())
+    let display = test.expect_ok(cache.display(p))
+    assert(display.stamps[0].face_index != display.stamps[1].face_index)
+    let _ = test.expect_ok(cache.display(p))
+    test.expect_equal(cache.hits, 2)
+    assert(heavy.coordinate(0) != face.coordinate(0))
+    let features = test.expect_ok(parse_features(text.literal("smcp[1:2]=1")))
+    let options = ShapeOptions(shaping: .gpu, script: .latin, direction: .ltr)
+    let plan = test.expect_ok(
+        prepare_shape(heavy, options: options, features: .some(features))
+    )
+    var worker = test.expect_ok(shape_worker(plan))
+    let two = text.literal("aa")
+    let direct = test.expect_ok(
+        shape_run(heavy, two, options: options, features: .some(features))
+    )
+    let prepared = test.expect_ok(shape_prepared(plan, two))
+    let ranges = [text.ByteRange(start: 0, end: 2), text.ByteRange(start: 2, end: 4)]
+    let batch = test.expect_ok(
+        worker.shape_batch(text.literal("aaaa"), ranges: core.read_span(ranges))
+    )
+    assert(direct.glyphs[0].id != direct.glyphs[1].id)
+    for run in [prepared, batch[0], batch[1]] {
+        test.expect_equal(run.backend, ShapingBackend.cpu)
+        test.expect_equal(run.glyphs[0], direct.glyphs[0])
+        test.expect_equal(run.glyphs[1], direct.glyphs[1])
+    }
+}
+
+@test
+func axis_mapping_applies_cross_axis_deltas_simultaneously() {
+    // Two identity segment maps. At full weight (axis 1) the store shifts
+    // axis 0 by +0.25 and axis 1 by -0.125 in normalized coordinates.
+    var bytes = core.buffer<u8>(capacity: 80)
+    for word in [
+        2,
+        0,
+        0,
+        2,
+        3,
+        49152,
+        49152,
+        0,
+        0,
+        16384,
+        16384,
+        3,
+        49152,
+        49152,
+        0,
+        0,
+        16384,
+        16384,
+        0,
+        0,
+        0,
+        44,
+        1,
+        0,
+        12,
+        1,
+        0,
+        28,
+        2,
+        1,
+        0,
+        0,
+        0,
+        0,
+        16384,
+        16384,
+        2,
+        1,
+        1,
+        0,
+        4096,
+        63488
+    ] {
+        bytes.append(u8(word >> 8))
+        bytes.append(u8(word & 255))
+    }
+    let reader = Reader(data: bytes.span(), memo: nil)
+    var coords = core.buffer_from([0, 16384])
+    let precise = [0.0, 16384.0]
+    let _ = test.expect_ok(map_axes(reader, core.read_span(precise), &coords))
+    test.expect_equal(coords[0], 4096)
+    test.expect_equal(coords[1], 14336)
+}
+
+@test
+func ranged_kerning_reuses_worker_without_leaking_between_runs() {
+    let face = variable_latin_face()
+    let features = test.expect_ok(parse_features(text.literal("kern[1:2]=0")))
+    let options = ShapeOptions(script: .latin, direction: .ltr)
+    let plan = test.expect_ok(
+        prepare_shape(face, options: options, features: .some(features))
+    )
+    var worker = test.expect_ok(shape_worker(plan))
+    for input in ["AV AV", "VAVAV", "AV AV"] {
+        let source = text.literal(input)
+        let shaped = test.expect_ok(worker.shape(source))
+        let expected = test.expect_ok(
+            shape_run(face, source, options: options, features: .some(features))
+        )
+        for i in 0..<expected.glyphs.count() {
+            test.expect_equal(shaped.glyphs[i], expected.glyphs[i])
+        }
+    }
+}
+
+func named_face(_ platform: u8, _ encoding: u8, _ name: ReadSpan<u8>) -> FontFace {
+    var data = core.buffer<u8>(capacity: 4096)
+    for byte in core.static_bytes(synthetic_font_data()) { data.append(byte) }
+    let at = data.count()
+    let bytes = [u8(0), 0, 0, 1, 0, 18, 0, platform, 0, encoding, 0, 0, 0, 4, 0, u8(name.count), 0, 0]
+    for byte in core.read_span(bytes) { data.append(byte) }
+    for byte in name { data.append(byte) }
+    // Put it in place of the glyph offsets, which are not read here.
+    for i in 0..<Int(data[5]) {
+        let p = 12 + 16 * i
+        if data[p] != 108 || data[p + 1] != 111 { continue }
+        let entry = [u8(110), 97, 109, 101, 0, 0, 0, 0, 0, 0, u8(at >> 8), u8(at & 255), 0, 0, 0, u8(18 + name.count)]
+        for j in 0..<16 { data[p + j] = entry[j] }
+    }
+    return test.expect_ok(load_font(consume data))
+}
+@test
+func font_names_in_symbol_and_mac_encodings() {
+    let wide = [u8(0), 65, 0, 98]
+    let symbol = test.expect_ok(named_face(3, 0, core.read_span(wide)).name_bytes(4))
+    assert(core.bytes_equal(symbol.span(), core.read_span(wide)))
+    // Mac Roman becomes UTF-16. Letters outside ASCII become question marks.
+    let narrow = [u8(65), 98, 138]
+    let mac = test.expect_ok(named_face(1, 0, core.read_span(narrow)).name_bytes(4))
+    let expected = [u8(0), 65, 0, 98, 0, 63]
+    assert(core.bytes_equal(mac.span(), core.read_span(expected)))
+    test.expect_equal(test.expect_ok(named_face(1, 1, core.read_span(narrow)).name_bytes(4)).count(), 0)
+}

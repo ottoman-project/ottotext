@@ -1,0 +1,429 @@
+import core
+
+public enum CubicStep {
+    case move(f64, f64)
+    case line(f64, f64)
+    case curve(f64, f64, f64, f64, f64, f64)
+}
+public struct CubicGlyph {
+    public let glyph: Int
+    public let advance: Int
+    public let steps: core.Array<CubicStep>
+}
+struct CffParts {
+    let names: CffIndex
+    let top: CffIndex
+    let strings: CffIndex
+    let globals: CffIndex
+    let chars: CffIndex
+    let dict: CffDict
+    let charset: Int
+    let encoding: Int
+    let cid: Bool
+}
+func cff_parts(_ r: Reader) -> Result<CffParts, ShapeError> {
+    if read_byte(r, 0)? != 1 { return .err(failure(.invalid_font, 0)) }
+    let names = cff_index(r, read_byte(r, 2)?)?
+    let top = cff_index(r, names.end)?
+    let strings = cff_index(r, top.end)?
+    let globals = cff_index(r, strings.end)?
+    let item = cff_item(r, top, 0)?
+    let dict = cff_dictionary(item)?
+    var charset = 0
+    var encoding = 0
+    var cid = false
+    for e in dict_entries(item)?.span() {
+        if e.op == 15 { charset = Int(e.value) }
+        if e.op == 16 { encoding = Int(e.value) }
+        if e.op == 0x0c1e { cid = true }
+    }
+    return .ok(CffParts(names: names, top: top, strings: strings, globals: globals, chars: cff_index(r, dict.charstrings)?, dict: dict, charset: charset, encoding: encoding, cid: cid))
+}
+struct DictEntry {
+    let op: Int
+    let start: Int
+    let operand: Int
+    let value: f64
+    let op_at: Int
+    let end: Int
+}
+func dict_entries(_ r: Reader) -> Result<core.Buffer<DictEntry>, ShapeError> {
+    var out = allocate<DictEntry>(16, core.system_allocator())?
+    var p = 0
+    var start = 0
+    var operand = 0
+    var value = 0.0
+    while p < r.data.count {
+        let at = p
+        let b = read_byte(r, p)?
+        p += 1
+        if b == 30 { operand = at; value = dict_real(r, &p)?; continue }
+        if b >= 28 { operand = at; value = f64(cff_integer(r, &p, b)?); continue }
+        var op = b
+        if b == 12 { op = 0x0c00 + read_byte(r, p)?; p += 1 }
+        append(&out, DictEntry(op: op, start: start, operand: operand, value: value, op_at: at, end: p))?
+        start = p
+        value = 0.0
+    }
+    return .ok(consume out)
+}
+// Decimal digits, two in each byte.
+func dict_real(_ r: Reader, _ p: inout Int) -> Result<f64, ShapeError> {
+    var digits = 0.0
+    var scale = 0
+    var exponent = 0
+    var sign = 1.0
+    // 0 whole digits, 1 after the point, 2 positive exponent, 3 negative exponent.
+    var part = 0
+    while true {
+        let pair = read_byte(r, p)?
+        p += 1
+        for n in [pair >> 4, pair & 15] {
+            if n == 15 {
+                var power = (if part == 3 { -exponent } else { exponent }) - scale
+                var value = digits * sign
+                while power > 0 { value *= 10.0; power -= 1 }
+                var divisor = 1.0
+                while power < 0 { divisor *= 10.0; power += 1 }
+                return .ok(value / divisor)
+            }
+            if n == 14 { sign = -1.0 } else if n == 10 { part = 1 } else if n == 11 { part = 2 } else if n == 12 { part = 3 }
+            else if n < 10 {
+                if part >= 2 { exponent = core.min(400, exponent * 10 + n) } else if digits < 1.0e17 {
+                    digits = digits * 10.0 + f64(n)
+                    if part == 1 { scale += 1 }
+                } else if part == 0 { scale -= 1 }
+            }
+        }
+    }
+}
+func dict_number(_ out: inout TableWriter, _ value: Int) { out.byte(29); out.word(value) }
+
+// A glyph program without hints. Positions keep fractions of up to 16 bits.
+func cubic_program(_ g: borrowing CubicGlyph, _ usual: f64, _ nominal: f64) -> Result<core.Array<u8>, ShapeError> {
+    var out = table_writer()?
+    var at = (0, 0)
+    var good = true
+    // Arguments wait in the output until their operator. The stack holds 48.
+    var waiting = 0
+    var op = 0
+    if f64(g.advance) != usual { program_number(&out, fixed(f64(g.advance) - nominal), &good) }
+    for step in g.steps.span() {
+        switch step {
+            case .move(let x, let y):
+                if waiting > 0 { out.byte(op); waiting = 0 }
+                program_point(&out, &at, x, y, &good)
+                out.byte(21)
+            case .line(let x, let y):
+                if waiting > 0 && (op != 5 || waiting + 2 > type2_stack_size) { out.byte(op); waiting = 0 }
+                op = 5
+                program_point(&out, &at, x, y, &good)
+                waiting += 2
+            case .curve(let a, let b, let c, let d, let x, let y):
+                if waiting > 0 && (op != 8 || waiting + 6 > type2_stack_size) { out.byte(op); waiting = 0 }
+                op = 8
+                program_point(&out, &at, a, b, &good)
+                program_point(&out, &at, c, d, &good)
+                program_point(&out, &at, x, y, &good)
+                waiting += 6
+        }
+    }
+    if waiting > 0 { out.byte(op) }
+    out.byte(14)
+    if !good || out.count() > 65535 { return .err(failure(.limit, g.glyph)) }
+    return out.finish()
+}
+func fixed(_ v: f64) -> Int { return if v > -40000.0 && v < 40000.0 { ot_round(v * 65536.0) } else { 1 << 40 } }
+func program_point(_ out: inout TableWriter, _ at: inout (Int, Int), _ x: f64, _ y: f64, _ good: inout Bool) {
+    let next = (fixed(x), fixed(y))
+    program_number(&out, next.0 - at.0, &good)
+    program_number(&out, next.1 - at.1, &good)
+    at = next
+}
+func program_number(_ out: inout TableWriter, _ value: Int, _ good: inout Bool) {
+    if value < -(32768 << 16) || value >= 32768 << 16 { good = false; return }
+    if value & 0xFFFF != 0 { out.byte(255); out.word(value); return }
+    let n = value >> 16
+    if n >= -107 && n <= 107 { out.byte(n + 139) }
+    else if n >= 108 && n <= 1131 { out.byte(247 + ((n - 108) >> 8)); out.byte(n - 108) }
+    else if n >= -1131 && n <= -108 { out.byte(251 + ((-n - 108) >> 8)); out.byte(-n - 108) }
+    else { out.byte(28); out.half(n) }
+}
+func index_header(_ out: inout TableWriter, _ lengths: ReadSpan<Int>) {
+    out.half(lengths.count)
+    if lengths.count == 0 { return }
+    var total = 1
+    for n in lengths { total += n }
+    let size = if total < 0x100 { 1 } else if total < 0x10000 { 2 } else if total < 0x1000000 { 3 } else { 4 }
+    out.byte(size)
+    var at = 1
+    for i in 0...lengths.count {
+        for k in 0..<size { out.byte(at >> (8 * (size - 1 - k))) }
+        if i < lengths.count { at += lengths[i] }
+    }
+}
+func index_of(_ out: inout TableWriter, _ items: ReadSpan<core.Array<u8>>) -> Result<(), ShapeError> {
+    var lengths = allocate<Int>(items.count, core.system_allocator())?
+    for item in items { append(&lengths, item.count())? }
+    index_header(&out, lengths.span())
+    for item in items { out.bytes(item.span()) }
+    return .ok(())
+}
+
+// Numbers for glyph names. Those that every CFF font knows are not stored.
+struct NameNumbers {
+    var known: core.HashMap<core.Array<u8>, Int>
+    var added: core.Buffer<core.Array<u8>>
+    let first: Int
+    mutating func number(_ name: core.Array<u8>) -> Result<Int, ShapeError> {
+        if let n = self.known.get(name) { return .ok(n.pointee) }
+        let n = self.first + self.added.count()
+        if n > 64999 { return .err(failure(.limit, n)) }
+        append(&self.added, name)?
+        _ = self.known.insert(name, n)
+        return .ok(n)
+    }
+}
+func name_numbers(_ strings: Int) -> Result<NameNumbers, ShapeError> {
+    var known = core.hash_map<core.Array<u8>, Int>(capacity: 1024)
+    let standard = standard_names(cff_names)?
+    for i in 0..<standard.count() { _ = known.insert(standard[i], i) }
+    return .ok(NameNumbers(known: consume known, added: allocate<core.Array<u8>>(0, core.system_allocator())?, first: cff_name_count + strings))
+}
+struct CutRange {
+    let from: Int
+    let end: Int
+}
+struct Relocation {
+    let cuts: core.Array<CutRange>
+    let floor: Int
+    let shift: Int
+    func place(_ offset: Int) -> Result<Int, ShapeError> {
+        if offset < self.floor { return .err(failure(.unsupported_font, offset)) }
+        var out = offset + self.shift
+        for c in self.cuts.span() {
+            if offset >= c.end { out -= c.end - c.from } else if offset >= c.from { return .err(failure(.unsupported_font, offset)) }
+        }
+        return .ok(out)
+    }
+}
+// A dictionary with new offsets. A missing entry of `offsets` leaves the old one.
+func moved_dict(_ r: Reader, _ offsets: ReadSpan<(Int, Int)>) -> Result<core.Array<u8>, ShapeError> {
+    var out = table_writer()?
+    var charset = false
+    for e in dict_entries(r)?.span() {
+        var value = -1
+        for o in offsets { if o.0 == e.op { value = o.1 } }
+        if e.op == 15 { charset = true }
+        if value < 0 { out.bytes(r.data[e.start..<e.end]); continue }
+        out.bytes(r.data[e.start..<e.operand])
+        dict_number(&out, value)
+        out.bytes(r.data[e.op_at..<e.end])
+    }
+    // Leaving the charset out means the standard one.
+    if !charset { for o in offsets { if o.0 == 15 { dict_number(&out, o.1); out.byte(15) } } }
+    return out.finish()
+}
+struct PrivateWidths {
+    var usual: f64 = 0.0
+    var nominal: f64 = 0.0
+}
+func private_widths(_ r: Reader, _ dict: CffDict) -> Result<PrivateWidths, ShapeError> {
+    var out = PrivateWidths()
+    for e in dict_entries(r.slice(dict.private_offset, dict.private_size)?)?.span() {
+        if e.op == 20 { out.usual = e.value }
+        if e.op == 21 { out.nominal = e.value }
+    }
+    return .ok(out)
+}
+public func edited_cff(_ face: borrowing FontFace, _ edits: ReadSpan<CubicGlyph>, count: Int, names: core.Array<core.Array<u8>>? = .none) -> Result<core.Array<u8>, ShapeError> {
+    let r = face.table(tag("CFF "))?
+    let parts = cff_parts(r)?
+    let old = parts.chars.count
+    if count < old || count > 65535 || (parts.cid && (count > old || core.is_some(names))) { return .err(failure(.unsupported_font, count)) }
+    if count > old && core.is_none(names) { return .err(failure(.limit, count)) }
+    var dicts = allocate<CffDict>(1, core.system_allocator())?
+    var fds = CffIndex(count: 0, size: 0, offsets: 0, data: 0, end: 0)
+    if parts.cid {
+        fds = cff_index(r, parts.dict.fdarray)?
+        for i in 0..<fds.count { append(&dicts, cff_dictionary(cff_item(r, fds, i)?)?)? }
+    } else { append(&dicts, parts.dict)? }
+    var widths = allocate<PrivateWidths>(dicts.count(), core.system_allocator())?
+    for d in dicts.span() { append(&widths, private_widths(r, d)?)? }
+
+    var programs = allocate<core.Array<u8>>(edits.count, core.system_allocator())?
+    var lengths = allocate<Int>(count, core.system_allocator())?
+    var next = 0
+    for i in 0..<count {
+        if next < edits.count && edits[next].glyph == i {
+            let w = if parts.cid { widths[font_dict_index(r, parts.dict.fdselect, i)?] } else { widths[0] }
+            append(&programs, cubic_program(edits[next], w.usual, w.nominal)?)?
+            append(&lengths, programs[next].count())?
+            next += 1
+        } else if i < old { append(&lengths, cff_item(r, parts.chars, i)?.data.count)? } else { return .err(failure(.limit, i)) }
+    }
+    if next != edits.count { return .err(failure(.limit, next)) }
+
+    var strings = table_writer()?
+    var charset = table_writer()?
+    if let list = names {
+        if list.count() != count { return .err(failure(.limit, list.count())) }
+        var numbers = name_numbers(parts.strings.count)?
+        for i in 0..<parts.strings.count { _ = numbers.known.insert(freeze_copy(cff_item(r, parts.strings, i)?.data)?, cff_name_count + i) }
+        charset.byte(0)
+        for i in 1..<count { charset.half(numbers.number(list[i])?) }
+        var all = allocate<core.Array<u8>>(parts.strings.count, core.system_allocator())?
+        for i in 0..<parts.strings.count { append(&all, freeze_copy(cff_item(r, parts.strings, i)?.data)?)? }
+        for s in numbers.added.span() { append(&all, s)? }
+        index_of(&strings, all.span())?
+    } else { strings.bytes(r.slice(parts.top.end, parts.strings.end - parts.top.end)?.data) }
+
+    // Leave out what is replaced, unless a private dictionary would lose its distance to its subroutines.
+    var cuts = allocate<CutRange>(3, core.system_allocator())?
+    append(&cuts, CutRange(from: parts.dict.charstrings, end: parts.chars.end))?
+    if parts.cid { append(&cuts, CutRange(from: parts.dict.fdarray, end: fds.end))? }
+    if core.is_some(names) && parts.charset > 2 {
+        append(&cuts, CutRange(from: parts.charset, end: charset_end(r, parts.charset, old)?))?
+    }
+    var moves = Relocation(cuts: freeze(consume cuts)?, floor: parts.globals.end, shift: 0)
+    var keep = false
+    for d in dicts.span() {
+        guard case .ok(let a) = moves.place(d.private_offset) else { keep = true; break }
+        if d.subrs == 0 { continue }
+        guard case .ok(let b) = moves.place(d.private_offset + d.subrs), b - a == d.subrs else { keep = true; break }
+    }
+    for i in 0..<moves.cuts.count() { for k in 0..<i { if moves.cuts[i].from < moves.cuts[k].end && moves.cuts[k].from < moves.cuts[i].end { keep = true } } }
+    if keep { moves = Relocation(cuts: freeze(allocate<CutRange>(0, core.system_allocator())?)?, floor: parts.globals.end, shift: 0) }
+
+    // Offsets always take five bytes, so the size of the dictionary is known before their values.
+    let item = cff_item(r, parts.top, 0)?
+    let string_bytes = strings.finish()?
+    var out = table_writer()?
+    var places = [(0, -1), (15, -1), (16, -1), (17, 0), (0x0c24, -1), (0x0c25, -1), (18, -1)]
+    if core.is_some(names) || parts.charset > 2 { places[1].1 = 0 }
+    if parts.encoding > 1 { places[2].1 = 0 }
+    if parts.cid { places[4].1 = 0; places[5].1 = 0 } else { places[6].1 = 0 }
+    for pass in 0..<2 {
+        let top = [moved_dict(item, core.read_span(places))?]
+        out = table_writer()?
+        out.bytes(r.data[0..<parts.names.end])
+        index_of(&out, core.read_span(top))?
+        out.bytes(string_bytes.span())
+        out.bytes(r.data[parts.strings.end..<parts.globals.end])
+        if pass == 1 { break }
+        moves = Relocation(cuts: moves.cuts, floor: moves.floor, shift: out.count() - parts.globals.end)
+        var at = out.count() + r.data.count - parts.globals.end
+        for c in moves.cuts.span() { at -= c.end - c.from }
+        if core.is_some(names) { places[1].1 = at; at += charset.count() } else if parts.charset > 2 { places[1].1 = moves.place(parts.charset)? }
+        if parts.encoding > 1 { places[2].1 = moves.place(parts.encoding)? }
+        if parts.cid {
+            places[5].1 = moves.place(parts.dict.fdselect)?
+            places[4].1 = at
+            at += font_dicts(r, fds, moves)?.count()
+        } else { places[6].1 = moves.place(parts.dict.private_offset)? }
+        places[3].1 = at
+    }
+    var from = parts.globals.end
+    while from < r.data.count {
+        var end = r.data.count
+        var skip = -1
+        for c in moves.cuts.span() {
+            if from >= c.from && from < c.end { skip = c.end }
+            if c.from > from { end = core.min(end, c.from) }
+        }
+        if skip >= 0 { from = skip; continue }
+        out.bytes(r.data[from..<end])
+        from = end
+    }
+    if core.is_some(names) { out.bytes(charset.finish()?.span()) }
+    if parts.cid { out.bytes(font_dicts(r, fds, moves)?.span()) }
+    index_header(&out, lengths.span())
+    next = 0
+    for i in 0..<count {
+        if next < edits.count && edits[next].glyph == i { out.bytes(programs[next].span()); next += 1 } else { out.bytes(cff_item(r, parts.chars, i)?.data) }
+    }
+    return out.finish()
+}
+func charset_end(_ r: Reader, _ offset: Int, _ count: Int) -> Result<Int, ShapeError> {
+    let format = read_byte(r, offset)?
+    if format == 0 { return .ok(offset + 1 + 2 * (count - 1)) }
+    var p = offset + 1
+    var seen = 1
+    while seen < count {
+        seen += 1 + (if format == 1 { read_byte(r, p + 2)? } else { r.u16(p + 2)? })
+        p += if format == 1 { 3 } else { 4 }
+    }
+    return .ok(p)
+}
+func font_dicts(_ r: Reader, _ fds: CffIndex, _ moves: borrowing Relocation) -> Result<core.Array<u8>, ShapeError> {
+    var list = allocate<core.Array<u8>>(fds.count, core.system_allocator())?
+    for i in 0..<fds.count {
+        let item = cff_item(r, fds, i)?
+        let place = [(18, moves.place(cff_dictionary(item)?.private_offset)?)]
+        append(&list, moved_dict(item, core.read_span(place))?)?
+    }
+    var out = table_writer()?
+    index_of(&out, list.span())?
+    return out.finish()
+}
+
+public struct CffNames {
+    public let postscript: core.Array<u8>
+    public let full: core.Array<u8>
+    public let family: core.Array<u8>
+}
+public func new_cff(_ glyphs: ReadSpan<CubicGlyph>, names: ReadSpan<core.Array<u8>>, font: CffNames, units: Int, box: InkBounds) -> Result<core.Array<u8>, ShapeError> {
+    if glyphs.count == 0 || glyphs.count > 65535 || names.count != glyphs.count { return .err(failure(.limit, glyphs.count)) }
+    var numbers = name_numbers(0)?
+    let full = numbers.number(font.full)?
+    let family = numbers.number(font.family)?
+    var charset = table_writer()?
+    charset.byte(0)
+    for i in 1..<names.count { charset.half(numbers.number(names[i])?) }
+    var programs = allocate<core.Array<u8>>(glyphs.count, core.system_allocator())?
+    for g in glyphs { append(&programs, cubic_program(g, 0.0, 0.0)?)? }
+    var places = (0, 0, 0)
+    var out = table_writer()?
+    for pass in 0..<2 {
+        out = table_writer()?
+        for b in [1, 0, 4, 4] { out.byte(b) }
+        let title = [font.postscript]
+        index_of(&out, core.read_span(title))?
+        var top = table_writer()?
+        dict_number(&top, full); top.byte(2)
+        dict_number(&top, family); top.byte(3)
+        for v in [box.left, box.bottom, box.right, box.top] { dict_number(&top, v) }
+        top.byte(5)
+        if units != 1000 {
+            for k in 0..<6 { if k == 0 || k == 3 { dict_fraction(&top, units) } else { top.byte(139) } }
+            top.byte(12); top.byte(7)
+        }
+        dict_number(&top, places.0); top.byte(15)
+        dict_number(&top, places.1); top.byte(17)
+        // No private values: every glyph states its width.
+        dict_number(&top, 0); dict_number(&top, places.2); top.byte(18)
+        let list = [top.finish()?]
+        index_of(&out, core.read_span(list))?
+        index_of(&out, numbers.added.span())?
+        out.half(0)
+        if pass == 1 { break }
+        places = (out.count(), out.count() + charset.count(), out.count())
+    }
+    out.bytes(charset.finish()?.span())
+    index_of(&out, programs.span())?
+    return out.finish()
+}
+func dict_fraction(_ out: inout TableWriter, _ units: Int) {
+    out.byte(30)
+    // The point comes first, and 15 ends the number.
+    var pair = 10
+    var rest = 1
+    for _ in 0..<16 {
+        rest *= 10
+        let digit = rest / units
+        rest %= units
+        if pair >= 0 { out.byte((pair << 4) | digit); pair = -1 } else { pair = digit }
+        if rest == 0 { break }
+    }
+    out.byte(if pair >= 0 { (pair << 4) | 15 } else { 255 })
+}

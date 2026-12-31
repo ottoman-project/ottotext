@@ -1,0 +1,92 @@
+import core
+import test
+import text
+
+func one_cue(_ file: StaticString) -> Cue {
+    let made = test.expect_ok(parse_subtitles(text.literal(file)))
+    assert(made.cues.count() == 1)
+    return made.cues[0]
+}
+func expect_source(_ file: StaticString, _ expected: StaticString) {
+    assert(text.equal(one_cue(file).source.view(), text.literal(expected)))
+}
+@test
+func srt_times_text_and_styles() {
+    let cue = one_cue("\u{feff}7\r\n01:02:03,045 --> 01:02:04.5\r\n  a <i>b <b>c</i> d</b> \r\n<u></u>\r\n")
+    assert(cue.start == 3723045 && cue.end == 3724500)
+    assert(text.equal(cue.source.view(), text.literal("a b c d\n")))
+    assert(cue.styles.count() == 3)
+    assert(cue.styles[0].range.start == 2 && cue.styles[0].range.end == 4 && cue.styles[0].italic && !cue.styles[0].bold)
+    assert(cue.styles[1].range.end == 5 && cue.styles[1].italic && cue.styles[1].bold)
+    assert(cue.styles[2].range.end == 7 && !cue.styles[2].italic && cue.styles[2].bold)
+    let font = one_cue("00:01 --> 00:02\n<font face=\"X\" color=\"#fc0\">x</font>")
+    assert(test.expect_some(font.styles[0].ink) == Ink(red: 255, green: 204, blue: 0))
+    assert(one_cue("00:01 --> 00:02\n{\\i1}{\\an7}x").place.pad == 7)
+}
+@test
+func markup_that_is_only_text_stays() {
+    expect_source("00:01 --> 00:02\n1 < 2 > 0 & <x> {y}", "1 < 2 > 0 & <x> {y}")
+    expect_source("00:01 --> 00:02\na --> b\n\n42", "a --> b\n\n42")
+    expect_source("WEBVTT\n\n00:01.000 --> 00:02.000\n&lt;b&gt; &#65;&#x1F600; &nope; <v Ann>x</v>", "<b> A😀 &nope; x")
+}
+@test
+func vtt_blocks_and_settings() {
+    let cue = one_cue("WEBVTT x\n\nNOTE\n00:01.000 --> 00:02.000\nno\n\nid\n00:01.000 --> 00:02.000 line:-2,end position:20%,center size:50% align:right vertical:lr\nyes\n\nend")
+    assert(text.equal(cue.source.view(), text.literal("yes")))
+    assert(cue.place.chosen && test.expect_some(cue.place.line) == -2.0 && !cue.place.percent && cue.place.line_part == 1.0)
+    assert(test.expect_some(cue.place.position) == 20.0 && test.expect_some(cue.place.position_part) == 0.5)
+    assert(cue.place.size == 50.0 && cue.place.align == .right && cue.place.writing_mode == .vertical_lr)
+    assert(one_cue("WEBVTT\n\n00:01.000 --> 00:02.000 \u{1} align:left\nx").place.align == .left)
+    assert(one_cue("WEBVTT\n\n00:01.000 --> 00:02.000 align:end\nשלום").place.align == .left)
+}
+@test
+func vtt_word_times_choose_highlights() {
+    let cue = one_cue("WEBVTT\n\n00:01.000 --> 00:05.000\none <00:02.000>two <00:03.000>three")
+    assert(cue.marks.count() == 2 && cue.marks[1].at == 3000 && cue.marks[1].offset == 8)
+    let first = test.expect_some(test.expect_ok(cue.highlights(1000, mode: .word)))
+    assert(first.count() == 1 && first[0].range.start == 0 && first[0].range.end == 4)
+    let last = test.expect_some(test.expect_ok(cue.highlights(3500, mode: .word)))
+    assert(last[0].range.start == 8 && last[0].range.end == 13)
+    let late = one_cue("WEBVTT\n\n00:01.000 --> 00:05.000\n<00:02.000>one <00:03.000>two")
+    assert(test.expect_some(test.expect_ok(late.highlights(1000, mode: .word))).count() == 0)
+    assert(test.expect_some(test.expect_ok(late.highlights(1000, mode: .reveal)))[0].hide_rest)
+}
+@test
+func ruby_and_split_characters() {
+    let cue = one_cue("WEBVTT\n\n00:01.000 --> 00:02.000\n<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>e<b>\u{301}x</b>")
+    assert(text.equal(cue.source.view(), text.literal("漢字e\u{301}x")))
+    assert(cue.ruby.count() == 2 && cue.ruby[1].range.start == 3 && cue.ruby[1].range.end == 6)
+    assert(cue.styles.count() == 1 && cue.styles[0].range.start == 6)
+}
+@test
+func bad_captions_are_counted_and_times_split() {
+    let made = test.expect_ok(parse_subtitles(text.literal(
+        "3\n00:04,000 --> 00:06,000\nc\n\n1\n00:01,000 --> 00:03,000\na\n\n2\n00:02,000 --> 00:03,500\nb\n\n4\n00:09,000 --> 00:08,000\nback\n\n5\n0:99,0 --> x\nbad\n\n6\n00:07,000 --> 00:08,000\n\n")))
+    assert(made.skipped == 2 && made.cues.count() == 3 && made.cues[0].start == 1000)
+    let times = test.expect_ok(made.times())
+    assert(times.count() == 4 && times[1].start == 2000 && times[1].end == 3000 && times[3].start == 4000)
+    assert(test.expect_ok(made.active(2500)).count() == 2 && test.expect_ok(made.active(3500)).count() == 0)
+    assert(test.expect_ok(parse_subtitles(text.literal(""))).cues.count() == 0)
+}
+@test
+func compact_data_unpacks() {
+    var data = core.buffer<u8>(capacity: 70000)
+    var seed = 7
+    for i in 0..<70000 {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff
+        data.append(if i % 5000 < 300 { u8((seed >> 16) & 255) } else { u8(i / 9000) })
+    }
+    var a = 1
+    var b = 0
+    for v in data.span() { a = (a + Int(v)) % adler_modulus; b = (b + a) % adler_modulus }
+    var stream = core.buffer<u8>(capacity: 16)
+    stream.append(0x78)
+    stream.append(0x01)
+    var packed = test.expect_ok(deflate(data.span(), into: consume stream))
+    test.expect_ok(network_word(&packed, (u32(b) << 16) | u32(a)))
+    assert(packed.count() < 9000)
+    var out = core.buffer<u8>(capacity: 70000)
+    assert(core.try_resize_buffer<u8>(&out, count: 70000, fill: 0))
+    test.expect_ok(inflate_zlib(Reader(data: packed.span(), memo: nil), out.mutable_span()))
+    for i in 0..<70000 { assert(out[i] == data[i]) }
+}

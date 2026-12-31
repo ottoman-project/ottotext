@@ -1,0 +1,69 @@
+import core
+import test
+import text
+
+@test
+func woff_round_trip_owns_the_original_sfnt() {
+    // Wrap the synthetic font with all tables stored verbatim. Its sfnt
+    // already has contiguous, padded tables, so only the directory changes.
+    let font = synthetic_font_data()
+    let source = Reader(data: core.static_bytes(font), memo: nil)
+    let count = test.expect_ok(source.u16(4))
+    let shift = 44 + 20 * count - (12 + 16 * count)
+    var bytes = core.buffer_zeroed<u8>(count: source.data.count + shift)
+    sfnt_word(bytes.mutable_span(), 0, tag("wOFF"))
+    sfnt_word(bytes.mutable_span(), 4, 0x10000)
+    sfnt_word(bytes.mutable_span(), 8, source.data.count + shift)
+    sfnt_word(bytes.mutable_span(), 12, count << 16)
+    sfnt_word(bytes.mutable_span(), 16, source.data.count)
+    for i in 0..<count {
+        let p = 12 + i * 16
+        let q = 44 + i * 20
+        let length = test.expect_ok(source.u32(p + 12))
+        sfnt_word(bytes.mutable_span(), q, test.expect_ok(source.u32(p)))
+        sfnt_word(bytes.mutable_span(), q + 4, test.expect_ok(source.u32(p + 8)) + shift)
+        sfnt_word(bytes.mutable_span(), q + 8, length)
+        sfnt_word(bytes.mutable_span(), q + 12, length)
+        sfnt_word(bytes.mutable_span(), q + 16, test.expect_ok(source.u32(p + 4)))
+    }
+    for i in (12 + count * 16)..<source.data.count {
+        bytes[i + shift] = source.data[i]
+    }
+    let face = test.expect_ok(load_font(consume bytes))
+    assert(core.bytes_equal(face.bytes(), source.data))
+    let run = test.expect_ok(shape_run(face, text.literal("ب")))
+    test.expect_equal(run.glyphs[0].id, 6)
+}
+
+@test
+func woff_zlib_stored_and_overlapping_matches() {
+    let stored = b"\x78\x01\x01\x03\x00\xfc\xffabc\x02\x4d\x01\x27"
+    let fixed = b"\x78\x9c\x4b\x4c\x4a\x4e\xc4\x8d\x00\xb2\x0c\x0b\x7d"
+    var short: [u8; 3] = [0; 3]
+    var full: [u8; 30] = [0; 30]
+    test.expect_ok(inflate_zlib(Reader(data: core.static_bytes(stored), memo: nil), core.write_span(&short)))
+    let compressed = Reader(data: core.static_bytes(fixed), memo: nil)
+    test.expect_ok(inflate_zlib(compressed, core.write_span(&full)))
+    assert(core.bytes_equal(core.read_span(short), core.string_bytes("abc")))
+    for i in 0..<30 {
+        test.expect_equal(full[i], short[i % 3])
+    }
+    test.expect_equal(test.expect_err(inflate_zlib(compressed, core.write_span(&short))).kind,
+        ErrorKind.invalid_font)
+    for n in 0..<compressed.data.count {
+        let prefix = test.expect_ok(compressed.slice(0, n))
+        test.expect_equal(test.expect_err(inflate_zlib(prefix, core.write_span(&full))).kind,
+            ErrorKind.invalid_font)
+    }
+}
+
+@test
+func woff_zlib_dynamic_codes() {
+    // zlib.compress(b"A" * 4096) uses a dynamic tree and a one-byte distance.
+    let stream = b"\x78\x9c\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\x6c\xef\x5f\xca\x1e\x0e\x28\x00\x00\x00\xe0\xdd\x00\xff\xad\x10\x3d"
+    var out = core.buffer_zeroed<u8>(count: 4096)
+    test.expect_ok(inflate_zlib(Reader(data: core.static_bytes(stream), memo: nil), out.mutable_span()))
+    for value in out.span() {
+        assert(value == 65)
+    }
+}

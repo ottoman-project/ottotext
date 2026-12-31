@@ -1,0 +1,282 @@
+import core
+import text
+
+// Preserve source ranges so edits can leave unknown XML elements byte-for-byte intact.
+struct Piece: core.Equatable {
+    let first: Int = 0
+    let end: Int = 0
+}
+struct XmlAttribute {
+    let name: Piece
+    let value: Piece
+}
+struct XmlNode {
+    let name: Piece
+    let parent: Int
+    let first_attribute: Int
+    let attribute_count: Int
+    var outer: Piece
+    var inner: Piece
+    var child: Int = -1
+    var last: Int = -1
+    var next: Int = -1
+}
+struct Xml {
+    let bytes: core.Array<u8>
+    let nodes: core.Array<XmlNode>
+    let attributes: core.Array<XmlAttribute>
+
+    func named(_ node: Int, _ name: StaticString) -> Bool { return piece_is(self.bytes.span(), self.nodes[node].name, name) }
+    func child(_ node: Int, _ name: StaticString) -> Int {
+        var at = self.nodes[node].child
+        while at >= 0 {
+            if self.named(at, name) { return at }
+            at = self.nodes[at].next
+        }
+        return -1
+    }
+    func attribute(_ node: Int, _ name: StaticString) -> Result<text.String?, Problem> {
+        let n = self.nodes[node]
+        for i in n.first_attribute..<(n.first_attribute + n.attribute_count) {
+            if piece_is(self.bytes.span(), self.attributes[i].name, name) {
+                return .ok(.some(self.decode(self.attributes[i].value)?))
+            }
+        }
+        return .ok(.none)
+    }
+    func number(_ node: Int, _ name: StaticString) -> Result<f64?, Problem> {
+        guard let value = self.attribute(node, name)? else { return .ok(.none) }
+        guard let n = finite(value.view()) else { return .err(self.fail(self.nodes[node].outer.first, "This number cannot be read")) }
+        return .ok(.some(n))
+    }
+    func text_of(_ node: Int) -> Result<text.String, Problem> {
+        if self.nodes[node].child >= 0 { return .err(self.fail(self.nodes[node].outer.first, "Text was expected here")) }
+        return self.decode(self.nodes[node].inner)
+    }
+    func fail(_ at: Int, _ detail: StaticString) -> Problem { return xml_problem(self.bytes.span(), at, detail) }
+    func raw(_ piece: Piece) -> text.String {
+        let bytes = self.bytes.span()
+        // The whole file was checked, and pieces start and end at markup.
+        guard case .ok(let view) = text.validate(bytes[piece.first..<piece.end]) else { core.panic("Broken text piece") }
+        return own(view)
+    }
+    func decode(_ piece: Piece) -> Result<text.String, Problem> {
+        let d = self.bytes.span()
+        var out = core.buffer<u8>(capacity: piece.end - piece.first)
+        var p = piece.first
+        while p < piece.end {
+            if starts(d, p, "<!--") { p = find(d, p + 4, "-->") + 3; continue }
+            if starts(d, p, "<![CDATA[") {
+                let end = find(d, p + 9, "]]>")
+                for i in (p + 9)..<end { out.append(d[i]) }
+                p = end + 3
+                continue
+            }
+            if starts(d, p, "<?") { p = find(d, p + 2, "?>") + 2; continue }
+            if d[p] == b'&' {
+                var end = p + 1
+                while end < piece.end && end < p + 12 && d[end] != b';' { end += 1 }
+                guard end < piece.end, d[end] == b';', let scalar = entity(d[(p + 1)..<end]) else {
+                    return .err(self.fail(p, "This character reference is not known"))
+                }
+                put_scalar(&out, scalar)
+                p = end + 1
+                continue
+            }
+            out.append(d[p])
+            p += 1
+        }
+        guard case .ok(let view) = text.validate(out.span()) else { return .err(self.fail(piece.first, "This text is not UTF-8")) }
+        return .ok(own(view))
+    }
+}
+func put_scalar(_ out: inout core.Buffer<u8>, _ scalar: Char) {
+    var one = make_text()
+    if case .err(_) = one.append_scalar(scalar) { core.panic("Out of memory") }
+    for b in text.bytes(one.view()) { out.append(b) }
+}
+func entity(_ name: ReadSpan<u8>) -> Char? {
+    if starts(name, 0, "lt") && name.count == 2 { return .some('<') }
+    if starts(name, 0, "gt") && name.count == 2 { return .some('>') }
+    if starts(name, 0, "amp") && name.count == 3 { return .some('&') }
+    if starts(name, 0, "quot") && name.count == 4 { return .some('"') }
+    if starts(name, 0, "apos") && name.count == 4 { return .some('\'') }
+    if name.count < 2 || name[0] != b'#' { return .none }
+    let hex = name[1] == b'x'
+    guard let code = whole_number(name[(if hex { 2 } else { 1 })...], if hex { 16 } else { 10 }), code > 0 else { return .none }
+    return core.char_from_u32(u32(code))
+}
+// Digits only, up to U+10FFFF.
+func whole_number(_ digits: ReadSpan<u8>, _ base: Int) -> Int? {
+    if digits.count == 0 { return .none }
+    var value = 0
+    for b in digits {
+        var n = 99
+        if b >= b'0' && b <= b'9' { n = Int(b) - 48 }
+        else if b >= b'a' && b <= b'f' { n = Int(b) - 87 }
+        else if b >= b'A' && b <= b'F' { n = Int(b) - 55 }
+        if n >= base { return .none }
+        value = value * base + n
+        if value > 0x10FFFF { return .none }
+    }
+    return .some(value)
+}
+// A number in a font source. Coordinates beyond this size cannot be meant.
+const max_coordinate: f64 = 1.0e9
+func finite(_ value: text.View) -> f64? {
+    let b = text.bytes(value)
+    var first = 0
+    var end = b.count
+    while first < end && b[first] <= 32 { first += 1 }
+    while end > first && b[end - 1] <= 32 { end -= 1 }
+    if first < end && b[first] == b'+' { first += 1 }
+    guard let n = core.parse_float64(b[first..<end]), core.abs(n) <= max_coordinate else { return .none }
+    return .some(n)
+}
+func starts(_ d: ReadSpan<u8>, _ at: Int, _ wanted: StaticString) -> Bool {
+    let other = core.string_bytes(wanted)
+    if at < 0 || at > d.count - other.count { return false }
+    for i in 0..<other.count { if d[at + i] != other[i] { return false } }
+    return true
+}
+func piece_is(_ d: ReadSpan<u8>, _ p: Piece, _ wanted: StaticString) -> Bool {
+    return p.end - p.first == core.string_bytes(wanted).count && starts(d, p.first, wanted)
+}
+// Where the text begins, or the end of the data.
+func find(_ d: ReadSpan<u8>, _ from: Int, _ wanted: StaticString) -> Int {
+    var p = from
+    while p < d.count { if starts(d, p, wanted) { return p }; p += 1 }
+    return d.count
+}
+func xml_problem(_ d: ReadSpan<u8>, _ at: Int, _ detail: StaticString) -> Problem {
+    var line = 1
+    for i in 0..<core.min(at, d.count) { if d[i] == 10 { line += 1 } }
+    return Problem(kind: .malformed, detail: detail, line: line)
+}
+func blank(_ b: u8) -> Bool { return b == 32 || b == 9 || b == 10 || b == 13 }
+func name_byte(_ b: u8) -> Bool {
+    return b > 32 && b != b'<' && b != b'>' && b != b'/' && b != b'=' && b != b'"' && b != b'\x27' && b != b'&'
+}
+
+func parse_xml(_ bytes: core.Array<u8>) -> Result<Xml, Problem> {
+    let d = bytes.span()
+    if case .err(let e) = text.validate(d) { return .err(xml_problem(d, e.offset, "This file is not UTF-8 text")) }
+    var nodes = core.buffer<XmlNode>(capacity: 16)
+    var attributes = core.buffer<XmlAttribute>(capacity: 16)
+    var open = -1
+    var p = if starts(d, 0, "\u{FEFF}") { 3 } else { 0 }
+    while p < d.count {
+        if d[p] != b'<' {
+            if open < 0 && !blank(d[p]) { return .err(xml_problem(d, p, "Text is not allowed here")) }
+            p += 1
+            continue
+        }
+        let at = p
+        if starts(d, p, "<!--") || starts(d, p, "<?") || starts(d, p, "<![CDATA[") {
+            let mark: StaticString = if d[p + 1] == b'?' { "?>" } else if d[p + 2] == b'-' { "-->" } else { "]]>" }
+            if d[p + 1] == b'!' && d[p + 2] == b'[' && open < 0 { return .err(xml_problem(d, p, "Text is not allowed here")) }
+            let body = p + (if d[p + 1] == b'?' { 2 } else if d[p + 2] == b'-' { 4 } else { 9 })
+            let end = find(d, body, mark)
+            if end == d.count { return .err(xml_problem(d, at, "This is never closed")) }
+            p = end + core.string_bytes(mark).count
+            continue
+        }
+        if starts(d, p, "<!DOCTYPE") && nodes.count() == 0 {
+            while p < d.count && d[p] != b'>' {
+                if d[p] == b'[' { return .err(xml_problem(d, p, "Document types with their own rules are not supported")) }
+                p += 1
+            }
+            if p == d.count { return .err(xml_problem(d, at, "This is never closed")) }
+            p += 1
+            continue
+        }
+        let closing = p + 1 < d.count && d[p + 1] == b'/'
+        p += if closing { 2 } else { 1 }
+        let first = p
+        while p < d.count && name_byte(d[p]) { p += 1 }
+        let name = Piece(first: first, end: p)
+        if first == p { return .err(xml_problem(d, at, "A tag without a name")) }
+        if closing {
+            while p < d.count && blank(d[p]) { p += 1 }
+            if p == d.count || d[p] != b'>' { return .err(xml_problem(d, at, "This tag is never closed")) }
+            p += 1
+            if open < 0 { return .err(xml_problem(d, at, "This closes an element that was never opened")) }
+            let own_name = nodes[open].name
+            if !core.bytes_equal(d[own_name.first..<own_name.end], d[name.first..<name.end]) {
+                return .err(xml_problem(d, at, "This closes a different element from the one that is open"))
+            }
+            nodes[open].outer = Piece(first: nodes[open].outer.first, end: p)
+            nodes[open].inner = Piece(first: nodes[open].inner.first, end: at)
+            open = nodes[open].parent
+            continue
+        }
+        if open < 0 && nodes.count() > 0 { return .err(xml_problem(d, at, "A second root element")) }
+        let first_attribute = attributes.count()
+        var empty = false
+        while true {
+            let space = p
+            while p < d.count && blank(d[p]) { p += 1 }
+            if p == d.count { return .err(xml_problem(d, at, "This tag is never closed")) }
+            if d[p] == b'>' { p += 1; break }
+            if starts(d, p, "/>") { p += 2; empty = true; break }
+            let start = p
+            while p < d.count && name_byte(d[p]) { p += 1 }
+            let key = Piece(first: start, end: p)
+            if start == p || space == start { return .err(xml_problem(d, p, "An attribute was expected here")) }
+            for i in first_attribute..<attributes.count() {
+                let other = attributes[i].name
+                if core.bytes_equal(d[other.first..<other.end], d[start..<key.end]) { return .err(xml_problem(d, start, "The same attribute twice")) }
+            }
+            while p < d.count && blank(d[p]) { p += 1 }
+            if p == d.count || d[p] != b'=' { return .err(xml_problem(d, start, "This attribute has no value")) }
+            p += 1
+            while p < d.count && blank(d[p]) { p += 1 }
+            if p == d.count || (d[p] != b'"' && d[p] != b'\x27') { return .err(xml_problem(d, start, "This attribute has no value")) }
+            let quote = d[p]
+            p += 1
+            let value = p
+            while p < d.count && d[p] != quote && d[p] != b'<' { p += 1 }
+            if p == d.count || d[p] != quote { return .err(xml_problem(d, start, "This value is never closed")) }
+            attributes.append(XmlAttribute(name: key, value: Piece(first: value, end: p)))
+            p += 1
+        }
+        let index = nodes.count()
+        nodes.append(XmlNode(name: name, parent: open, first_attribute: first_attribute, attribute_count: attributes.count() - first_attribute,
+            outer: Piece(first: at, end: p), inner: Piece(first: p, end: p)))
+        if open >= 0 {
+            let before = nodes[open].last
+            if before < 0 { nodes[open].child = index } else { nodes[before].next = index }
+            nodes[open].last = index
+        }
+        if !empty { open = index }
+    }
+    if open >= 0 { return .err(xml_problem(d, nodes[open].outer.first, "This element is never closed")) }
+    if nodes.count() == 0 { return .err(xml_problem(d, 0, "This file is empty")) }
+    return .ok(Xml(bytes: bytes, nodes: core.freeze(consume nodes), attributes: core.freeze(consume attributes)))
+}
+
+func put_escaped(_ out: inout text.MutableString, _ value: text.View) {
+    let b = text.bytes(value)
+    var first = 0
+    for i in 0..<b.count {
+        let mark: StaticString = switch b[i] {
+            case b'<': "&lt;"
+            case b'>': "&gt;"
+            case b'&': "&amp;"
+            case b'"': "&quot;"
+            case b'\t': "&#9;"
+            case b'\n': "&#10;"
+            case b'\r': "&#13;"
+            default: ""
+        }
+        if core.string_bytes(mark).count == 0 { continue }
+        put_part(&out, value, first, i)
+        put_literal(&out, mark)
+        first = i + 1
+    }
+    put_part(&out, value, first, b.count)
+}
+func put_part(_ out: inout text.MutableString, _ value: text.View, _ first: Int, _ end: Int) {
+    guard case .ok(let part) = text.slice(value, range: text.ByteRange(start: first, end: end)) else { core.panic("Broken text piece") }
+    put_view(&out, part)
+}

@@ -1,0 +1,353 @@
+import core
+import text
+
+public enum PointKind: core.Equatable, core.Format {
+    case move
+    case line
+    case curve
+    // The end of a quadratic curve, which can have any number of control points.
+    case quadratic
+    case control
+}
+// Font units, positive y up. A closed contour begins at any of its points.
+public struct Node: core.Equatable {
+    public var x: f64
+    public var y: f64
+    public var kind: PointKind = .line
+    public var smooth: Bool = false
+    public var name: text.String? = nil
+    public var identifier: text.String? = nil
+    public func equals(_ o: borrowing Self) -> Bool {
+        return self.x == o.x && self.y == o.y && self.kind == o.kind && self.smooth == o.smooth && self.name == o.name && self.identifier == o.identifier
+    }
+}
+public struct Contour: core.Equatable {
+    public let nodes: core.Array<Node>
+    public let identifier: text.String? = nil
+    public func open() -> Bool { return self.nodes.count() > 0 && self.nodes[0].kind == .move }
+}
+// x and y move by xx, xy and so on, as in a font: x' = xx * x + yx * y + dx.
+public struct Placement: core.Equatable {
+    public var xx: f64 = 1.0
+    public var xy: f64 = 0.0
+    public var yx: f64 = 0.0
+    public var yy: f64 = 1.0
+    public var dx: f64 = 0.0
+    public var dy: f64 = 0.0
+    public func equals(_ o: borrowing Self) -> Bool {
+        return self.xx == o.xx && self.xy == o.xy && self.yx == o.yx && self.yy == o.yy && self.dx == o.dx && self.dy == o.dy
+    }
+    public func apply(_ x: f64, _ y: f64) -> (f64, f64) {
+        return (self.xx * x + self.yx * y + self.dx, self.xy * x + self.yy * y + self.dy)
+    }
+    public func then(_ next: Placement) -> Placement {
+        let o = next.apply(self.dx, self.dy)
+        return Placement(xx: next.xx * self.xx + next.yx * self.xy, xy: next.xy * self.xx + next.yy * self.xy,
+            yx: next.xx * self.yx + next.yx * self.yy, yy: next.xy * self.yx + next.yy * self.yy, dx: o.0, dy: o.1)
+    }
+}
+public struct Component: core.Equatable {
+    public var base: text.String
+    public var place: Placement = Placement()
+    public var identifier: text.String? = nil
+}
+// A picture behind a glyph to draw after, never part of the font. The file is in the UFO's images folder. One pixel is one unit before placing, from the lower left corner.
+public struct PlacedImage: core.Equatable {
+    public var file: text.String
+    public var place: Placement = Placement()
+    public var color: text.String? = nil
+}
+public struct Anchor: core.Equatable {
+    public var x: f64
+    public var y: f64
+    public var name: text.String? = nil
+    public var color: text.String? = nil
+    public var identifier: text.String? = nil
+    public func equals(_ o: borrowing Self) -> Bool {
+        return self.x == o.x && self.y == o.y && self.name == o.name && self.color == o.color && self.identifier == o.identifier
+    }
+}
+// Vertical with only x, horizontal with only y, and otherwise through a point at an angle in degrees.
+public struct Guide: core.Equatable {
+    public var x: f64? = nil
+    public var y: f64? = nil
+    public var angle: f64? = nil
+    public var name: text.String? = nil
+    public var color: text.String? = nil
+    public var identifier: text.String? = nil
+    public func equals(_ o: borrowing Self) -> Bool {
+        return same_number(self.x, o.x) && same_number(self.y, o.y) && same_number(self.angle, o.angle) && self.name == o.name &&
+            self.color == o.color && self.identifier == o.identifier
+    }
+}
+func same_number(_ a: f64?, _ b: f64?) -> Bool {
+    guard let x = a else { return core.is_none(b) }
+    guard let y = b else { return false }
+    return x == y
+}
+public struct LayerDrawing: core.Equatable {
+    public let layer: text.String
+    public let glyph: Glyph
+}
+public struct Glyph: core.Equatable {
+    public var name: text.String
+    public var codes: core.Array<Int>
+    public var width: f64 = 0.0
+    public var height: f64 = 0.0
+    public var contours: core.Array<Contour>
+    public var components: core.Array<Component>
+    public var anchors: core.Array<Anchor>
+    public var guides: core.Array<Guide>
+    // Elements without a meaning here, such as notes and private data, as they were in the file.
+    public var extra: text.String
+    public var layers: core.Array<LayerDrawing>
+    public var image: PlacedImage? = nil
+    public func equals(_ o: borrowing Self) -> Bool {
+        return self.name == o.name && self.codes == o.codes && self.width == o.width && self.height == o.height && self.contours == o.contours &&
+            self.components == o.components && self.anchors == o.anchors && self.guides == o.guides && self.extra == o.extra && self.layers == o.layers && self.image == o.image
+    }
+}
+public func empty_array<T>() -> core.Array<T> { return core.freeze(core.buffer<T>(capacity: 0)) }
+public func blank_glyph(_ name: text.String, width: f64 = 0.0) -> Glyph {
+    return Glyph(name: name, codes: empty_array<Int>(), width: width, contours: empty_array<Contour>(), components: empty_array<Component>(),
+        anchors: empty_array<Anchor>(), guides: empty_array<Guide>(), extra: named(""), layers: empty_array<LayerDrawing>())
+}
+public struct FontInfo: core.Equatable {
+    public var family: text.String
+    public var style: text.String
+    public var units: f64 = 1000.0
+    public var ascender: f64 = 800.0
+    public var descender: f64 = -200.0
+    public var x_height: f64 = 500.0
+    public var cap_height: f64 = 700.0
+    public var guides: core.Array<Guide>? = nil
+    public var kerning: Kerning? = nil
+    public func kern() -> Kerning { return self.kerning ?? empty_kerning() }
+    public func shared_guides() -> core.Array<Guide> { return self.guides ?? empty_array<Guide>() }
+    public func equals(_ o: borrowing Self) -> Bool {
+        return self.family == o.family && self.style == o.style && self.units == o.units && self.ascender == o.ascender &&
+            self.descender == o.descender && self.x_height == o.x_height && self.cap_height == o.cap_height && same_guides(self.guides, o.guides) && self.kern() == o.kern()
+    }
+}
+func same_guides(_ a: core.Array<Guide>?, _ b: core.Array<Guide>?) -> Bool {
+    guard let x = a else { return core.is_none(b) }
+    guard let y = b else { return false }
+    return x == y
+}
+public func default_info() -> FontInfo { return FontInfo(family: named("New Font"), style: named("Regular")) }
+
+// Everything an edit can change. Values share their storage, so keeping old states costs little.
+struct GlyphChange {
+    let id: Int
+    let before: Glyph?
+    let after: Glyph?
+}
+struct Change {
+    let glyphs: core.Array<GlyphChange>
+    let order_before: core.Array<Int>
+    let order_after: core.Array<Int>
+    let info_before: FontInfo
+    let info_after: FontInfo
+    let serial: Int
+    // Consecutive edits with the same nonzero group undo together, as during a drag.
+    let group: Int
+}
+// A glyph keeps its ID through every edit, renaming and undo. Deleted glyphs leave a gap.
+public struct Document {
+    private var glyphs_: core.Buffer<Glyph?>
+    private var order_: core.Array<Int>
+    private var info_: FontInfo
+    private var past_: core.Buffer<Change>
+    private var future_: core.Buffer<Change>
+    private var names_: core.HashMap<text.String, Int>
+    private var serial_: Int = 0
+    private var saved_: Int = 0
+
+    public func order() -> core.Array<Int> { return self.order_ }
+    public func info() -> FontInfo { return self.info_ }
+    public func glyph(_ id: Int) -> Glyph? { return if id >= 0 && id < self.glyphs_.count() { self.glyphs_[id] } else { .none } }
+    public func id_limit() -> Int { return self.glyphs_.count() }
+    public func find(_ name: text.String) -> Int? {
+        if let id = self.names_.get(name) { let found = id.pointee; return .some(found) }
+        return .none
+    }
+    public func find_code(_ code: Int) -> Int? {
+        for id in self.order_.span() {
+            guard let g = self.glyphs_[id] else { continue }
+            for c in g.codes.span() { if c == code { return .some(id) } }
+        }
+        return .none
+    }
+    public func can_undo() -> Bool { return self.past_.count() > 0 }
+    public func can_redo() -> Bool { return self.future_.count() > 0 }
+    // Names the current state. It is the same again after undoing back to it.
+    public func revision() -> Int { return if self.past_.count() > 0 { self.past_[self.past_.count() - 1].serial } else { 0 } }
+    public func dirty() -> Bool { return self.revision() != self.saved_ }
+    public mutating func mark_saved() { self.saved_ = self.revision() }
+
+    private mutating func put(_ id: Int, _ value: Glyph?) {
+        if let old = self.glyphs_[id], self.find(old.name) == .some(id) { _ = self.names_.remove(old.name) }
+        self.glyphs_[id] = value
+        if let new = value { _ = self.names_.insert(new.name, id) }
+    }
+    private mutating func commit(_ glyphs: core.Array<GlyphChange>, _ order: core.Array<Int>, _ info: FontInfo, _ group: Int) {
+        self.serial_ += 1
+        var list = glyphs
+        var order_before = self.order_
+        var info_before = self.info_
+        let last = self.past_.count() - 1
+        // Never join a saved state, or undo could not return to it.
+        if group != 0 && last >= 0 && self.past_[last].group == group && self.past_[last].serial != self.saved_ {
+            let old = self.past_[last]
+            var merged = core.copy_to_buffer(old.glyphs)
+            for g in glyphs.span() {
+                var known = false
+                for i in 0..<merged.count() {
+                    if merged[i].id == g.id { merged[i] = GlyphChange(id: g.id, before: merged[i].before, after: g.after); known = true }
+                }
+                if !known { merged.append(g) }
+            }
+            list = core.freeze(consume merged)
+            order_before = old.order_before
+            info_before = old.info_before
+            self.past_.truncate(count: last)
+        }
+        // Clear old names first, so that glyphs can trade names.
+        for g in glyphs.span() { if g.id < self.glyphs_.count() { self.put(g.id, .none) } }
+        for g in glyphs.span() {
+            while self.glyphs_.count() <= g.id { self.glyphs_.append(.none) }
+            self.put(g.id, g.after)
+        }
+        self.order_ = order
+        self.info_ = info
+        self.future_.clear()
+        self.past_.append(Change(glyphs: list, order_before: order_before, order_after: order, info_before: info_before, info_after: info,
+            serial: self.serial_, group: group))
+    }
+    private mutating func restore(_ change: borrowing Change, _ forward: Bool) {
+        for g in change.glyphs.span() { self.put(g.id, .none) }
+        for g in change.glyphs.span() { self.put(g.id, if forward { g.after } else { g.before }) }
+        self.order_ = if forward { change.order_after } else { change.order_before }
+        self.info_ = if forward { change.info_after } else { change.info_before }
+    }
+    public mutating func undo() -> Bool {
+        guard let change = self.past_.pop() else { return false }
+        self.restore(change, false)
+        self.future_.append(change)
+        return true
+    }
+    public mutating func redo() -> Bool {
+        guard let change = self.future_.pop() else { return false }
+        self.restore(change, true)
+        self.past_.append(change)
+        return true
+    }
+    // A batch is a single undoable edit. Glyph names only change through rename.
+    public mutating func replace_all(_ values: ReadSpan<(Int, Glyph)>) -> Result<(), Problem> {
+        var list = core.buffer<GlyphChange>(capacity: values.count)
+        for v in values {
+            guard let old = self.glyph(v.0), old.name == v.1.name else { return .err(problem(.invalid, "This glyph does not exist")) }
+            if old != v.1 { list.append(GlyphChange(id: v.0, before: .some(old), after: .some(v.1))) }
+        }
+        if list.count() > 0 { self.commit(core.freeze(consume list), self.order_, self.info_, 0) }
+        return .ok(())
+    }
+    public mutating func replace(_ id: Int, _ value: Glyph, group: Int = 0) -> Result<(), Problem> {
+        guard let old = self.glyph(id) else { return .err(problem(.invalid, "There is no such glyph")) }
+        var next = value
+        next.name = old.name
+        if next == old { return .ok(()) }
+        self.commit(one(GlyphChange(id: id, before: .some(old), after: .some(next))), self.order_, self.info_, group)
+        return .ok(())
+    }
+    public mutating func add(_ value: Glyph) -> Result<Int, Problem> {
+        self.check_name(value.name)?
+        let id = self.glyphs_.count()
+        var order = core.copy_to_buffer(self.order_)
+        order.append(id)
+        self.commit(one(GlyphChange(id: id, before: .none, after: .some(value))), core.freeze(consume order), self.info_, 0)
+        return .ok(id)
+    }
+    private func check_name(_ name: text.String) -> Result<(), Problem> {
+        if !valid_name(name.view()) { return .err(problem(.invalid, "A glyph name needs 1 to 255 characters and no control characters")) }
+        if let _ = self.find(name) { return .err(problem(.invalid, "Another glyph has this name")) }
+        return .ok(())
+    }
+    public mutating func rename(_ id: Int, _ name: text.String) -> Result<(), Problem> {
+        guard let old = self.glyph(id) else { return .err(problem(.invalid, "There is no such glyph")) }
+        if old.name == name { return .ok(()) }
+        self.check_name(name)?
+        var list = core.buffer<GlyphChange>(capacity: 4)
+        for i in self.order_.span() {
+            guard let g = self.glyphs_[i] else { continue }
+            var next = g
+            if i == id { next.name = name }
+            var used = false
+            if let parts = renamed_parts(g.components, old.name, name) { next.components = parts; used = true }
+            var layers = core.buffer<LayerDrawing>(capacity: g.layers.count())
+            for l in g.layers.span() {
+                var drawing = l.glyph
+                if let parts = renamed_parts(drawing.components, old.name, name) { drawing.components = parts; used = true }
+                layers.append(LayerDrawing(layer: l.layer, glyph: drawing))
+            }
+            if used { next.layers = core.freeze(consume layers) }
+            if used || i == id { list.append(GlyphChange(id: i, before: .some(g), after: .some(next))) }
+        }
+        self.commit(core.freeze(consume list), self.order_, self.info_, 0)
+        return .ok(())
+    }
+    public func users(_ id: Int) -> core.Array<Int> {
+        var out = core.buffer<Int>(capacity: 0)
+        if let g = self.glyph(id) {
+            for i in self.order_.span() {
+                guard let other = self.glyphs_[i] else { continue }
+                for part in other.components.span() { if part.base == g.name { out.append(i); break } }
+            }
+        }
+        return core.freeze(consume out)
+    }
+    public mutating func remove(_ id: Int) -> Result<(), Problem> {
+        guard let old = self.glyph(id) else { return .err(problem(.invalid, "There is no such glyph")) }
+        for user in self.users(id).span() { if user != id { return .err(problem(.invalid, "Other glyphs use this one as a component")) } }
+        var order = core.buffer<Int>(capacity: self.order_.count())
+        for i in self.order_.span() { if i != id { order.append(i) } }
+        self.commit(one(GlyphChange(id: id, before: .some(old), after: .none)), core.freeze(consume order), self.info_, 0)
+        return .ok(())
+    }
+    public mutating func set_info(_ info: FontInfo, group: Int = 0) -> Result<(), Problem> {
+        if !(info.units >= 16.0 && info.units <= 16384.0) { return .err(problem(.invalid, "Units per em must be from 16 to 16384")) }
+        if info == self.info_ { return .ok(()) }
+        self.commit(empty_array<GlyphChange>(), self.order_, info, group)
+        return .ok(())
+    }
+}
+func renamed_parts(_ parts: core.Array<Component>, _ old: text.String, _ new: text.String) -> core.Array<Component>? {
+    var out = core.copy_to_buffer(parts)
+    var used = false
+    for k in 0..<out.count() { if out[k].base == old { out[k].base = new; used = true } }
+    return if used { .some(core.freeze(consume out)) } else { .none }
+}
+func one<T>(_ value: T) -> core.Array<T> {
+    var out = core.buffer<T>(capacity: 1)
+    out.append(consume value)
+    return core.freeze(consume out)
+}
+func valid_name(_ name: text.View) -> Bool {
+    let b = text.bytes(name)
+    if b.count == 0 || text.scalar_count(name) > 255 { return false }
+    for c in b { if c < 32 || c == 127 { return false } }
+    return true
+}
+public func new_document(_ glyphs: core.Buffer<Glyph>, info: FontInfo) -> Result<Document, Problem> {
+    let count = glyphs.count()
+    var d = Document(glyphs_: core.buffer<Glyph?>(capacity: count), order_: empty_array<Int>(), info_: info, past_: core.buffer<Change>(capacity: 16),
+        future_: core.buffer<Change>(capacity: 0), names_: core.hash_map<text.String, Int>(capacity: count + 16))
+    var order = core.buffer<Int>(capacity: count)
+    for g in glyphs {
+        if let _ = d.names_.insert(g.name, d.glyphs_.count()) { return .err(problem(.malformed, "Two glyphs have the same name")) }
+        order.append(d.glyphs_.count())
+        d.glyphs_.append(.some(g))
+    }
+    d.order_ = core.freeze(consume order)
+    return .ok(consume d)
+}

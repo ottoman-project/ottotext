@@ -1,0 +1,63 @@
+import core
+import ottotext
+import text
+
+extension Editor {
+    public mutating func set_strip(_ file: core.Buffer<u8>, _ glyphs: core.Array<Int>, _ passed: core.Array<Int>) {
+        self.strip = empty_array<StripGlyph>()
+        self.strip_message = named("")
+        if self.sample.byte_count() == 0 || self.document.order().count() == 0 { return }
+        switch laid_out(consume file, glyphs, passed, self.sample) {
+            case .err(let e): self.strip_message = refused(e)
+            case .ok(let made):
+                self.strip = made.0
+                self.check_pair()
+                if made.1 > 0 { self.strip_message = missing_text(made.1) }
+        }
+    }
+    public mutating func strip_failed(_ p: Problem) { self.strip = empty_array<StripGlyph>(); self.strip_message = p.describe() }
+}
+func refused(_ e: ottotext.ShapeError) -> text.String {
+    var out = make_text()
+    put_format(&out, "OttoText cannot show the sample text: \(e.kind)")
+    return finish_text(consume out)
+}
+// Text cannot be set at the size of a whole em in font units, since sizes are limited.
+const line_size: f64 = 100.0
+func missing_text(_ count: Int) -> text.String {
+    var out = make_text()
+    if count == 1 { put_literal(&out, "The font has no glyph for 1 character") } else { put_format(&out, "The font has no glyph for \(count) characters") }
+    return finish_text(consume out)
+}
+func laid_out(_ file: core.Buffer<u8>, _ glyphs: core.Array<Int>, _ passed: core.Array<Int>, _ sample: text.String) -> Result<(core.Array<StripGlyph>, Int), ottotext.ShapeError> {
+    let face = ottotext.load_face(consume file)?
+    let units = f64(face.units_per_em())
+    let fonts = [face]
+    let styles = core.buffer<ottotext.StyleSpan>(capacity: 0)
+    let paragraph = ottotext.layout_paragraph(sample.view(), fonts: fonts[0..<1], styles: styles.span(), width: 1.0e9, size: line_size)?
+    let origins = paragraph.glyph_origins()?
+    // Back to font units, without the small errors of the division.
+    let back = units / line_size
+    let base = if paragraph.lines.count() > 0 { paragraph.lines[0].baseline } else { 0.0 }
+    var out = core.buffer<StripGlyph>(capacity: origins.count())
+    var missing = 0
+    var skips = core.buffer_repeating<Bool>(false, count: glyphs.count())
+    for g in passed.span() { if g < skips.count() { skips[g] = true } }
+    var letters = core.buffer<Bool>(capacity: origins.count())
+    for o in origins.span() { letters.append(o.glyph >= skips.count() || !skips[o.glyph]) }
+    for i in 0..<origins.count() {
+        let o = origins[i]
+        // Neighbors on the screen belong together only if they follow each other in the text too.
+        var next = 0
+        var right = i + 1
+        while right < origins.count() && !letters[right] { right += 1 }
+        if letters[i] && right < origins.count() {
+            let n = origins[right].source
+            if o.source.end == n.start && n.end > n.start { next = 1 } else if n.end == o.source.start && n.end > n.start { next = -1 }
+        }
+        if o.glyph == 0 { missing += 1 }
+        let id = if o.glyph < glyphs.count() { glyphs[o.glyph] } else { -1 }
+        out.append(StripGlyph(id: id, x: core.floor(o.x * back * 64.0 + 0.5) / 64.0, y: core.floor((base - o.y) * back * 64.0 + 0.5) / 64.0, advance: f64(face.advance(o.glyph)?), next: next, right: right))
+    }
+    return .ok((core.freeze(consume out), missing))
+}

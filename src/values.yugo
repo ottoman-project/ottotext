@@ -1,0 +1,132 @@
+import core
+
+// OpenType ValueFormat bits, in the order fields are stored in a ValueRecord.
+const x_placement: Int = 1
+const y_placement: Int = 2
+const x_advance: Int = 4
+const y_advance: Int = 8
+
+func value_bytes(_ format: Int) -> Result<Int, ShapeError> {
+    if format > 255 {
+        return .err(failure(.invalid_font, format))
+    }
+    var n = 0
+    for bit in 0..<8 {
+        if (format & (1 << bit)) != 0 {
+            n += 2
+        }
+    }
+    return .ok(n)
+}
+
+func apply_value(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ base: Int,
+    _ offset: Int,
+    _ format: Int,
+    _ slots: inout core.Buffer<Slot>,
+    _ at: Int, _ vertical: Bool
+) -> Result<(), ShapeError> {
+    var p = offset
+    for bit in 0..<8 {
+        let field = 1 << bit
+        if (format & field) == 0 {
+            continue
+        }
+        let v = data.i16(p)?
+        if field == x_placement {
+            slots[at].dx += v
+        } else if field == y_placement {
+            slots[at].dy += v
+        } else if (field == x_advance && !vertical) || (field == y_advance && vertical) {
+            slots[at].advance += v
+        } else if field > y_advance {
+            let device = data.u16(p)?
+            if device != 0 {
+                let adjustment = face.layout_delta(data, base + device)?
+                if bit == 4 { slots[at].dx += adjustment }
+                if bit == 5 { slots[at].dy += adjustment }
+                if (bit == 6 && !vertical) || (bit == 7 && vertical) { slots[at].advance += adjustment }
+            }
+        }
+        p += 2
+    }
+    return .ok(())
+}
+
+func gpos_values(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ kind: Int,
+    _ entry: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Int, ShapeError> {
+    let format = data.u16(p)?
+    let covered = coverage(data, p + data.u16(p + 2)?, buffer.slots[at].glyph)?
+    if covered < 0 {
+        return .ok(-1)
+    }
+    let first = data.u16(p + 4)?
+    let size = value_bytes(first)?
+    if kind == 1 {
+        var record = p + 6
+        if format == 2 {
+            if covered >= data.u16(p + 6)? {
+                return .err(failure(.invalid_font, p))
+            }
+            record = p + 8 + covered * size
+        }
+        apply_value(face, data, p, record, first, &buffer.slots, at, buffer.vertical)?
+        return .ok(at + 1)
+    }
+    let next = next_slot(face, &buffer, entry, at, 1)?
+    if next < 0 {
+        return .ok(-1)
+    }
+    let second = data.u16(p + 6)?
+    let stride = size + value_bytes(second)?
+    let glyph = buffer.slots[next].glyph
+    var base = p
+    var record = 0
+    if format == 1 {
+        if covered >= data.u16(p + 8)? {
+            return .err(failure(.invalid_font, p))
+        }
+        base = p + data.u16(p + 10 + covered * 2)?
+        let count = data.u16(base)?
+        if !data.contains(base + 2, count * (stride + 2)) {
+            return .err(failure(.invalid_font, base))
+        }
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if data.u16(base + 2 + mid * (stride + 2))? < glyph {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let pos = base + 2 + low * (stride + 2)
+        if low == count || data.u16(pos)? != glyph {
+            return .ok(-1)
+        }
+        record = pos + 2
+    } else {
+        let a = class_def(data, p + data.u16(p + 8)?, buffer.slots[at].glyph)?
+        let b = class_def(data, p + data.u16(p + 10)?, glyph)?
+        let cols = data.u16(p + 14)?
+        if a >= data.u16(p + 12)? || b >= cols {
+            return .err(failure(.invalid_font, p))
+        }
+        record = p + 16 + (a * cols + b) * stride
+    }
+    protect_join(&buffer, at, next)
+    apply_value(face, data, base, record, first, &buffer.slots, at, buffer.vertical)?
+    apply_value(face, data, base, record + size, second, &buffer.slots, next, buffer.vertical)?
+    // A second glyph with a value of its own does not start another pair.
+    return .ok(if second != 0 { next + 1 } else { at + 1 })
+}

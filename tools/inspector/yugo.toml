@@ -1,0 +1,13 @@
+[package]
+name = "ottoinspect"
+version = "0.1.0"
+kind = "executable"
+yugo = "0.1"
+
+[dependencies]
+ottotext = { path = "../.." }
+system_fonts = { path = "../../native/system_fonts" }
+
+[ffi.platform]
+headers = ["../../native/platform.h"]
+allow = ["OT*", "ot_*"]

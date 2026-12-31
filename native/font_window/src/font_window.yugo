@@ -1,0 +1,70 @@
+// Made from native/ottofont.h by scripts/font_window_bindings.py. Do not edit.
+unsafe module
+@c_opaque public struct OFWindow {}
+public const OF_APPLE: u32 = 8
+public const OF_ARROW: u32 = 7
+public const OF_AXIS: u32 = 14
+public const OF_CLOSE: u32 = 13
+public const OF_CODES: u32 = 1
+public const OF_COMMAND: u32 = 8
+public const OF_CONTROL: u32 = 4
+public const OF_CORNERS: u32 = 15
+public const OF_DOWN: u32 = 1
+public const OF_DRAG: u32 = 2
+public const OF_FIELD: u32 = 9
+public const OF_FIELD_COUNT: u32 = 18
+public const OF_FILE: u32 = 12
+public const OF_FIRST_GROUP: u32 = 11
+public const OF_HOVER: u32 = 4
+public const OF_KERN: u32 = 10
+public const OF_LAYER: u32 = 17
+public const OF_LEFT: u32 = 3
+public const OF_NAME: u32 = 0
+public const OF_NONE: u32 = 0
+public const OF_OFFSET: u32 = 14
+public const OF_OPTION: u32 = 2
+public const OF_PART: u32 = 9
+public const OF_RESIZE: u32 = 11
+public const OF_RIGHT: u32 = 4
+public const OF_SAMPLE: u32 = 8
+public const OF_SCROLL: u32 = 5
+public const OF_SEARCH: u32 = 7
+public const OF_SECOND_GROUP: u32 = 12
+public const OF_SHIFT: u32 = 1
+public const OF_SLANT: u32 = 16
+public const OF_SPACE: u32 = 10
+public const OF_STROKE: u32 = 13
+public const OF_UP: u32 = 3
+public const OF_WIDTH: u32 = 2
+public const OF_X: u32 = 5
+public const OF_Y: u32 = 6
+public const OF_ZOOM: u32 = 6
+@extern("C", name: "of_ask") public func of_ask(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: UnsafePointer<u8>, _ p4: i32, _ p5: UnsafePointer<u8>, _ p6: i32, _ p7: UnsafePointer<u8>, _ p8: i32, _ p9: UnsafePointer<u8>, _ p10: i32) -> i32
+@extern("C", name: "of_ask_file") public func of_ask_file(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32, _ p2: UnsafePointer<u8>, _ p3: i32, _ p4: UnsafeMutablePointer<u8>, _ p5: i32) -> i32
+@extern("C", name: "of_axis") public func of_axis(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32, _ p2: UnsafePointer<u8>, _ p3: i32, _ p4: f64, _ p5: f64, _ p6: f64) -> Void
+@extern("C", name: "of_axis_count") public func of_axis_count(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32) -> Void
+@extern("C", name: "of_begin") public func of_begin(_ p0: UnsafeMutablePointer<OFWindow>) -> Void
+@extern("C", name: "of_close") public func of_close(_ p0: UnsafeMutablePointer<OFWindow>) -> Void
+@extern("C", name: "of_convert_image") public func of_convert_image(_ p0: UnsafePointer<u8>, _ p1: i32, _ p2: UnsafePointer<u8>, _ p3: i32, _ p4: i32) -> i32
+@extern("C", name: "of_edit_text") public func of_edit_text(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: UnsafePointer<u8>, _ p4: i32, _ p5: UnsafePointer<u8>, _ p6: i32) -> i32
+@extern("C", name: "of_edited") public func of_edited(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafeMutablePointer<u8>, _ p2: i32) -> i32
+@extern("C", name: "of_edited_length") public func of_edited_length(_ p0: UnsafeMutablePointer<OFWindow>) -> i32
+@extern("C", name: "of_end") public func of_end(_ p0: UnsafeMutablePointer<OFWindow>) -> Void
+@extern("C", name: "of_event_text") public func of_event_text(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafeMutablePointer<u8>, _ p2: i32) -> i32
+@extern("C", name: "of_height") public func of_height(_ p0: UnsafeMutablePointer<OFWindow>) -> f64
+@extern("C", name: "of_image_size") public func of_image_size(_ p0: UnsafePointer<u8>, _ p1: i32, _ p2: UnsafeMutablePointer<i32>, _ p3: UnsafeMutablePointer<i32>) -> i32
+@extern("C", name: "of_label") public func of_label(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32) -> Void
+@extern("C", name: "of_menu") public func of_menu(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: UnsafePointer<u8>, _ p4: i32, _ p5: u32, _ p6: i32, _ p7: i32) -> Void
+@extern("C", name: "of_message") public func of_message(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32) -> Void
+@extern("C", name: "of_next") public func of_next(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafeMutablePointer<i32>, _ p2: UnsafeMutablePointer<i32>, _ p3: UnsafeMutablePointer<i32>, _ p4: UnsafeMutablePointer<i32>, _ p5: UnsafeMutablePointer<f64>, _ p6: UnsafeMutablePointer<f64>, _ p7: UnsafeMutablePointer<f64>, _ p8: UnsafeMutablePointer<f64>) -> i32
+@extern("C", name: "of_open") public func of_open(_ p0: i32) -> UnsafeMutablePointer<OFWindow>
+@extern("C", name: "of_read_picture") public func of_read_picture(_ p0: UnsafePointer<u8>, _ p1: i32, _ p2: i32, _ p3: UnsafeMutablePointer<i32>, _ p4: UnsafeMutablePointer<i32>, _ p5: UnsafeMutablePointer<u8>, _ p6: i32) -> i32
+@extern("C", name: "of_select_tool") public func of_select_tool(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32) -> Void
+@extern("C", name: "of_set_field") public func of_set_field(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32, _ p2: UnsafePointer<u8>, _ p3: i32, _ p4: i32) -> Void
+@extern("C", name: "of_show") public func of_show(_ p0: UnsafeMutablePointer<OFWindow>) -> Void
+@extern("C", name: "of_snapshot") public func of_snapshot(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: f64, _ p4: f64, _ p5: i32) -> i32
+@extern("C", name: "of_step") public func of_step(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: i32, _ p2: f64, _ p3: f64, _ p4: f64, _ p5: f64, _ p6: f64, _ p7: f64, _ p8: i32) -> Void
+@extern("C", name: "of_title") public func of_title(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: i32) -> Void
+@extern("C", name: "of_tool") public func of_tool(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: UnsafePointer<u8>, _ p2: i32, _ p3: UnsafePointer<u8>, _ p4: i32, _ p5: i32) -> Void
+@extern("C", name: "of_wait") public func of_wait(_ p0: UnsafeMutablePointer<OFWindow>, _ p1: f64) -> Void
+@extern("C", name: "of_width") public func of_width(_ p0: UnsafeMutablePointer<OFWindow>) -> f64

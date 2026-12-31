@@ -1,0 +1,132 @@
+import core
+import text
+import unicode
+
+// Unicode orders Hebrew points by historical combining classes. Fonts expect the dots of the
+// letter first and the vowels after them, as in the SBL Hebrew manual and HarfBuzz.
+func hebrew_order(_ combining: Int) -> Int {
+    switch combining {
+        case 10: return 22
+        case 11: return 15
+        case 12: return 16
+        case 13: return 17
+        case 14: return 23
+        case 15: return 18
+        case 16: return 19
+        case 17: return 20
+        case 18: return 21
+        case 19: return 14
+        case 20: return 24
+        case 21: return 12
+        case 22: return 25
+        case 23: return 13
+        case 24: return 10
+        case 25: return 11
+        default: return combining
+    }
+}
+
+func hebrew_scalar(_ code: Int) -> Bool {
+    return (code >= 0x591 && code <= 0x5f4) || (code >= 0xfb1d && code <= 0xfb4f)
+}
+
+// Pointed letters encoded for fonts that cannot position marks. NFC never forms these.
+func pointed_letter(_ base: Int, _ point: Int) -> Int {
+    switch point {
+        case 0x5b4: return if base == 0x5d9 { 0xfb1d } else { 0 }
+        case 0x5b7: return if base == 0x5f2 { 0xfb1f } else if base == 0x5d0 { 0xfb2e } else { 0 }
+        case 0x5b8: return if base == 0x5d0 { 0xfb2f } else { 0 }
+        case 0x5b9: return if base == 0x5d5 { 0xfb4b } else { 0 }
+        case 0x5bc:
+            if base == 0xfb2a || base == 0xfb2b { return base + 2 }
+            // Het, ayin and the final forms of mem, nun and tsadi have no dagesh form.
+            if base < 0x5d0 || base > 0x5ea || base == 0x5d7 || base == 0x5dd || base == 0x5df || base == 0x5e2 ||
+                base == 0x5e5 { return 0 }
+            return base - 0x5d0 + 0xfb30
+        case 0x5bf: return if base == 0x5d1 { 0xfb4c } else if base == 0x5db { 0xfb4d } else if base == 0x5e4 { 0xfb4e } else { 0 }
+        case 0x5c1: return if base == 0x5e9 { 0xfb2a } else if base == 0xfb49 { 0xfb2c } else { 0 }
+        case 0x5c2: return if base == 0x5e9 { 0xfb2b } else if base == 0xfb49 { 0xfb2d } else { 0 }
+        default: return 0
+    }
+}
+func glyph_for(_ face: borrowing FontFace, _ code: Int) -> Result<Int, ShapeError> {
+    guard let scalar = core.char_from_u32(u32(code)) else { return .ok(0) }
+    return face.nominal_glyph(scalar)
+}
+
+// Map one letter and its points. A presentation form with
+// further points is split when the font can position them all. Alone it stays whole.
+func map_hebrew_cluster(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, _ cluster: text.View,
+    _ start: Int, _ end: Int, _ positions_marks: Bool, _ allocator: borrowing Allocator) -> Result<(), ShapeError> {
+    var codes = allocate<Int>(8, allocator)?
+    var p = 0
+    let marked = text.scalar_count(cluster) > 1
+    while p < text.byte_count(cluster) {
+        let scalar = core.map_error(text.scalar_at(cluster, at: p), text_error)?
+        var split = false
+        if (positions_marks && marked) || face.nominal_glyph(scalar.value)? == 0 {
+            let nfd = core.map_error(unicode.normalize(split_text(cluster, p, scalar.next)?, form: .nfd, max_bytes: 256,
+                allocator: allocator), text_error)?
+            split = text.scalar_count(nfd.view()) > 1
+            var q = 0
+            while split && q < nfd.byte_count() {
+                let piece = core.map_error(text.scalar_at(nfd.view(), at: q), text_error)?
+                if face.nominal_glyph(piece.value)? == 0 { split = false }
+                q = piece.next
+            }
+            q = 0
+            while split && q < nfd.byte_count() {
+                let piece = core.map_error(text.scalar_at(nfd.view(), at: q), text_error)?
+                append(&codes, Int(piece.value))?
+                q = piece.next
+            }
+        }
+        if !split { append(&codes, Int(scalar.value))? }
+        p = scalar.next
+    }
+    // Stable order within each run of marks. A joiner or another zero-class mark ends the run.
+    for i in 1..<codes.count() {
+        let order = hebrew_order(properties(codes[i]).combining)
+        var j = i
+        while order != 0 && j > 0 && hebrew_order(properties(codes[j - 1]).combining) > order {
+            spend(&buffer, 1)?
+            let saved = codes[j]
+            codes[j] = codes[j - 1]
+            codes[j - 1] = saved
+            j -= 1
+        }
+    }
+    // Meteg stands between patah or qamats and a following sheva or hiriq.
+    for i in 2..<codes.count() {
+        let a = properties(codes[i - 2]).combining
+        let b = properties(codes[i - 1]).combining
+        let c = properties(codes[i]).combining
+        if (a == 17 || a == 18) && (b == 10 || b == 14) && (c == 22 || c == 220) {
+            let saved = codes[i]
+            codes[i] = codes[i - 1]
+            codes[i - 1] = saved
+            break
+        }
+    }
+    var base = 0
+    var kept = 1
+    var previous = 0
+    for i in 1..<codes.count() {
+        let order = hebrew_order(properties(codes[i]).combining)
+        var whole = 0
+        if !positions_marks && order != 0 && (kept == base + 1 || previous < order) {
+            whole = pointed_letter(codes[base], codes[i])
+            if whole != 0 && glyph_for(face, whole)? == 0 { whole = 0 }
+        }
+        if whole != 0 { codes[base] = whole; continue }
+        codes[kept] = codes[i]
+        previous = order
+        if order == 0 { base = kept }
+        kept += 1
+    }
+    for i in 0..<kept {
+        guard let scalar = core.char_from_u32(u32(codes[i])) else { return .err(failure(.unsupported_run, start)) }
+        map_scalar(face, &buffer, scalar, face.nominal_glyph(scalar)?, start, end)?
+    }
+    return .ok(())
+}

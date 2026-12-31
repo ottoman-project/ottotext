@@ -1,0 +1,695 @@
+import core
+import math
+import simd
+
+struct PaintedGlyph {
+    let mask: GlyphMask
+    // The text color shows through, so the picture belongs to one color.
+    let inked: Bool
+}
+// Malformed graphs can repeat themselves endlessly or exponentially.
+const max_paint_depth: Int = 64
+const max_paint_nodes: Int = 16384
+const max_paint_work: Int = 256 * 1024 * 1024
+const no_variation: Int = 0xffffffff
+const half_turn: f64 = 3.141592653589793
+
+typealias Color = simd.Vector<f64, 4>
+
+struct PixelBox {
+    let left: Int
+    let top: Int
+    let right: Int
+    let bottom: Int
+    func empty() -> Bool { return self.left >= self.right || self.top >= self.bottom }
+    func with(_ other: PixelBox) -> PixelBox {
+        return PixelBox(left: core.min(self.left, other.left), top: core.min(self.top, other.top),
+            right: core.max(self.right, other.right), bottom: core.max(self.bottom, other.bottom))
+    }
+}
+// What a graph can touch. A fill without a clip touches everything.
+struct PaintReach {
+    let bounded: Bool
+    let box: PixelBox? = .none
+}
+struct PaintStop {
+    let at: f64
+    let color: Color
+}
+struct ColorRamp {
+    let extend: Int
+    let stops: core.Array<PaintStop>
+    // SVG mixes colors before it multiplies them by their opacity.
+    let straight: Bool = false
+
+    func paint(_ value: f64) -> Color {
+        var out = self.color(value)
+        if self.straight { for c in 0..<3 { out[c] *= out[3] / 255.0 } }
+        return out
+    }
+    func color(_ value: f64) -> Color {
+        let n = self.stops.count()
+        let first = self.stops[0].at
+        let last = self.stops[n - 1].at
+        var at = value
+        if self.extend != 0 {
+            let length = last - first
+            if !(length > 0.0) { return [0.0; 4] }
+            var turns = (at - first) / length
+            if self.extend == 1 { turns -= core.floor(turns) } else {
+                turns -= 2.0 * core.floor(turns * 0.5)
+                if turns > 1.0 { turns = 2.0 - turns }
+            }
+            at = first + turns * length
+        }
+        if at < first { return self.stops[0].color }
+        if at >= last { return self.stops[n - 1].color }
+        var i = 0
+        while i + 2 < n && self.stops[i + 1].at <= at { i += 1 }
+        let a = self.stops[i]
+        let b = self.stops[i + 1]
+        let part = (at - a.at) / (b.at - a.at)
+        return a.color * (1.0 - part) + b.color * part
+    }
+}
+const fill_solid: Int = 0
+const fill_linear: Int = 1
+const fill_radial: Int = 2
+const fill_sweep: Int = 3
+struct PaintFill {
+    let kind: Int
+    let color: Color = [0.0; 4]
+    var values: [f64; 6] = [0.0; 6]
+    let opacity: f64 = 1.0
+}
+
+scoped struct GlyphPainter {
+    let face: FontFace
+    let source: Reader
+    let palette: Int
+    let ink: Ink
+    var box: PixelBox
+    var canvas: core.Buffer<u8>
+    var clip: GlyphMask? = .none
+    // The nodes being drawn, to stop a graph that contains itself.
+    var active: core.Buffer<Int>
+    var inked: Bool = false
+    let svg: SvgDocument? = .none
+    var measuring: Bool = false
+    let trail: core.Array<Int>? = .none
+    var found: PixelBox? = .none
+    var limit: PixelBox? = .none
+    var nodes: Int = 0
+    var work: Int = 0
+
+    func width() -> Int { return self.box.right - self.box.left }
+    func height() -> Int { return self.box.bottom - self.box.top }
+
+    mutating func spend(_ amount: Int) -> Result<(), ShapeError> {
+        self.work += amount
+        if self.work > max_paint_work { return .err(failure(.limit, 0)) }
+        return .ok(())
+    }
+    // Tell whether to draw a node. One that is already being drawn has no meaning and is left out.
+    mutating func enter(_ p: Int) -> Result<Bool, ShapeError> {
+        self.nodes += 1
+        if self.active.count() >= max_paint_depth || self.nodes > max_paint_nodes { return .err(failure(.limit, 0)) }
+        for i in 0..<self.active.count() { if self.active[i] == p { return .ok(false) } }
+        append(&self.active, p)?
+        return .ok(true)
+    }
+    mutating func leave() { self.active.truncate(count: self.active.count() - 1) }
+    mutating func picture() -> Result<PaintedGlyph, ShapeError> {
+        var coverage = blank_mask(self.width(), self.height())?
+        for i in 0..<coverage.count() { coverage[i] = self.canvas[i * 4 + 3] }
+        let pixels = core.replace(&self.canvas, allocate<u8>(0, core.system_allocator())?)
+        return .ok(PaintedGlyph(mask: GlyphMask(left: self.box.left, top: self.box.top, width: self.width(), height: self.height(),
+            coverage: freeze(consume coverage)?, color: .some(freeze(consume pixels)?)), inked: self.inked))
+    }
+    func offset(_ p: Int) -> Result<Int, ShapeError> { return cff_offset(self.source, p, 3) }
+    func delta(_ base: Int, _ i: Int) -> Result<f64, ShapeError> {
+        guard let coords = self.face.coords_ else { return .ok(0.0) }
+        if base == no_variation { return .ok(0.0) }
+        let store = self.source.u32(30)?
+        if store == 0 { return .ok(0.0) }
+        return store_delta(self.source, store, delta_index(self.source, self.source.u32(26)?, base + i)?, coords.span())
+    }
+    // A signed 16-bit field with its variation, where one is worth unit.
+    func value(_ p: Int, _ unit: f64, _ base: Int, _ i: Int) -> Result<f64, ShapeError> {
+        return .ok((f64(self.source.i16(p)?) + self.delta(base, i)?) / unit)
+    }
+    // Premultiplied, from 0 to 255.
+    mutating func entry(_ index: Int, _ opacity: f64) -> Result<Color, ShapeError> {
+        var ink = self.ink
+        if index == foreground_entry { self.inked = true; ink.alpha = 255 }
+        else { ink = palette_color(self.face, index, self.palette)? }
+        let alpha = f64(ink.alpha) * core.max(0.0, core.min(1.0, opacity))
+        return .ok([f64(ink.red) * alpha / 255.0, f64(ink.green) * alpha / 255.0, f64(ink.blue) * alpha / 255.0, alpha])
+    }
+    mutating func ramp(_ p: Int, _ varied: Bool) -> Result<ColorRamp, ShapeError> {
+        let count = self.source.u16(p + 1)?
+        let size = if varied { 10 } else { 6 }
+        if !self.source.contains(p + 3, count * size) { return .err(failure(.invalid_font, p)) }
+        self.spend(count)?
+        let extend = read_byte(self.source, p)?
+        var stops = allocate<PaintStop>(count, core.system_allocator())?
+        var sorted = true
+        for i in 0..<count {
+            let q = p + 3 + i * size
+            let base = if varied { self.source.u32(q + 6)? } else { no_variation }
+            let at = self.value(q, 16384.0, base, 0)?
+            let color = self.entry(self.source.u16(q + 2)?, self.value(q + 4, 16384.0, base, 1)?)?
+            if i > 0 && stops[i - 1].at > at { sorted = false }
+            append(&stops, PaintStop(at: at, color: color))?
+        }
+        if !sorted {
+            // Variations can move stops past each other. Stops that share a position keep their order.
+            for i in 1..<count {
+                var j = i
+                while j > 0 && stops[j - 1].at > stops[j].at {
+                    self.spend(1)?
+                    let other = stops[j]
+                    stops[j] = stops[j - 1]
+                    stops[j - 1] = other
+                    j -= 1
+                }
+            }
+        }
+        return .ok(ColorRamp(extend: if extend > 2 { 0 } else { extend }, stops: freeze(consume stops)?))
+    }
+
+    func matrix(_ p: Int, _ kind: Int) -> Result<Transform?, ShapeError> {
+        if kind < 12 || kind > 31 { return .ok(.none) }
+        let varied = kind % 2 == 1
+        if kind < 14 {
+            let q = p + self.offset(p + 4)?
+            let base = if varied { self.source.u32(q + 24)? } else { no_variation }
+            var v = [0.0; 6]
+            for i in 0..<6 {
+                var raw = self.source.u32(q + i * 4)?
+                if raw >= 0x80000000 { raw -= 0x100000000 }
+                v[i] = (f64(raw) + self.delta(base, i)?) / 65536.0
+            }
+            return .ok(.some(Transform(xx: v[0], xy: v[2], yx: v[1], yy: v[3], tx: v[4], ty: v[5])))
+        }
+        let group = (kind - 14) / 2
+        let own = if group == 3 || group == 4 || group == 5 || group == 6 { 1 } else { 2 }
+        let centered = group == 2 || group == 4 || group == 6 || group == 8
+        let base = if varied { self.source.u32(p + 4 + own * 2 + (if centered { 4 } else { 0 }))? } else { no_variation }
+        let unit = if group == 0 { 1.0 } else { 16384.0 }
+        let a = self.value(p + 4, unit, base, 0)?
+        let b = if own == 2 { self.value(p + 6, unit, base, 1)? } else { a }
+        if group == 0 { return .ok(.some(Transform(tx: a, ty: b))) }
+        var m = Transform(xx: a, yy: b)
+        if group == 5 || group == 6 { m = rotation(a * half_turn) }
+        if group >= 7 { m = Transform(xy: -math.tan(a * half_turn), yx: math.tan(b * half_turn)) }
+        if centered {
+            let x = self.value(p + 4 + own * 2, 1.0, base, own)?
+            let y = self.value(p + 6 + own * 2, 1.0, base, own + 1)?
+            m = Transform(tx: -x, ty: -y).then(m).then(Transform(tx: x, ty: y))
+        }
+        return .ok(.some(m))
+    }
+    func root(_ glyph: Int) -> Result<Int, ShapeError> {
+        let list = self.source.u32(14)?
+        let count = self.source.u32(list)?
+        if !self.source.contains(list + 4, count * 6) { return .err(failure(.invalid_font, list)) }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.source.u16(list + 4 + mid * 6)? < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == count || self.source.u16(list + 4 + lo * 6)? != glyph { return .ok(0) }
+        return .ok(list + self.source.u32(list + 6 + lo * 6)?)
+    }
+    func layer(_ index: Int) -> Result<Int, ShapeError> {
+        let list = self.source.u32(18)?
+        if list == 0 || index >= self.source.u32(list)? { return .err(failure(.invalid_font, 18)) }
+        return .ok(list + self.source.u32(list + 4 + index * 4)?)
+    }
+    func clip_box(_ glyph: Int) -> Result<[f64; 4]?, ShapeError> {
+        let list = self.source.u32(22)?
+        if list == 0 { return .ok(.none) }
+        let count = self.source.u32(list + 1)?
+        if !self.source.contains(list + 5, count * 7) { return .err(failure(.invalid_font, list)) }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.source.u16(list + 7 + mid * 7)? < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == count || self.source.u16(list + 5 + lo * 7)? > glyph { return .ok(.none) }
+        let p = list + self.offset(list + 9 + lo * 7)?
+        let format = read_byte(self.source, p)?
+        if format < 1 || format > 2 { return .ok(.none) }
+        let base = if format == 2 { self.source.u32(p + 9)? } else { no_variation }
+        var out = [0.0; 4]
+        for i in 0..<4 { out[i] = f64(self.source.i16(p + 1 + i * 2)?) + core.floor(self.delta(base, i)? + 0.5) }
+        return .ok(.some(out))
+    }
+
+    // An axis can turn a slant into an endless one. Such a shape has no pixels.
+    func scan(_ path: borrowing Outline, _ place: Transform, _ window: PixelBox?) -> Result<GlyphMask, ShapeError> {
+        let most = f64(max_mask_pixels)
+        for edge in path.edges.span() {
+            let p = place.apply(edge.a)
+            if !(core.abs(p[0]) < most && core.abs(p[1]) < most) {
+                return .ok(GlyphMask(left: 0, top: 0, width: 0, height: 0, coverage: freeze(blank_mask(0, 0)?)?))
+            }
+        }
+        return scan_outline(path, place, 0, window)
+    }
+    func outline(_ glyph: Int, _ place: Transform, _ window: PixelBox?) -> Result<GlyphMask, ShapeError> {
+        if glyph >= self.face.glyph_count() { return .err(failure(.invalid_font, glyph)) }
+        let scale = core.max(core.abs(place.xx) + core.abs(place.xy), core.abs(place.yx) + core.abs(place.yy))
+        var path = Outline(keep_all: true, edges: allocate<Edge>(32, core.system_allocator())?,
+            tolerance: flatness_pixels / core.max(scale, 1.0e-6))
+        if self.face.has_table(tag("glyf")) { tt_outline(self.face, glyph, &path)? } else { cff_outline(self.face, glyph, &path)? }
+        return self.scan(path, place, window)
+    }
+
+    mutating func narrow(_ mask: borrowing GlyphMask) -> Result<Bool, ShapeError> {
+        self.spend(mask.width * mask.height)?
+        if mask.width == 0 || mask.height == 0 { return .ok(false) }
+        if let outer = self.clip { self.clip = .some(common_mask(mask, outer)?) } else { self.clip = .some(mask) }
+        return .ok(true)
+    }
+    mutating func clip_to(_ corners: [f64; 4], _ place: Transform) -> Result<Bool, ShapeError> {
+        var path = Outline(keep_all: true, edges: allocate<Edge>(4, core.system_allocator())?, tolerance: 1.0)
+        path.current = [corners[0], corners[1]]
+        segment(&path, [corners[2], corners[1]])?
+        segment(&path, [corners[2], corners[3]])?
+        segment(&path, [corners[0], corners[3]])?
+        segment(&path, [corners[0], corners[1]])?
+        return self.narrow(self.scan(path, place, .some(self.box))?)
+    }
+
+    mutating func reach(_ p: Int, _ place: Transform) -> Result<PaintReach, ShapeError> {
+        if !self.enter(p)? { return .ok(PaintReach(bounded: true)) }
+        let found = self.node_reach(p, place)?
+        self.leave()
+        return .ok(found)
+    }
+    mutating func node_reach(_ p: Int, _ place: Transform) -> Result<PaintReach, ShapeError> {
+        let kind = read_byte(self.source, p)?
+        if let step = self.matrix(p, kind)? { return self.reach(p + self.offset(p + 1)?, step.then(place)) }
+        if kind == 1 {
+            let first = self.source.u32(p + 2)?
+            var bounded = true
+            var box: PixelBox? = .none
+            for i in 0..<read_byte(self.source, p + 1)? {
+                let part = self.reach(self.layer(first + i)?, place)?
+                if !part.bounded { bounded = false }
+                box = joined(box, part.box)
+            }
+            return .ok(PaintReach(bounded: bounded, box: box))
+        }
+        if kind >= 2 && kind <= 9 { return .ok(PaintReach(bounded: false)) }
+        if kind == 10 {
+            let mask = self.outline(self.source.u16(p + 4)?, place, .none)?
+            self.spend(mask.width * mask.height)?
+            if mask.width == 0 || mask.height == 0 { return .ok(PaintReach(bounded: true)) }
+            return .ok(PaintReach(bounded: true, box: .some(PixelBox(left: mask.left, top: mask.top,
+                right: mask.left + mask.width, bottom: mask.top + mask.height))))
+        }
+        if kind == 11 {
+            let glyph = self.source.u16(p + 1)?
+            let next = self.root(glyph)?
+            if next == 0 { return .ok(PaintReach(bounded: true)) }
+            if let clip = self.clip_box(glyph)? { return .ok(PaintReach(bounded: true, box: placed_box(clip, place)?)) }
+            return self.reach(next, place)
+        }
+        if kind == 32 {
+            let mode = read_byte(self.source, p + 4)?
+            let source = self.reach(p + self.offset(p + 1)?, place)?
+            let backdrop = self.reach(p + self.offset(p + 5)?, place)?
+            var bounded = source.bounded && backdrop.bounded
+            if mode == 0 || mode > 27 { bounded = true }
+            else if mode == 1 || mode == 7 { bounded = source.bounded }
+            else if mode == 2 || mode == 8 { bounded = backdrop.bounded }
+            else if mode == 5 || mode == 6 { bounded = source.bounded || backdrop.bounded }
+            return .ok(PaintReach(bounded: bounded, box: joined(source.box, backdrop.box)))
+        }
+        return .ok(PaintReach(bounded: true))
+    }
+
+    mutating func draw(_ p: Int, _ place: Transform) -> Result<(), ShapeError> {
+        if self.enter(p)? {
+            self.draw_node(p, place)?
+            self.leave()
+        }
+        return .ok(())
+    }
+    mutating func draw_node(_ p: Int, _ place: Transform) -> Result<(), ShapeError> {
+        let kind = read_byte(self.source, p)?
+        if let step = self.matrix(p, kind)? { return self.draw(p + self.offset(p + 1)?, step.then(place)) }
+        if kind == 1 {
+            let first = self.source.u32(p + 2)?
+            for i in 0..<read_byte(self.source, p + 1)? { self.draw(self.layer(first + i)?, place)? }
+        } else if kind == 2 || kind == 3 {
+            let base = if kind == 3 { self.source.u32(p + 5)? } else { no_variation }
+            let color = self.entry(self.source.u16(p + 1)?, self.value(p + 3, 16384.0, base, 0)?)?
+            return self.fill(PaintFill(kind: fill_solid, color: color), .none, place)
+        } else if kind >= 4 && kind <= 9 {
+            return self.gradient(p, kind, place)
+        } else if kind == 10 {
+            let mask = self.outline(self.source.u16(p + 4)?, place, .some(self.box))?
+            let before = self.clip
+            if !self.narrow(mask)? { return .ok(()) }
+            self.draw(p + self.offset(p + 1)?, place)?
+            self.clip = before
+        } else if kind == 11 {
+            // A glyph keeps to its own box wherever it is reused.
+            let glyph = self.source.u16(p + 1)?
+            let next = self.root(glyph)?
+            if next == 0 { return .ok(()) }
+            let before = self.clip
+            if let corners = self.clip_box(glyph)? { if !self.clip_to(corners, place)? { return .ok(()) } }
+            self.draw(next, place)?
+            self.clip = before
+        } else if kind == 32 {
+            // Both sides are drawn alone and whole. The clip then applies once, to what they make.
+            let outer = self.clip
+            self.clip = .none
+            let size = self.width() * self.height()
+            self.spend(size * 4)?
+            let fresh = blank_mask(self.width() * 4, self.height())?
+            var below = core.replace(&self.canvas, consume fresh)
+            self.draw(p + self.offset(p + 5)?, place)?
+            let empty = blank_mask(self.width() * 4, self.height())?
+            var backdrop = core.replace(&self.canvas, consume empty)
+            self.draw(p + self.offset(p + 1)?, place)?
+            blend_pixels(&backdrop, self.canvas.span(), read_byte(self.source, p + 4)?)
+            self.clip = outer
+            for y in 0..<self.height() {
+                for x in 0..<self.width() {
+                    let q = (y * self.width() + x) * 4
+                    let cover = mask_at(outer, self.box.left + x, self.box.top + y)
+                    if cover == 0 || backdrop[q + 3] == 0 { continue }
+                    let color: Color = [f64(backdrop[q]), f64(backdrop[q + 1]), f64(backdrop[q + 2]), f64(backdrop[q + 3])]
+                    cover_pixel(&below, q, color * (f64(cover) / 255.0))
+                }
+            }
+            self.canvas = consume below
+        }
+        return .ok(())
+    }
+
+    mutating func gradient(_ p: Int, _ kind: Int, _ place: Transform) -> Result<(), ShapeError> {
+        let varied = kind % 2 == 1
+        let sweep = kind >= 8
+        let base = if varied { self.source.u32(p + (if sweep { 12 } else { 16 }))? } else { no_variation }
+        let ramp = self.ramp(p + self.offset(p + 1)?, varied)?
+        if ramp.stops.count() == 0 { return .ok(()) }
+        var v = [0.0; 6]
+        if sweep {
+            for i in 0..<4 { v[i] = self.value(p + 4 + i * 2, if i < 2 { 1.0 } else { 16384.0 }, base, i)? }
+            v[2] = (v[2] + 1.0) * half_turn
+            v[3] = (v[3] + 1.0) * half_turn
+            if v[2] == v[3] && ramp.extend != 0 { return .ok(()) }
+            return self.fill(PaintFill(kind: fill_sweep, values: v), .some(ramp), place)
+        }
+        for i in 0..<6 {
+            let radius = kind >= 6 && (i == 2 || i == 5)
+            v[i] = (if radius { f64(self.source.u16(p + 4 + i * 2)?) } else { f64(self.source.i16(p + 4 + i * 2)?) }) + self.delta(base, i)?
+            if radius { v[i] = core.max(0.0, v[i]) }
+        }
+        if kind >= 6 {
+            if v[0] == v[3] && v[1] == v[4] && v[2] == v[5] { return .ok(()) }
+            return self.fill(PaintFill(kind: fill_radial, values: v), .some(ramp), place)
+        }
+        // The third point turns the color bands. Keep the part of the line across them.
+        let x = v[2] - v[0]
+        let y = v[3] - v[1]
+        let bx = v[4] - v[0]
+        let by = v[5] - v[1]
+        if x * by - y * bx == 0.0 { return .ok(()) }
+        let along = (x * bx + y * by) / (bx * bx + by * by)
+        let ax = x - along * bx
+        let ay = y - along * by
+        let length = ax * ax + ay * ay
+        if !(length > 0.0) { return .ok(()) }
+        v[2] = ax / length
+        v[3] = ay / length
+        return self.fill(PaintFill(kind: fill_linear, values: v), .some(ramp), place)
+    }
+
+    mutating func fill(_ paint: PaintFill, _ ramp: ColorRamp?, _ place: Transform) -> Result<(), ShapeError> {
+        var box = self.box
+        if let clip = self.clip {
+            box = PixelBox(left: core.max(box.left, clip.left), top: core.max(box.top, clip.top),
+                right: core.min(box.right, clip.left + clip.width), bottom: core.min(box.bottom, clip.top + clip.height))
+        }
+        if box.empty() { return .ok(()) }
+        self.spend((box.right - box.left) * (box.bottom - box.top))?
+        let determinant = place.xx * place.yy - place.xy * place.yx
+        if paint.kind != fill_solid && !(core.abs(determinant) > 1.0e-12) { return .ok(()) }
+        let wide = self.width()
+        let v = paint.values
+        for y in box.top..<box.bottom {
+            for x in box.left..<box.right {
+                let cover = mask_at(self.clip, x, y)
+                if cover == 0 { continue }
+                var color = paint.color
+                if paint.kind != fill_solid, let colors = ramp {
+                    let dx = f64(x) + 0.5 - place.tx
+                    let dy = f64(y) + 0.5 - place.ty
+                    let u = (place.yy * dx - place.xy * dy) / determinant - v[0]
+                    let w = (place.xx * dy - place.yx * dx) / determinant - v[1]
+                    var at = 0.0
+                    if paint.kind == fill_linear { at = u * v[2] + w * v[3] }
+                    else if paint.kind == fill_sweep {
+                        var angle = math.atan2(w, u)
+                        if angle < 0.0 { angle += 2.0 * half_turn }
+                        at = if v[2] == v[3] { if angle < v[2] { -1.0e9 } else { 1.0e9 } } else { (angle - v[2]) / (v[3] - v[2]) }
+                    } else {
+                        guard let hit = circle_position(u, w, v) else { continue }
+                        at = hit
+                    }
+                    color = colors.paint(at)
+                }
+                cover_pixel(&self.canvas, ((y - self.box.top) * wide + x - self.box.left) * 4, color * (f64(cover) * paint.opacity / 255.0))
+            }
+        }
+        return .ok(())
+    }
+}
+// Circles run from the first to the second and beyond. The last one through a point is on top.
+func circle_position(_ x: f64, _ y: f64, _ v: [f64; 6]) -> f64? {
+    let cx = v[3] - v[0]
+    let cy = v[4] - v[1]
+    let grow = v[5] - v[2]
+    let a = cx * cx + cy * cy - grow * grow
+    let b = x * cx + y * cy + v[2] * grow
+    let c = x * x + y * y - v[2] * v[2]
+    if core.abs(a) < 1.0e-9 {
+        if core.abs(b) < 1.0e-9 { return .none }
+        let t = c / (2.0 * b)
+        return if v[2] + t * grow >= 0.0 { .some(t) } else { .none }
+    }
+    let inside = b * b - a * c
+    if inside < 0.0 { return .none }
+    let root = core.sqrt(inside)
+    let one = (b + root) / a
+    let two = (b - root) / a
+    let high = core.max(one, two)
+    if v[2] + high * grow >= 0.0 { return .some(high) }
+    let low = core.min(one, two)
+    return if v[2] + low * grow >= 0.0 { .some(low) } else { .none }
+}
+func placed_box(_ clip: [f64; 4], _ place: Transform) -> Result<PixelBox?, ShapeError> {
+    if !(clip[2] > clip[0] && clip[3] > clip[1]) { return .ok(.none) }
+    var low = place.apply([clip[0], clip[1]])
+    var high = low
+    for n in 1..<4 {
+        let p = place.apply([if n % 2 == 0 { clip[0] } else { clip[2] }, if n < 2 { clip[1] } else { clip[3] }])
+        for axis in 0..<2 {
+            low[axis] = core.min(low[axis], p[axis])
+            high[axis] = core.max(high[axis], p[axis])
+        }
+    }
+    let most = f64(max_mask_pixels)
+    if !(low[0] > -most && low[1] > -most && high[0] < most && high[1] < most) { return .ok(.none) }
+    return .ok(.some(PixelBox(left: Int(core.floor(low[0])), top: Int(core.floor(low[1])),
+        right: Int(core.ceil(high[0])), bottom: Int(core.ceil(high[1])))))
+}
+func joined(_ a: PixelBox?, _ b: PixelBox?) -> PixelBox? {
+    guard let first = a else { return b }
+    guard let second = b else { return a }
+    return .some(first.with(second))
+}
+func mask_at(_ mask: borrowing GlyphMask?, _ x: Int, _ y: Int) -> Int {
+    guard let m = mask else { return 255 }
+    let column = x - m.left
+    let row = y - m.top
+    if column < 0 || row < 0 || column >= m.width || row >= m.height { return 0 }
+    return Int(m.coverage[row * m.width + column])
+}
+func common_mask(_ a: borrowing GlyphMask, _ b: borrowing GlyphMask) -> Result<GlyphMask, ShapeError> {
+    let left = core.max(a.left, b.left)
+    let top = core.max(a.top, b.top)
+    let width = core.max(0, core.min(a.left + a.width, b.left + b.width) - left)
+    let height = core.max(0, core.min(a.top + a.height, b.top + b.height) - top)
+    var out = blank_mask(width, height)?
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = Int(a.coverage[(top + y - a.top) * a.width + left + x - a.left])
+            let j = Int(b.coverage[(top + y - b.top) * b.width + left + x - b.left])
+            out[y * width + x] = u8((i * j + 127) / 255)
+        }
+    }
+    return .ok(GlyphMask(left: left, top: top, width: width, height: height, coverage: freeze(consume out)?))
+}
+func cover_pixel(_ pixels: inout core.Buffer<u8>, _ at: Int, _ color: Color) {
+    let keep = 1.0 - color[3] / 255.0
+    for c in 0..<4 { pixels[at + c] = u8(core.max(0, core.min(255, Int(color[c] + f64(pixels[at + c]) * keep + 0.5)))) }
+}
+
+// Blend the source over the backdrop, which receives the result. Both are premultiplied.
+func blend_pixels(_ backdrop: inout core.Buffer<u8>, _ source: ReadSpan<u8>, _ mode: Int) {
+    var at = 0
+    while at < source.count {
+        let s: Color = [f64(source[at]), f64(source[at + 1]), f64(source[at + 2]), f64(source[at + 3])]
+        let d: Color = [f64(backdrop[at]), f64(backdrop[at + 1]), f64(backdrop[at + 2]), f64(backdrop[at + 3])]
+        let out = blend_color(s / 255.0, d / 255.0, mode) * 255.0
+        for c in 0..<4 { backdrop[at + c] = u8(core.max(0, core.min(255, Int(out[c] + 0.5)))) }
+        at += 4
+    }
+}
+func blend_color(_ s: Color, _ d: Color, _ mode: Int) -> Color {
+    let sa = s[3]
+    let da = d[3]
+    switch mode {
+        case 1: return s
+        case 2: return d
+        case 3: return s + d * (1.0 - sa)
+        case 4: return d + s * (1.0 - da)
+        case 5: return s * da
+        case 6: return d * sa
+        case 7: return s * (1.0 - da)
+        case 8: return d * (1.0 - sa)
+        case 9: return s * da + d * (1.0 - sa)
+        case 10: return d * sa + s * (1.0 - da)
+        case 11: return s * (1.0 - da) + d * (1.0 - sa)
+        case 12:
+            var sum = s + d
+            for c in 0..<4 { sum[c] = core.min(1.0, sum[c]) }
+            return sum
+        default: let _ = 0
+    }
+    if mode < 13 || mode > 27 { return [0.0; 4] }
+    let cs = if sa > 0.0 { s / sa } else { s }
+    let cd = if da > 0.0 { d / da } else { d }
+    var mixed: Color = [0.0; 4]
+    if mode < 24 { for c in 0..<3 { mixed[c] = blend_channel(cs[c], cd[c], mode) } }
+    else if mode == 24 { mixed = with_luminosity(with_saturation(cs, saturation(cd)), luminosity(cd)) }
+    else if mode == 25 { mixed = with_luminosity(with_saturation(cd, saturation(cs)), luminosity(cd)) }
+    else if mode == 26 { mixed = with_luminosity(cs, luminosity(cd)) }
+    else { mixed = with_luminosity(cd, luminosity(cs)) }
+    var out = s * (1.0 - da) + d * (1.0 - sa) + mixed * (sa * da)
+    out[3] = sa + da - sa * da
+    return out
+}
+func blend_channel(_ s: f64, _ d: f64, _ mode: Int) -> f64 {
+    switch mode {
+        case 13: return s + d - s * d
+        case 14: return blend_channel(d, s, 19)
+        case 15: return core.min(s, d)
+        case 16: return core.max(s, d)
+        case 17: return if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { core.min(1.0, d / (1.0 - s)) }
+        case 18: return if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - core.min(1.0, (1.0 - d) / s) }
+        case 19: return if s <= 0.5 { 2.0 * s * d } else { 1.0 - 2.0 * (1.0 - s) * (1.0 - d) }
+        case 20:
+            if s <= 0.5 { return d - (1.0 - 2.0 * s) * d * (1.0 - d) }
+            let root = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { core.sqrt(d) }
+            return d + (2.0 * s - 1.0) * (root - d)
+        case 21: return core.abs(s - d)
+        case 22: return s + d - 2.0 * s * d
+        default: return s * d
+    }
+}
+func luminosity(_ c: Color) -> f64 { return 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+func saturation(_ c: Color) -> f64 {
+    return core.max(c[0], core.max(c[1], c[2])) - core.min(c[0], core.min(c[1], c[2]))
+}
+func with_luminosity(_ color: Color, _ wanted: f64) -> Color {
+    var c = color
+    let shift = wanted - luminosity(c)
+    for i in 0..<3 { c[i] += shift }
+    // Pull a color that left the range back toward its gray.
+    let low = core.min(c[0], core.min(c[1], c[2]))
+    let high = core.max(c[0], core.max(c[1], c[2]))
+    if low < 0.0 && wanted > low { for i in 0..<3 { c[i] = wanted + (c[i] - wanted) * wanted / (wanted - low) } }
+    if high > 1.0 && high > wanted { for i in 0..<3 { c[i] = wanted + (c[i] - wanted) * (1.0 - wanted) / (high - wanted) } }
+    return c
+}
+func with_saturation(_ color: Color, _ wanted: f64) -> Color {
+    let low = core.min(color[0], core.min(color[1], color[2]))
+    let range = saturation(color)
+    if !(range > 0.0) { return [0.0; 4] }
+    var c = color
+    for i in 0..<3 { c[i] = (c[i] - low) * wanted / range }
+    return c
+}
+
+extension FontFace {
+    public func has_color_paints() -> Bool { return self.has_color_graphs() || self.has_svg() }
+    func has_color_graphs() -> Bool {
+        if !self.has_table(tag("COLR")) { return false }
+        guard case .ok(let colr) = self.table(tag("COLR")), case .ok(let version) = colr.u16(0) else { return false }
+        if version != 1 { return false }
+        guard case .ok(let list) = colr.u32(14) else { return false }
+        if list == 0 { return false }
+        guard case .ok(let count) = colr.u32(list) else { return false }
+        return count > 0
+    }
+    func painted_height(_ glyph: Int) -> Result<[f64; 2]?, ShapeError> {
+        let alloc = core.system_allocator()
+        let painter = GlyphPainter(face: self, source: self.table(tag("COLR"))?, palette: 0, ink: Ink(),
+            box: PixelBox(left: 0, top: 0, right: 0, bottom: 0), canvas: allocate<u8>(0, alloc)?, active: allocate<Int>(0, alloc)?)
+        if painter.root(glyph)? == 0 { return .ok(.none) }
+        guard let box = painter.clip_box(glyph)? else { return .ok(.none) }
+        return .ok(.some([box[1], box[3]]))
+    }
+    // Draw a glyph whose colors form a graph, or return none for an ordinary glyph.
+    // The transform takes font units to pixels. The ink replaces the palette's text color.
+    func painted_glyph(_ glyph: Int, _ place: Transform, _ palette: Int, _ ink: Ink, _ cache: inout SvgCache)
+        -> Result<PaintedGlyph?, ShapeError> {
+        if self.has_color_graphs(), let painted = self.graph_glyph(glyph, place, palette, ink)? { return .ok(.some(painted)) }
+        if !self.has_svg() { return .ok(.none) }
+        if self.has_color_layers(), let _ = self.color_glyph(glyph)? { return .ok(.none) }
+        return self.svg_glyph(glyph, place, palette, ink, &cache)
+    }
+    func graph_glyph(_ glyph: Int, _ place: Transform, _ palette: Int, _ ink: Ink) -> Result<PaintedGlyph?, ShapeError> {
+        let alloc = core.system_allocator()
+        var painter = GlyphPainter(face: self, source: self.table(tag("COLR"))?, palette: palette, ink: ink,
+            box: PixelBox(left: 0, top: 0, right: 0, bottom: 0), canvas: allocate<u8>(0, alloc)?,
+            active: allocate<Int>(16, alloc)?)
+        let root = painter.root(glyph)?
+        if root == 0 { return .ok(.none) }
+        let empty = GlyphMask(left: 0, top: 0, width: 0, height: 0, coverage: freeze(blank_mask(0, 0)?)?)
+        var box: PixelBox? = .none
+        let corners = painter.clip_box(glyph)?
+        if let clip = corners {
+            box = placed_box(clip, place)?
+        } else {
+            let reach = painter.reach(root, place)?
+            if reach.bounded { box = reach.box }
+            painter.nodes = 0
+        }
+        guard let bounds = box else { return .ok(.some(PaintedGlyph(mask: empty, inked: false))) }
+        if bounds.empty() { return .ok(.some(PaintedGlyph(mask: empty, inked: false))) }
+        let width = bounds.right - bounds.left
+        let height = bounds.bottom - bounds.top
+        if width > max_mask_pixels / 4 / height { return .err(failure(.limit, glyph)) }
+        painter.box = bounds
+        painter.canvas = blank_mask(width * 4, height)?
+        // A turned box no longer matches the pixel grid, so cut its corners off.
+        if let clip = corners, (place.xy != 0.0 || place.yx != 0.0) && (place.xx != 0.0 || place.yy != 0.0) {
+            if !painter.clip_to(clip, place)? { return .ok(.some(PaintedGlyph(mask: empty, inked: false))) }
+        }
+        painter.draw(root, place)?
+        return .ok(.some(painter.picture()?))
+    }
+}

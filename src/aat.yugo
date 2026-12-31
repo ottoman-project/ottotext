@@ -1,0 +1,239 @@
+import core
+import text
+import unicode
+
+const deleted_glyph: Int = 0xffff
+// Entries of every machine share this flag, which keeps the machine at the same glyph.
+const machine_stay: Int = 0x4000
+
+func morx_lookup(_ r: Reader, _ base: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    return lookup_unit(r, base, glyph, 2)
+}
+func lookup_unit(_ r: Reader, _ base: Int, _ glyph: Int, _ width: Int) -> Result<Int, ShapeError> {
+    let format = r.u16(base)?
+    if format == 0 {
+        if !r.contains(base + 2 + glyph * width, width) { return .ok(-1) }
+        return lookup_value_at(r, base + 2 + glyph * width, width)
+    }
+    if format == 8 || format == 10 {
+        let head = if format == 10 { base + 2 } else { base }
+        let size = if format == 10 { r.u16(base + 2)? } else { width }
+        let first = r.u16(head + 2)?
+        if glyph < first || glyph >= first + r.u16(head + 4)? { return .ok(-1) }
+        let p = head + 6 + (glyph - first) * size
+        if !r.contains(p, size) || size > 4 { return .err(failure(.invalid_font, base)) }
+        var value = 0
+        for i in 0..<size { value = (value << 8) | Int(r.data[p + i]) }
+        return .ok(value)
+    }
+    if format != 2 && format != 4 && format != 6 { return .err(failure(.unsupported_lookup, base)) }
+    let size = r.u16(base + 2)?
+    if size < (if format == 6 { 2 + width } else if format == 4 { 6 } else { 4 + width }) { return .err(failure(.invalid_font, base)) }
+    var lo = 0
+    var hi = r.u16(base + 4)?
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let p = base + 12 + mid * size
+        let last = r.u16(p)?
+        let first = if format == 6 { last } else { r.u16(p + 2)? }
+        if glyph > last { lo = mid + 1 }
+        else if glyph < first { hi = mid }
+        // The binary search table can end with a sentinel, which is not a real entry.
+        else if last == deleted_glyph && first == deleted_glyph { return .ok(-1) }
+        else if format == 6 { return lookup_value_at(r, p + 2, width) }
+        else if format == 2 { return lookup_value_at(r, p + 4, width) }
+        else { return lookup_value_at(r, base + r.u16(p + 4)? + (glyph - first) * width, width) }
+    }
+    return .ok(-1)
+}
+func lookup_value_at(_ r: Reader, _ p: Int, _ width: Int) -> Result<Int, ShapeError> {
+    return if width == 4 { r.u32(p) } else { r.u16(p) }
+}
+
+enum MachineKind: core.Equatable {
+    case rearrange
+    case replace
+    case ligate
+    case insert
+    case kern
+    case old_kern
+}
+struct Machine {
+    // The old kind, from kern tables, has narrower fields and names states by their place.
+    let old: Bool = false
+    let base: Int
+    let classes: Int
+    let class_table: Int
+    let states: Int
+    let entries: Int
+    let entry_size: Int
+
+    // Classes 0 to 3 are end of text, out of bounds, deleted glyph and end of line.
+    func class_of(_ r: Reader, _ glyph: Int) -> Result<Int, ShapeError> {
+        let found = self.listed_class(r, glyph)?
+        return .ok(if found < 0 || found >= self.classes { 1 } else { found })
+    }
+    func listed_class(_ r: Reader, _ glyph: Int) -> Result<Int, ShapeError> {
+        if glyph == deleted_glyph { return .ok(2) }
+        var found = -1
+        if self.old {
+            let first = r.u16(self.class_table)?
+            if glyph >= first && glyph < first + r.u16(self.class_table + 2)? { found = read_byte(r, self.class_table + 4 + glyph - first)? }
+        } else { found = morx_lookup(r, self.class_table, glyph)? }
+        return .ok(found)
+    }
+    // Whether any glyph of the run can take the machine out of its first state or make it act.
+    // Without one, the machine does not run at all, as in HarfBuzz.
+    func begins(_ r: Reader, _ buffer: inout ShapeBuffer, _ kind: MachineKind) -> Result<Bool, ShapeError> {
+        spend(&buffer, buffer.slots.count())?
+        for i in 0..<buffer.slots.count() {
+            let glyph = buffer.slots[i].glyph
+            if i > 0 && buffer.slots[i - 1].glyph == glyph { continue }
+            let found = self.listed_class(r, glyph)?
+            if found < 0 || found >= self.classes { continue }
+            let entry = self.entry(r, 0, found)?
+            let flags = r.u16(entry + 2)?
+            if (flags & 0x8000) != 0 || self.next(r, entry)? != 0 { return .ok(true) }
+            let acts = switch kind {
+                case .rearrange: (flags & 15) != 0
+                case .ligate: (flags & 0x2000) != 0
+                case .replace: r.u16(entry + 4)? != 0xffff || r.u16(entry + 6)? != 0xffff
+                case .insert: (flags & 0x3ff) != 0 && (r.u16(entry + 4)? != 0xffff || r.u16(entry + 6)? != 0xffff)
+                case .kern: r.u16(entry + 4)? != 0xffff
+                case .old_kern: (flags & 0x3fff) != 0
+            }
+            if acts { return .ok(true) }
+        }
+        return .ok(false)
+    }
+    func entry(_ r: Reader, _ state: Int, _ kind: Int) -> Result<Int, ShapeError> {
+        let cell = state * self.classes + kind
+        let index = if self.old { read_byte(r, self.states + cell)? } else { r.u16(self.states + cell * 2)? }
+        return .ok(self.entries + index * self.entry_size)
+    }
+    func next(_ r: Reader, _ entry: Int) -> Result<Int, ShapeError> {
+        let value = r.u16(entry)?
+        return .ok(if self.old { (self.base + value - self.states) / self.classes } else { value })
+    }
+}
+func open_machine(_ r: Reader, _ base: Int, _ entry_size: Int, old: Bool = false) -> Result<Machine, ShapeError> {
+    let classes = if old { r.u16(base)? } else { r.u32(base)? }
+    if classes < 4 || classes > 65535 { return .err(failure(.invalid_font, base)) }
+    if old {
+        return .ok(Machine(old: true, base: base, classes: classes, class_table: base + r.u16(base + 2)?, states: base + r.u16(base + 4)?,
+            entries: base + r.u16(base + 6)?, entry_size: entry_size))
+    }
+    return .ok(Machine(base: base, classes: classes, class_table: base + r.u32(base + 4)?, states: base + r.u32(base + 8)?,
+        entries: base + r.u32(base + 12)?, entry_size: entry_size))
+}
+// How often a machine may stay at a glyph, as in HarfBuzz. After that it always moves on.
+func machine_patience(_ count: Int) -> Int { return core.max(count * 64, 16384) }
+
+// Whether Apple's rules shape this script. The font's OpenType rules come first, if it has any for the script.
+func uses_morx(_ face: borrowing FontFace, _ script: Script) -> Result<Bool, ShapeError> {
+    if !face.has_table(tag("morx")) || face.table(tag("morx"))?.u16(0)? < 2 { return .ok(false) }
+    if !face.has_table(tag("GSUB")) { return .ok(true) }
+    if !indic_script(script) && !arabic_rules(script) && script != .thai && script != .lao { return .ok(false) }
+    let data = face.table(tag("GSUB"))?
+    return .ok(script_offset(data, layout_tag(data, script)?, false)? == 0)
+}
+// Scripts for which HarfBuzz falls back to kern tables and to placing marks by the shapes of the glyphs.
+func plain_script(_ script: Script) -> Bool {
+    return !indic_script(script) && !arabic_rules(script) && script != .thai && script != .lao && script != .hebrew && script != .hangul
+}
+func nonspacing(_ code: Int) -> Bool {
+    let props = properties(code)
+    return (props.flags & 1) != 0 && !props.spacing
+}
+func aat_mark(_ face: borrowing FontFace, _ slot: borrowing Slot) -> Result<Bool, ShapeError> {
+    if slot.glyph == deleted_glyph { return .ok(false) }
+    if let index = face.index_ {
+        if index.classes.count() != 0 { return .ok(glyph_class(face, slot.glyph)? == 3) }
+    }
+    return .ok(!slot.hidden && nonspacing(slot.scalar))
+}
+
+// Combining classes as HarfBuzz changes them, so that marks reach every font in the order that fonts expect.
+func aat_mark_order(_ code: Int) -> Int {
+    let special = universal_mark_order(code)
+    if special > 0 { return special }
+    let combining = properties(code).combining
+    if combining >= 27 && combining <= 32 { return combining + 1 }
+    switch combining {
+        case 33: return 27
+        case 84, 91: return 0
+        case 103: return 3
+        default: return hebrew_order(combining)
+    }
+}
+
+// Map a letter and its marks. Apple's rules expect the letter joined
+// with the marks that fit it, even if the text joined it with others.
+func map_aat_cluster(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, _ cluster: text.View, _ start: Int, _ end: Int,
+    _ allocator: borrowing Allocator) -> Result<(), ShapeError> {
+    var codes = allocate<Int>(8, allocator)?
+    var p = 0
+    while p < text.byte_count(cluster) {
+        let item = core.map_error(text.scalar_at(cluster, at: p), text_error)?
+        var split = false
+        if text.scalar_count(cluster) > 1 || face.nominal_glyph(item.value)? == 0 {
+            let pieces = core.map_error(unicode.normalize(split_text(cluster, p, item.next)?, form: .nfd, max_bytes: 256,
+                allocator: allocator), text_error)?
+            split = text.scalar_count(pieces.view()) > 1
+            var q = 0
+            while split && q < pieces.byte_count() {
+                let piece = core.map_error(text.scalar_at(pieces.view(), at: q), text_error)?
+                if face.nominal_glyph(piece.value)? == 0 { split = false }
+                q = piece.next
+            }
+            q = 0
+            while split && q < pieces.byte_count() {
+                let piece = core.map_error(text.scalar_at(pieces.view(), at: q), text_error)?
+                append(&codes, Int(piece.value))?
+                q = piece.next
+            }
+        }
+        if !split { append(&codes, Int(item.value))? }
+        p = item.next
+    }
+    for i in 1..<codes.count() {
+        let order = aat_mark_order(codes[i])
+        var j = i
+        while order != 0 && j > 0 && aat_mark_order(codes[j - 1]) > order {
+            spend(&buffer, 1)?
+            let saved = codes[j]
+            codes[j] = codes[j - 1]
+            codes[j - 1] = saved
+            j -= 1
+        }
+    }
+    var base = 0
+    var kept = 1
+    for i in 1..<codes.count() {
+        let order = aat_mark_order(codes[i])
+        var whole = 0
+        if (properties(codes[i]).flags & 1) != 0 && (kept == base + 1 || aat_mark_order(codes[kept - 1]) < order) {
+            whole = composed_pair(codes[base], codes[i], allocator)?
+            if whole != 0 && glyph_for(face, whole)? == 0 { whole = 0 }
+        }
+        if whole != 0 { codes[base] = whole; continue }
+        codes[kept] = codes[i]
+        if order == 0 { base = kept }
+        kept += 1
+    }
+    for i in 0..<kept {
+        guard let scalar = core.char_from_u32(u32(codes[i])) else { continue }
+        map_scalar(face, &buffer, scalar, face.nominal_glyph(scalar)?, start, end)?
+    }
+    return .ok(())
+}
+func composed_pair(_ a: Int, _ b: Int, _ allocator: borrowing Allocator) -> Result<Int, ShapeError> {
+    if (scalar_props(b).flags & flag_simple_nfc) != 0 { return .ok(0) }
+    guard let first = core.char_from_u32(u32(a)), let second = core.char_from_u32(u32(b)) else { return .ok(0) }
+    var pair = core.map_error(text.make_mutable(capacity: 8, allocator: allocator), text_error)?
+    core.map_error(pair.append_scalar(first), text_error)?
+    core.map_error(pair.append_scalar(second), text_error)?
+    let whole = core.map_error(unicode.normalize(pair.view(), form: .nfc, max_bytes: 64, allocator: allocator), text_error)?
+    if text.scalar_count(whole.view()) != 1 { return .ok(0) }
+    return .ok(Int(core.map_error(text.scalar_at(whole.view(), at: 0), text_error)?.value))
+}

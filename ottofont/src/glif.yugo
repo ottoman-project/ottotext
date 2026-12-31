@@ -1,0 +1,236 @@
+import core
+import text
+
+func parse_glif(_ bytes: core.Array<u8>) -> Result<Glyph, Problem> {
+    let x = parse_xml(bytes)?
+    if !x.named(0, "glyph") { return .err(x.fail(0, "This is not a glyph file")) }
+    guard let format = x.attribute(0, "format")?, same(format.view(), "1") || same(format.view(), "2") else {
+        return .err(Problem(kind: .unsupported, detail: "This version of the glyph format is not supported"))
+    }
+    guard let name = x.attribute(0, "name")?, valid_name(name.view()) else { return .err(x.fail(0, "This glyph has no usable name")) }
+    var g = blank_glyph(name)
+    var codes = core.buffer<Int>(capacity: 1)
+    var anchors = core.buffer<Anchor>(capacity: 0)
+    var guides = core.buffer<Guide>(capacity: 0)
+    var extra = make_text()
+    var outlined = false
+    var at = x.nodes[0].child
+    while at >= 0 {
+        let start = x.nodes[at].outer.first
+        if x.named(at, "advance") {
+            g.width = x.number(at, "width")? ?? 0.0
+            g.height = x.number(at, "height")? ?? 0.0
+        } else if x.named(at, "unicode") {
+            guard let hex = x.attribute(at, "hex")?, let code = whole_number(text.bytes(hex.view()), 16) else { return .err(x.fail(start, "This code point cannot be read")) }
+            var known = false
+            for c in codes.span() { if c == code { known = true } }
+            if !known { codes.append(code) }
+        } else if x.named(at, "anchor") {
+            guard let px = x.number(at, "x")?, let py = x.number(at, "y")? else { return .err(x.fail(start, "This anchor has no position")) }
+            anchors.append(Anchor(x: px, y: py, name: x.attribute(at, "name")?, color: x.attribute(at, "color")?, identifier: x.attribute(at, "identifier")?))
+        } else if x.named(at, "guideline") {
+            let guide = Guide(x: x.number(at, "x")?, y: x.number(at, "y")?, angle: x.number(at, "angle")?, name: x.attribute(at, "name")?,
+                color: x.attribute(at, "color")?, identifier: x.attribute(at, "identifier")?)
+            if core.is_none(guide.x) && core.is_none(guide.y) { return .err(x.fail(start, "This guide has no position")) }
+            guides.append(guide)
+        } else if x.named(at, "outline") {
+            if outlined { return .err(x.fail(start, "A second outline in one glyph")) }
+            outlined = true
+            read_outline(x, at, &g)?
+        } else if core.is_none(g.image) && x.named(at, "image"), let image = read_image(x, at) {
+            g.image = .some(image)
+        } else {
+            put_literal(&extra, "  ")
+            put_view(&extra, x.raw(x.nodes[at].outer).view())
+            put_literal(&extra, "\n")
+        }
+        at = x.nodes[at].next
+    }
+    g.codes = core.freeze(consume codes)
+    g.anchors = core.freeze(consume anchors)
+    g.guides = core.freeze(consume guides)
+    g.extra = finish_text(consume extra)
+    return .ok(g)
+}
+// An image that makes no sense stays in the file as it is.
+func read_image(_ x: borrowing Xml, _ at: Int) -> PlacedImage? {
+    guard case .ok(let name) = x.attribute(at, "fileName"), let file = name, file.byte_count() > 0, case .ok(let color) = x.attribute(at, "color") else { return .none }
+    for b in text.bytes(file.view()) { if b == b'/' || b < 32 { return .none } }
+    guard case .ok(let xx) = x.number(at, "xScale"), case .ok(let xy) = x.number(at, "xyScale"), case .ok(let yx) = x.number(at, "yxScale"),
+        case .ok(let yy) = x.number(at, "yScale"), case .ok(let dx) = x.number(at, "xOffset"), case .ok(let dy) = x.number(at, "yOffset") else { return .none }
+    return .some(PlacedImage(file: file, place: Placement(xx: xx ?? 1.0, xy: xy ?? 0.0, yx: yx ?? 0.0, yy: yy ?? 1.0, dx: dx ?? 0.0, dy: dy ?? 0.0), color: color))
+}
+func put_placement(_ out: inout text.MutableString, _ p: Placement) {
+    put_number_attribute(&out, "xScale", other_than(p.xx, 1.0))
+    put_number_attribute(&out, "xyScale", other_than(p.xy, 0.0))
+    put_number_attribute(&out, "yxScale", other_than(p.yx, 0.0))
+    put_number_attribute(&out, "yScale", other_than(p.yy, 1.0))
+    put_number_attribute(&out, "xOffset", other_than(p.dx, 0.0))
+    put_number_attribute(&out, "yOffset", other_than(p.dy, 0.0))
+}
+func read_outline(_ x: borrowing Xml, _ outline: Int, _ g: inout Glyph) -> Result<(), Problem> {
+    var contours = core.buffer<Contour>(capacity: 4)
+    var parts = core.buffer<Component>(capacity: 0)
+    var at = x.nodes[outline].child
+    while at >= 0 {
+        if x.named(at, "contour") {
+            var nodes = core.buffer<Node>(capacity: 16)
+            var p = x.nodes[at].child
+            while p >= 0 {
+                let start = x.nodes[p].outer.first
+                guard x.named(p, "point"), let px = x.number(p, "x")?, let py = x.number(p, "y")? else { return .err(x.fail(start, "A point with a position was expected here")) }
+                var kind = PointKind.control
+                if let label = x.attribute(p, "type")? {
+                    let t = label.view()
+                    if same(t, "move") { kind = .move }
+                    else if same(t, "line") { kind = .line }
+                    else if same(t, "curve") { kind = .curve }
+                    else if same(t, "qcurve") { kind = .quadratic }
+                    else if !same(t, "offcurve") { return .err(x.fail(start, "This type of point is not known")) }
+                }
+                var smooth = false
+                if let value = x.attribute(p, "smooth")? { smooth = same(value.view(), "yes") }
+                nodes.append(Node(x: px, y: py, kind: kind, smooth: smooth && kind != .control, name: x.attribute(p, "name")?, identifier: x.attribute(p, "identifier")?))
+                p = x.nodes[p].next
+            }
+            if nodes.count() > 0 {
+                if let detail = contour_fault(nodes.span()) { return .err(x.fail(x.nodes[at].outer.first, detail)) }
+                contours.append(Contour(nodes: core.freeze(consume nodes), identifier: x.attribute(at, "identifier")?))
+            }
+        } else if x.named(at, "component") {
+            guard let base = x.attribute(at, "base")? else { return .err(x.fail(x.nodes[at].outer.first, "This component names no glyph")) }
+            parts.append(Component(base: base, place: Placement(xx: x.number(at, "xScale")? ?? 1.0, xy: x.number(at, "xyScale")? ?? 0.0,
+                yx: x.number(at, "yxScale")? ?? 0.0, yy: x.number(at, "yScale")? ?? 1.0, dx: x.number(at, "xOffset")? ?? 0.0, dy: x.number(at, "yOffset")? ?? 0.0),
+                identifier: x.attribute(at, "identifier")?))
+        } else { return .err(x.fail(x.nodes[at].outer.first, "This does not belong in an outline")) }
+        at = x.nodes[at].next
+    }
+    g.contours = core.freeze(consume contours)
+    g.components = core.freeze(consume parts)
+    return .ok(())
+}
+func contour_fault(_ nodes: ReadSpan<Node>) -> StaticString? {
+    let open = nodes[0].kind == .move
+    var controls = 0
+    // In a closed contour, control points at the end belong to the first point.
+    if !open { while controls < nodes.count && nodes[nodes.count - 1 - controls].kind == .control { controls += 1 } }
+    if controls == nodes.count { return .none }
+    for i in 0..<nodes.count {
+        switch nodes[i].kind {
+            case .control: controls += 1; continue
+            case .move: if i > 0 { return .some("Only the first point can start a contour") }
+            case .line: if controls > 0 { return .some("A line has control points") }
+            case .curve: if controls > 2 { return .some("A cubic curve has more than two control points") }
+            case .quadratic: {}
+        }
+        controls = 0
+    }
+    return if open && controls > 0 { .some("An open contour ends in a control point") } else { .none }
+}
+
+func put_text_attribute(_ out: inout text.MutableString, _ name: StaticString, _ value: text.String?) {
+    guard let v = value else { return }
+    put_literal(&out, " ")
+    put_literal(&out, name)
+    put_literal(&out, "=\"")
+    put_escaped(&out, v.view())
+    put_literal(&out, "\"")
+}
+func put_number_attribute(_ out: inout text.MutableString, _ name: StaticString, _ value: f64?) {
+    guard let v = value else { return }
+    put_literal(&out, " ")
+    put_literal(&out, name)
+    put_literal(&out, "=\"")
+    put_number(&out, v)
+    put_literal(&out, "\"")
+}
+func other_than(_ value: f64, _ usual: f64) -> f64? { return if value == usual { .none } else { .some(value) } }
+func hex_code(_ code: Int) -> text.String {
+    let digits = core.string_bytes("0123456789ABCDEF")
+    var out = make_text()
+    var shift = if code > 0xFFFFF { 20 } else if code > 0xFFFF { 16 } else { 12 }
+    while shift >= 0 {
+        put_scalar_text(&out, Char(u32(digits[(code >> shift) & 15])))
+        shift -= 4
+    }
+    return finish_text(consume out)
+}
+func put_scalar_text(_ out: inout text.MutableString, _ value: Char) { if case .err(_) = out.append_scalar(value) { core.panic("Out of memory") } }
+
+func write_glif(_ g: borrowing Glyph) -> text.String {
+    var out = make_text()
+    put_literal(&out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<glyph")
+    put_text_attribute(&out, "name", .some(g.name))
+    put_literal(&out, " format=\"2\">\n")
+    if g.width != 0.0 || g.height != 0.0 {
+        put_literal(&out, "  <advance")
+        put_number_attribute(&out, "height", other_than(g.height, 0.0))
+        put_number_attribute(&out, "width", other_than(g.width, 0.0))
+        put_literal(&out, "/>\n")
+    }
+    for code in g.codes.span() { put_format(&out, "  <unicode hex=\"\(hex_code(code))\"/>\n") }
+    for guide in g.guides.span() {
+        put_literal(&out, "  <guideline")
+        put_number_attribute(&out, "x", guide.x)
+        put_number_attribute(&out, "y", guide.y)
+        put_number_attribute(&out, "angle", guide.angle)
+        put_text_attribute(&out, "name", guide.name)
+        put_text_attribute(&out, "color", guide.color)
+        put_text_attribute(&out, "identifier", guide.identifier)
+        put_literal(&out, "/>\n")
+    }
+    for anchor in g.anchors.span() {
+        put_literal(&out, "  <anchor")
+        put_number_attribute(&out, "x", .some(anchor.x))
+        put_number_attribute(&out, "y", .some(anchor.y))
+        put_text_attribute(&out, "name", anchor.name)
+        put_text_attribute(&out, "color", anchor.color)
+        put_text_attribute(&out, "identifier", anchor.identifier)
+        put_literal(&out, "/>\n")
+    }
+    if let image = g.image {
+        put_literal(&out, "  <image")
+        put_text_attribute(&out, "fileName", .some(image.file))
+        put_placement(&out, image.place)
+        put_text_attribute(&out, "color", image.color)
+        put_literal(&out, "/>\n")
+    }
+    if g.contours.count() + g.components.count() > 0 { write_outline(&out, g) }
+    put_view(&out, g.extra.view())
+    put_literal(&out, "</glyph>\n")
+    return finish_text(consume out)
+}
+func write_outline(_ out: inout text.MutableString, _ g: borrowing Glyph) {
+    put_literal(&out, "  <outline>\n")
+    for contour in g.contours.span() {
+        put_literal(&out, "    <contour")
+        put_text_attribute(&out, "identifier", contour.identifier)
+        put_literal(&out, ">\n")
+        for node in contour.nodes.span() {
+            put_literal(&out, "      <point")
+            put_number_attribute(&out, "x", .some(node.x))
+            put_number_attribute(&out, "y", .some(node.y))
+            let label: StaticString = switch node.kind {
+                case .move: " type=\"move\""
+                case .line: " type=\"line\""
+                case .curve: " type=\"curve\""
+                case .quadratic: " type=\"qcurve\""
+                case .control: ""
+            }
+            put_literal(&out, label)
+            if node.smooth { put_literal(&out, " smooth=\"yes\"") }
+            put_text_attribute(&out, "name", node.name)
+            put_text_attribute(&out, "identifier", node.identifier)
+            put_literal(&out, "/>\n")
+        }
+        put_literal(&out, "    </contour>\n")
+    }
+    for part in g.components.span() {
+        put_literal(&out, "    <component")
+        put_text_attribute(&out, "base", .some(part.base))
+        put_placement(&out, part.place)
+        put_text_attribute(&out, "identifier", part.identifier)
+        put_literal(&out, "/>\n")
+    }
+    put_literal(&out, "  </outline>\n")
+}

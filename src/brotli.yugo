@@ -1,0 +1,152 @@
+import core
+
+extension LsbBits {
+    mutating func align_zero() -> Result<(), ShapeError> {
+        if self.read((8 - (self.pos & 7)) & 7)? != 0 { return .err(self.invalid()) }
+        return .ok(())
+    }
+
+    mutating func window_bits() -> Result<Int, ShapeError> {
+        if self.read(1)? == 0 { return .ok(16) }
+        let high = self.read(3)?
+        if high != 0 { return .ok(17 + high) }
+        let low = self.read(3)?
+        if low == 1 { return .err(self.invalid()) }
+        return .ok(if low == 0 { 17 } else { 8 + low })
+    }
+
+    mutating func backward_distance(_ code: Int, _ recent: ReadSpan<Int>, _ direct: Int,
+        _ postfix: Int) -> Result<Int, ShapeError> {
+        if code < 4 { return .ok(recent[code]) }
+        if code < 16 {
+            let adjustment = [-1, 1, -2, 2, -3, 3]
+            return .ok(recent[(code - 4) / 6] + adjustment[(code - 4) % 6])
+        }
+        if code < 16 + direct { return .ok(code - 15) }
+        let value = code - 16 - direct
+        let high = value >> postfix
+        let low = value & ((1 << postfix) - 1)
+        let width = 1 + (high >> 1)
+        let base = ((2 + (high & 1)) << width) - 4
+        return .ok(((base + self.read(width)?) << postfix) + low + direct + 1)
+    }
+
+    mutating func compressed_block(_ out: inout core.Buffer<u8>, _ start: Int, _ end: Int,
+        _ window: Int, _ recent: inout [Int; 4]) -> Result<(), ShapeError> {
+        var literals = self.blocks()?
+        var commands = self.blocks()?
+        var distances = self.blocks()?
+        let postfix = self.read(2)?
+        let direct = self.read(4)? << postfix
+        var modes: [Int; 256] = [0; 256]
+        for i in 0..<literals.count { modes[i] = self.read(2)? * 512 }
+        let alloc = out.allocator()
+        guard var literal_map = core.try_buffer_zeroed<u8>(count: 64 * literals.count, allocator: alloc),
+            var distance_map = core.try_buffer_zeroed<u8>(count: 4 * distances.count, allocator: alloc)
+            else { return .err(failure(.allocation, 0)) }
+        let nl = self.context_map(literal_map.mutable_span())?
+        let nd = self.context_map(distance_map.mutable_span())?
+        let lit = self.brotli_codes(nl, 256, alloc)?
+        let cmd = self.brotli_codes(commands.count, 704, alloc)?
+        let dist = self.brotli_codes(nd, 16 + direct + (48 << postfix), alloc)?
+        let context = core.static_bytes(#embed_bytes("assets/brotli_context.bin"))
+
+        // RFC 7932 section 5 partitions the 704 commands into 11 groups of 64.
+        let insert_group = [0,0,0,0,8,8,0,16,8,16,16]
+        let copy_group = [0,8,0,8,0,8,16,0,16,8,16]
+        let insert_base = [0,1,2,3,4,5,6,8,10,14,18,26,34,50,66,98,130,194,322,578,1090,2114,6210,22594]
+        let insert_bits = [0,0,0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,7,8,9,10,12,14,24]
+        let copy_base = [2,3,4,5,6,7,8,9,10,12,14,18,22,30,38,54,70,102,134,198,326,582,1094,2118]
+        let copy_bits = [0,0,0,0,0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,7,8,9,10,24]
+        var pos = start
+        while pos < end {
+            let bit_start = self.pos
+            let command_type = commands.next(&self)?
+            let command = self.symbol(cmd[command_type])?
+            let ins = insert_group[command >> 6] + ((command >> 3) & 7)
+            let cp = copy_group[command >> 6] + (command & 7)
+            let insert = insert_base[ins] + self.read(insert_bits[ins])?
+            let copy = copy_base[cp] + self.read(copy_bits[cp])?
+            if insert > end - pos { return .err(self.invalid()) }
+            for _ in 0..<insert {
+                let block = literals.next(&self)?
+                let last = if pos > 0 { Int(out[pos - 1]) } else { 0 }
+                let prior = if pos > 1 { Int(out[pos - 2]) } else { 0 }
+                let mode = modes[block]
+                let key = context[mode + last] | context[mode + 256 + prior]
+                let tree = Int(literal_map[block * 64 + Int(key)])
+                out[pos] = u8(self.symbol(lit[tree])?)
+                pos += 1
+            }
+            if pos == end { break }
+            var code = 0
+            if command >= 128 {
+                let block = distances.next(&self)?
+                let tree = Int(distance_map[block * 4 + core.min(copy - 2, 3)])
+                code = self.symbol(dist[tree])?
+            }
+            let back = self.backward_distance(code, core.read_span(recent), direct, postfix)?
+            let limit = core.min(window, pos)
+            if back > limit {
+                let next = brotli_word(back - limit - 1, copy, &out, pos, end)?
+                if next == pos && insert == 0 && bit_start == self.pos {
+                    return .err(self.invalid())
+                }
+                pos = next
+            } else {
+                if back <= 0 || copy > end - pos { return .err(self.invalid()) }
+                if code != 0 {
+                    recent = [back, recent[0], recent[1], recent[2]]
+                }
+                for _ in 0..<copy {
+                    out[pos] = out[pos - back]
+                    pos += 1
+                }
+            }
+        }
+        return .ok(())
+    }
+}
+
+// The caller bounds the exact decompressed size from the WOFF2 directory.
+func decode_brotli(_ input: ReadSpan<u8>, _ out: inout core.Buffer<u8>) -> Result<(), ShapeError> {
+    var bits = LsbBits(data: input, end: input.count * 8)
+    let window = (1 << bits.window_bits()?) - 16
+    var recent = [4, 11, 15, 16]
+    var pos = 0
+    var last = false
+    while !last {
+        last = bits.read(1)? != 0
+        if last && bits.read(1)? != 0 { break }
+        let nibbles = 4 + bits.read(2)?
+        if nibbles == 7 {
+            // A metadata meta-block contributes no bytes to the window.
+            if bits.read(1)? != 0 { return .err(bits.invalid()) }
+            let width = bits.read(2)?
+            let n = if width == 0 { 0 } else { 1 + bits.read(8 * width)? }
+            if width > 1 && n <= (1 << (8 * (width - 1))) { return .err(bits.invalid()) }
+            bits.align_zero()?
+            if n * 8 > bits.end - bits.pos { return .err(bits.invalid()) }
+            bits.pos += n * 8
+            continue
+        }
+        let length = 1 + bits.read(4 * nibbles)?
+        if length > out.count() - pos || (nibbles > 4 && length <= (1 << (4 * (nibbles - 1)))) {
+            return .err(bits.invalid())
+        }
+        if !last && bits.read(1)? != 0 {
+            bits.align_zero()?
+            guard let raw = core.slice_read(input, start: bits.pos >> 3, count: length),
+                core.copy_bytes(out.mutable_span(), from: raw, at: pos) else {
+                return .err(bits.invalid())
+            }
+            bits.pos += length * 8
+        } else {
+            bits.compressed_block(&out, pos, pos + length, window, &recent)?
+        }
+        pos += length
+    }
+    bits.align_zero()?
+    if bits.pos != bits.end || pos != out.count() { return .err(bits.invalid()) }
+    return .ok(())
+}

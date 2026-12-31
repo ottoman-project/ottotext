@@ -1,0 +1,268 @@
+import core
+import text
+import unicode
+
+// Liang's algorithm, as used by TeX. Patterns form a trie keyed by node and scalar.
+// Each complete pattern stores one level per letter boundary, and odd maxima allow a break.
+public const max_hyphenation_bytes: Int = 4 * 1024 * 1024
+const max_hyphenated_letters: Int = 64
+const word_edge: Int = 46
+const soft_hyphen: Int = 0xad
+
+public struct Hyphenation {
+    // An OpenType language tag, or zero to serve every language without its own patterns.
+    public let language_tag: Int
+    public let left: Int
+    public let right: Int
+    private let edges_: core.Array<Int>
+    private let values_: core.Array<Int>
+    private let levels_: core.Array<u8>
+
+    // Mark breaks before each letter. The caller supplies lowercase scalars.
+    func breaks(_ word: ReadSpan<Int>, _ out: inout core.Buffer<Bool>) -> Result<(), ShapeError> {
+        out.clear()
+        for _ in 0..<word.count { append(&out, false)? }
+        if word.count > max_hyphenated_letters || word.count < self.left + self.right { return .ok(()) }
+        var points = [u8(0); 68]
+        for i in 0..<(word.count + 2) {
+            var node = 0
+            var depth = 0
+            while i + depth < word.count + 2 {
+                let at = i + depth
+                let code = if at == 0 || at == word.count + 1 { word_edge } else { word[at - 1] }
+                node = find_edge(self.edges_.span(), node, code)
+                if node < 0 { break }
+                depth += 1
+                let first = self.values_[node]
+                if first < 0 { continue }
+                for k in 0..<(depth + 1) { points[i + k] = core.max(points[i + k], self.levels_[first + k]) }
+            }
+        }
+        for i in self.left..<(word.count - self.right + 1) { out[i] = i > 0 && points[i + 1] % 2 == 1 }
+        return .ok(())
+    }
+}
+
+func edge_key(_ node: Int, _ code: Int) -> Int { return (node << 21) | code }
+func edge_slot(_ key: Int, _ slots: Int) -> Int { return ((key >> 21) * 7919 + (key & 0x1fffff) * 31) & (slots - 1) }
+func find_edge(_ edges: ReadSpan<Int>, _ node: Int, _ code: Int) -> Int {
+    let slots = edges.count / 2
+    let key = edge_key(node, code)
+    var i = edge_slot(key, slots)
+    while edges[i * 2] >= 0 {
+        if edges[i * 2] == key { return edges[i * 2 + 1] }
+        i = (i + 1) & (slots - 1)
+    }
+    return -1
+}
+
+struct PatternBuilder {
+    var children: core.HashMap<Int, Int>
+    var keys: core.Buffer<Int>
+    var values: core.Buffer<Int>
+    var levels: core.Buffer<u8>
+
+    mutating func add(_ letters: ReadSpan<Int>, _ levels: ReadSpan<u8>) -> Result<(), ShapeError> {
+        if letters.count == 0 { return .ok(()) }
+        var node = 0
+        for code in letters {
+            let key = edge_key(node, code)
+            var next = -1
+            if let found = self.children.get(key) { next = found.pointee }
+            if next < 0 {
+                next = self.values.count()
+                guard case .ok(_) = self.children.try_insert(key, next) else { return .err(failure(.allocation, 0)) }
+                append(&self.keys, key)?
+                append(&self.values, -1)?
+            }
+            node = next
+        }
+        self.values[node] = self.levels.count()
+        for level in levels { append(&self.levels, level)? }
+        return .ok(())
+    }
+}
+
+enum PatternSection: core.Equatable {
+    case patterns
+    case exceptions
+    case other
+}
+
+// Read a TeX hyph-utf8 file, or a plain list of patterns separated by whitespace.
+// Zero minimums use the ones in the file's comments, or two and three letters.
+public func load_hyphenation(_ source: text.View, language_tag: Int = 0, left: Int = 0, right: Int = 0)
+    -> Result<Hyphenation, ShapeError> {
+    let bytes = text.bytes(source)
+    if bytes.count > max_hyphenation_bytes || left < 0 || right < 0 || left > max_hyphenated_letters ||
+        right > max_hyphenated_letters { return .err(failure(.limit, 0)) }
+    let a = core.system_allocator()
+    guard let map = core.try_hash_map<Int, Int>(capacity: 0, allocator: a) else { return .err(failure(.allocation, 0)) }
+    var builder = PatternBuilder(children: consume map, keys: allocate<Int>(1024, a)?, values: allocate<Int>(1024, a)?,
+        levels: allocate<u8>(4096, a)?)
+    append(&builder.values, -1)?
+    var comment = false
+    var commands = false
+    for b in bytes {
+        if b == 10 || b == 13 { comment = false }
+        else if b == 37 { comment = true }
+        else if b == 92 && !comment { commands = true; break }
+    }
+    var section: PatternSection = if commands { .other } else { .patterns }
+    var letters = allocate<Int>(32, a)?
+    var levels = allocate<u8>(32, a)?
+    var found = [0; 2]
+    var p = 0
+    comment = false
+    while p < bytes.count {
+        let b = bytes[p]
+        if b <= 32 {
+            if b == 10 || b == 13 { comment = false }
+            p += 1
+            continue
+        }
+        if b == 37 { comment = true; p += 1; continue }
+        let start = p
+        while p < bytes.count && bytes[p] > 32 && bytes[p] != 37 { p += 1 }
+        if comment {
+            for side in 0..<2 {
+                let name = if side == 0 { text.literal("left:") } else { text.literal("right:") }
+                if found[side] != 0 || !text.equal(split_text(source, start, p)?, name) { continue }
+                var q = p
+                while q < bytes.count && bytes[q] == 32 { q += 1 }
+                if q < bytes.count && bytes[q] >= 49 && bytes[q] <= 57 { found[side] = Int(bytes[q]) - 48 }
+            }
+            continue
+        }
+        var at = start
+        var end = p
+        if bytes[at] == 92 {
+            let token = split_text(source, at, end)?
+            while at < end && bytes[at] != 123 { at += 1 }
+            let command = split_text(source, start, at)?
+            section = if at == end { .other } else if text.equal(command, text.literal("\\patterns")) { .patterns }
+                else if text.equal(command, text.literal("\\hyphenation")) { .exceptions } else { .other }
+            if text.byte_count(token) == 0 || at == end { continue }
+            at += 1
+        }
+        var closes = false
+        if end > at && bytes[end - 1] == 125 { closes = true; end -= 1 }
+        if section != .other && end > at {
+            letters.clear()
+            levels.clear()
+            append(&levels, 0)?
+            let exact = section == .exceptions
+            if exact {
+                append(&letters, word_edge)?
+                append(&levels, 10)?
+            }
+            while at < end {
+                let c = core.map_error(text.scalar_at(source, at: at), text_error)?
+                let code = Int(c.value)
+                at = c.next
+                if exact && code == 45 { levels[levels.count() - 1] = 11 }
+                else if !exact && code >= 48 && code <= 57 { levels[levels.count() - 1] = u8(code - 48) }
+                else {
+                    append(&letters, code)?
+                    append(&levels, if exact { 10 } else { 0 })?
+                }
+            }
+            if exact {
+                append(&letters, word_edge)?
+                append(&levels, 0)?
+            }
+            if letters.count() > max_hyphenated_letters + 2 { return .err(failure(.limit, start)) }
+            builder.add(letters.span(), levels.span())?
+        }
+        if closes { section = .other }
+    }
+    if builder.levels.count() == 0 { return .err(failure(.unsupported_run, 0)) }
+    var slots = 16
+    while slots < builder.keys.count() * 2 { slots *= 2 }
+    var edges = allocate<Int>(slots * 2, a)?
+    for _ in 0..<(slots * 2) { append(&edges, -1)? }
+    for n in 0..<builder.keys.count() {
+        var i = edge_slot(builder.keys[n], slots)
+        while edges[i * 2] >= 0 { i = (i + 1) & (slots - 1) }
+        edges[i * 2] = builder.keys[n]
+        edges[i * 2 + 1] = n + 1
+    }
+    return .ok(Hyphenation(language_tag: language_tag,
+        left: if left > 0 { left } else if found[0] > 0 { found[0] } else { 2 },
+        right: if right > 0 { right } else if found[1] > 0 { found[1] } else { 3 },
+        edges_: freeze(consume edges)?, values_: freeze_copy(builder.values.span())?, levels_: freeze_copy(builder.levels.span())?))
+}
+
+// Case mappings that change the letter count would shift the breaks. Leave those letters alone.
+func hyphenation_letter(_ input: text.View, _ at: Int, _ end: Int, _ code: Int, _ language: Int) -> Result<Int, ShapeError> {
+    if language == tag("TRK ") {
+        if code == 73 { return .ok(0x131) }
+        if code == 0x130 { return .ok(105) }
+    }
+    if code < 128 { return .ok(if code >= 65 && code <= 90 { code + 32 } else { code }) }
+    let folded = core.map_error(unicode.case_fold(split_text(input, at, end)?, max_bytes: 32,
+        allocator: core.system_allocator()), text_error)?
+    if text.scalar_count(folded.view()) != 1 { return .ok(code) }
+    return .ok(Int(core.map_error(text.scalar_at(folded.view(), at: 0), text_error)?.value))
+}
+// Arabic script is excluded because a break would cut joined letters.
+func hyphenated_unit(_ u: Unit) -> Bool {
+    if u.code == soft_hyphen { return true }
+    let props = scalar_props(u.code)
+    return !u.skip && (props.line == lb_al || props.line == lb_hl) && props.script != script_common &&
+        props.script != script_inherited && props.script != script_arabic
+}
+
+func mark_hyphens(_ units: inout core.Buffer<Unit>, _ input: text.View, _ patterns: ReadSpan<Hyphenation>,
+    _ dirty: text.ByteRange) -> Result<(), ShapeError> {
+    var letters = allocate<Int>(32, units.allocator())?
+    var owners = allocate<Int>(32, units.allocator())?
+    var allowed = allocate<Bool>(32, units.allocator())?
+    var i = unit_at(units.span(), 0, units.count(), dirty.start)
+    while i < units.count() && units[i].start < dirty.end {
+        if !hyphenated_unit(units[i]) { i += 1; continue }
+        let first = i
+        var manual = false
+        while i < units.count() && hyphenated_unit(units[i]) && units[i].language == units[first].language {
+            if units[i].code == soft_hyphen { manual = true }
+            i += 1
+        }
+        // An author's soft hyphens replace the automatic breaks in that word.
+        if manual { continue }
+        var chosen = -1
+        for n in 0..<patterns.count {
+            if patterns[n].language_tag == units[first].language { chosen = n; break }
+            if patterns[n].language_tag == 0 && chosen < 0 { chosen = n }
+        }
+        if chosen < 0 { continue }
+        letters.clear()
+        owners.clear()
+        for k in first..<i {
+            var p = units[k].start
+            while p < units[k].end && letters.count() <= max_hyphenated_letters {
+                let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+                append(&letters, hyphenation_letter(input, p, c.next, Int(c.value), units[first].language)?)?
+                append(&owners, k)?
+                p = c.next
+            }
+        }
+        patterns[chosen].breaks(letters.span(), &allowed)?
+        for n in 1..<letters.count() {
+            if allowed[n] && owners[n] != owners[n - 1] { units[owners[n - 1]].hyphen = true }
+        }
+    }
+    return .ok(())
+}
+
+func hyphen_tail(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ start: Int, _ end: Int)
+    -> Result<Tail?, ShapeError> {
+    var k = end - 1
+    while k > start && work.units[k].code == soft_hyphen { k -= 1 }
+    let u = work.units[k]
+    let hyphen = text.literal("‐")
+    let minus = text.literal("-")
+    if covers(fonts[u.face], hyphen)? { return generated_tail(&work, fonts, u, hyphen, u.face, u.level, true) }
+    let face = choose_face(fonts, u.face, minus)?
+    if face < 0 { return .ok(.none) }
+    return generated_tail(&work, fonts, u, minus, face, u.level, true)
+}

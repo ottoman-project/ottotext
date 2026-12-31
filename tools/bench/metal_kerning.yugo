@@ -1,0 +1,236 @@
+import core
+import gpu
+import io
+import ottotext
+import system
+import text
+
+struct Positioned: core.Equatable {
+    let glyph: i32
+    let advance: i32
+}
+
+// Source Sans 3 Regular, default Latin 'kern'. Rows and columns are A, V, T, o.
+// Extracted from cmap, hmtx and GPOS independently of the OttoText shaper.
+func pair_table() -> [i32; 16] {
+    return [-6, -14, -55, 0, -14, 10, 0, -15, -40, 0, 0, -66, 0, -19, -57, 0]
+}
+
+func letter_index(_ c: u8) -> Int {
+    switch c {
+        case 65:
+            return 0
+        case 86:
+            return 1
+        case 84:
+            return 2
+        default:
+            return 3
+    }
+}
+
+func position(_ input: ReadSpan<u8>, _ i: Int, _ length: Int) -> Positioned {
+    let ids: [i32; 4] = [2, 23, 21, 42]
+    let widths: [i32; 4] = [544, 515, 536, 542]
+    let left = letter_index(input[i])
+    var advance = widths[left]
+    if ((i + 1) & (length - 1)) != 0 {
+        advance += pair_table()[left * 4 + letter_index(input[i + 1])]
+    }
+    return Positioned(glyph: ids[left], advance: advance)
+}
+
+@kernel
+func position_on_gpu(
+    _ thread: gpu.ThreadInfo,
+    _ input: ReadSpan<u8>,
+    _ length: Int,
+    _ output: gpu.GridWrite<Positioned>
+) {
+    output.write(thread.global_index, position(input, Int(thread.global_index.value), length))
+}
+
+func position_on_cpu(_ input: ReadSpan<u8>, _ length: Int, _ output: WriteSpan<Positioned>) {
+    for i in 0..<input.count {
+        output[i] = position(input, i, length)
+    }
+}
+
+func shape_on_cpu(
+    _ worker: inout ottotext.ShapeWorker,
+    _ input: text.View,
+    _ length: Int,
+    _ output: WriteSpan<Positioned>
+) -> Bool {
+    for run in 0..<(text.byte_count(input) / length) {
+        let start = run * length
+        guard case .ok(let part) = text.slice(
+            input,
+            range: text.ByteRange(start: start, end: start + length)
+        ), case .ok(let shaped) = worker.shape(part), shaped.glyphs.count() == length else {
+            return false
+        }
+        for i in 0..<length {
+            let g = shaped.glyphs[i]
+            output[start + i] = Positioned(glyph: i32(g.id), advance: i32(g.x_advance))
+        }
+    }
+    return true
+}
+
+func fill_input(_ bytes: WriteSpan<u8>, _ length: Int, _ sample: Int) {
+    let chars = core.string_bytes("AVTo")
+    var state = u32(sample + 1)
+    for i in 0..<bytes.count {
+        let run = i / length
+        let pair = (run + sample + 1) % 16
+        state = state &* 1_664_525 &+ 1_013_904_223
+        let index = switch i % length {
+            case 0:
+                pair / 4
+            case 1:
+                pair % 4
+            default:
+                Int(state >> 30)
+        }
+        bytes[i] = chars[index]
+    }
+}
+
+@extern("C") unsafe func ot_bench_wall_ns() -> i64
+
+func now() -> Int {
+    unsafe {
+        return Int(ot_bench_wall_ns())
+    }
+}
+
+struct MetalBatch {
+    let device: gpu.Device
+    var input: gpu.DeviceBuffer<u8>
+    var output: gpu.DeviceBuffer<Positioned>
+
+    mutating func run_metal(_ data: ReadSpan<u8>, _ length: Int, _ dest: WriteSpan<Positioned>)
+        -> Bool {
+        if !core.copy_bytes(self.input.write(), from: data) {
+            return false
+        }
+        switch self.device.run(
+            position_on_gpu,
+            grid: (data.count, 1, 1),
+            group: (128, 1, 1),
+            (self.input.read(), length, self.output.write())
+        ) {
+            case .err(let e):
+                io.eprint_line(e)
+                return false
+            case .ok(_):
+                return core.copy_elements(consume dest, from: self.output.read())
+        }
+    }
+}
+
+func benchmark(
+    _ worker: inout ottotext.ShapeWorker,
+    _ device: gpu.Device,
+    _ runs: Int,
+    _ length: Int,
+    _ samples: Int
+) -> Bool {
+    let count = runs * length
+    guard case .ok(let input) = device.buffer<u8>(count: count),
+        case .ok(let output) = device.buffer<Positioned>(count: count) else {
+        return false
+    }
+    var hardware = MetalBatch(device: device, input: consume input, output: consume output)
+    guard case .ok(var reference_worker) = ottotext.shape_worker(worker.plan) else {
+        return false
+    }
+    var source = core.buffer<u8>(capacity: count)
+    var reference = core.buffer<Positioned>(capacity: count)
+    var got = core.buffer<Positioned>(capacity: count)
+    let empty = Positioned(glyph: -1, advance: -1)
+    for _ in 0..<count {
+        source.append(0)
+        reference.append(empty)
+        got.append(empty)
+    }
+    // Each consecutive six samples use all permutations of the three backends.
+    // Warm up all paths before collecting a sample.
+    let order = [0, 1, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0, 0, 2, 1, 1, 0, 2]
+    for sample in 0..<(samples + 6) {
+        fill_input(source.mutable_span(), length, sample)
+        guard case .ok(let view) = text.validate(source.span()),
+            shape_on_cpu(&reference_worker, view, length, reference.mutable_span()) else {
+            return false
+        }
+        var elapsed = [0, 0, 0]
+        for turn in 0..<3 {
+            let backend = order[sample % 6 * 3 + turn]
+            for i in 0..<count {
+                got[i] = empty
+            }
+            let start = now()
+            switch backend {
+                case 0:
+                    if !shape_on_cpu(&worker, view, length, got.mutable_span()) {
+                        return false
+                    }
+                case 1:
+                    position_on_cpu(source.span(), length, got.mutable_span())
+                default:
+                    if !hardware.run_metal(source.span(), length, got.mutable_span()) {
+                        return false
+                    }
+            }
+            let end = now()
+            if start < 0 || end < start {
+                return false
+            }
+            elapsed[backend] = end - start
+            for i in 0..<count {
+                if got[i] != reference[i] {
+                    io.eprint_line(
+                        "Mismatch at glyph \(i), batch \(runs), length \(length), sample \(sample), backend \(backend)"
+                    )
+                    return false
+                }
+            }
+        }
+        if sample >= 6 {
+            io.print_line("\(length) \(runs) \(elapsed[0]) \(elapsed[1]) \(elapsed[2])")
+        }
+    }
+    return true
+}
+
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc), args.count() == 3,
+        case .ok(let path) = text.validate(args[1].span()),
+        case .ok(let arg) = text.validate(args[2].span()),
+        case .ok(let samples) = text.parse_integer<Int>(arg), samples > 0, samples <= 10000,
+        case .ok(let bytes) = io.read_file(
+            path,
+            max_bytes: ottotext.max_font_bytes,
+            allocator: alloc
+        ), case .ok(let face) = ottotext.load_face(consume bytes),
+        case .ok(let plan) = ottotext.prepare_shape(
+            face,
+            options: ottotext.ShapeOptions(script: .latin, direction: .ltr)
+        ), case .ok(var worker) = ottotext.shape_worker(plan) else {
+        return 1
+    }
+    guard case .ok(let device) = gpu.Device.system() else {
+        io.eprint_line("Metal device unavailable")
+        return 1
+    }
+    for length in [2, 8] {
+        for runs in [1, 8, 16, 32, 64, 128, 256, 512, 1024, 4096, 16384, 65536] {
+            if !benchmark(&worker, device, runs, length, samples) {
+                return 1
+            }
+        }
+    }
+    return 0
+}

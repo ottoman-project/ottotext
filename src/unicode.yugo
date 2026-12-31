@@ -1,0 +1,377 @@
+import core
+import text
+import unicode
+
+const flag_indic_word_boundary: Int = 16
+const flag_unemphasized: Int = 128
+
+struct Properties {
+    let joining: Int
+    let combining: Int
+    let flags: Int
+    let indic: Int
+    let spacing: Bool
+}
+
+public func is_combining_mark(_ code: Int) -> Bool { return code >= 0 && code <= 0x10FFFF && (properties(code).flags & 1) != 0 }
+public func is_spacing_mark(_ code: Int) -> Bool { return is_combining_mark(code) && properties(code).spacing }
+
+func little32(_ data: ReadSpan<u8>, _ p: Int) -> Int {
+    return Int(data[p]) | (Int(data[p + 1]) << 8) | (Int(data[p + 2]) << 16) | (
+        Int(data[p + 3]) << 24
+    )
+}
+
+func properties(_ scalar: Int) -> Properties {
+    let directory = core.static_bytes(#embed_bytes("assets/shaping_index.bin"))
+    let pages = core.static_bytes(#embed_bytes("assets/shaping_pages.bin"))
+    let p = (scalar >> 8) * 2
+    let page = Int(directory[p]) | (Int(directory[p + 1]) << 8)
+    let slot = (page * 256 + (scalar & 255)) * 4
+    return Properties(
+        joining: Int(pages[slot]) & 7,
+        combining: Int(pages[slot + 1]),
+        flags: Int(pages[slot + 2]),
+        indic: Int(pages[slot + 3]),
+        spacing: (pages[slot] & 8) != 0
+    )
+}
+
+func text_error(_ error: text.Error) -> ShapeError {
+    if error.kind == .allocation {
+        return failure(.allocation, error.offset)
+    }
+    return failure(.limit, error.offset)
+}
+
+func mirrored(_ scalar: Int) -> Int {
+    let encoded = mirroring_data()
+    return mapped_codepoint(core.static_bytes(encoded), scalar)
+}
+
+func mapped_codepoint(_ data: ReadSpan<u8>, _ scalar: Int) -> Int {
+    var low = 0
+    var high = data.count / 8
+    while low < high {
+        let middle = low + (high - low) / 2
+        let value = little32(data, middle * 8)
+        if scalar < value {
+            high = middle
+        } else if scalar > value {
+            low = middle + 1
+        } else {
+            return little32(data, middle * 8 + 4)
+        }
+    }
+    return scalar
+}
+
+func map_scalar(
+    _ face: borrowing FontFace,
+    _ buffer: inout ShapeBuffer,
+    _ scalar: Char,
+    _ nominal: Int,
+    _ start: Int,
+    _ end: Int
+) -> Result<(), ShapeError> {
+    let code = Int(scalar)
+    let props = properties(code)
+    if code == 0x2044 { buffer.has_fraction_slash = true }
+    if buffer.strict_arabic && (props.flags & 8) != 0 {
+        return .err(failure(.unsupported_run, start))
+    }
+    if variation_selector(code) && buffer.slots.count() > 0 {
+        let last = buffer.slots.count() - 1
+        if let base = core.char_from_u32(u32(buffer.slots[last].scalar)) {
+            if let id = face.variation_glyph(base, selector: scalar)? {
+                buffer.slots[last].glyph = id
+                buffer.slots[last].missing = id == 0
+                buffer.slots[last].end = end
+                return .ok(())
+            }
+        }
+    }
+    var glyph = nominal
+    var mirror = buffer.rtl && (props.flags & 4) != 0
+    let other = if mirror { mirrored(code) } else { code }
+    if buffer.rtl && other != code {
+        if let character = core.char_from_u32(u32(other)) {
+            let replacement = face.nominal_glyph(character)?
+            if replacement != 0 {
+                glyph = replacement
+                mirror = false
+            }
+        }
+    }
+    var form = 0
+    if buffer.script_tag == tag("hang") {
+        if (code >= 0x1100 && code <= 0x115f) || (code >= 0xa960 && code <= 0xa97c) { form = 1 }
+        else if (code >= 0x1160 && code <= 0x11a7) || (code >= 0xd7b0 && code <= 0xd7c6) { form = 2 }
+        else if (code >= 0x11a8 && code <= 0x11ff) || (code >= 0xd7cb && code <= 0xd7fb) { form = 3 }
+    }
+    let hidden = (props.flags & 2) != 0
+    append(
+        &buffer.slots,
+        Slot(
+            feature_source: start, glyph: glyph,
+            scalar: code,
+            start: start,
+            end: end, form: form,
+            hidden: hidden,
+            missing: glyph == 0 && !hidden,
+            mirror: mirror
+        )
+    )?
+    return .ok(())
+}
+
+func map_normalized_cluster(
+    _ face: borrowing FontFace,
+    _ buffer: inout ShapeBuffer,
+    _ cluster: text.View,
+    _ start: Int,
+    _ end: Int,
+    _ allocator: borrowing Allocator
+) -> Result<(), ShapeError> {
+    let first = buffer.slots.count()
+    var split = false
+    var p = 0
+    while p < text.byte_count(cluster) {
+        let scalar = core.map_error(text.scalar_at(cluster, at: p), text_error)?
+        // Prefer the canonical composite when the font contains it. If it
+        // does not, use its canonical decomposition only when all pieces
+        // exist. Compatibility forms are never substituted by Unicode.
+        var decomposed = false
+        let glyph = face.nominal_glyph(scalar.value)?
+        if glyph == 0 {
+            let part = core.map_error(
+                text.slice(
+                    cluster,
+                    range: text.ByteRange(start: p, end: scalar.next)
+                ),
+                text_error
+            )?
+            let nfd = core.map_error(
+                unicode.normalize(part, form: .nfd, max_bytes: 256, allocator: allocator),
+                text_error
+            )?
+            var supported = text.scalar_count(nfd.view()) > 1
+            var q = 0
+            while q < nfd.byte_count() {
+                let item = core.map_error(text.scalar_at(nfd.view(), at: q), text_error)?
+                if face.nominal_glyph(item.value)? == 0 {
+                    supported = false
+                }
+                q = item.next
+            }
+            if supported {
+                q = 0
+                while q < nfd.byte_count() {
+                    let item = core.map_error(
+                        text.scalar_at(nfd.view(), at: q),
+                        text_error
+                    )?
+                    let piece = face.nominal_glyph(item.value)?
+                    map_scalar(face, &buffer, item.value, piece, start, end)?
+                    q = item.next
+                }
+                decomposed = true
+                split = true
+            }
+        }
+        if !decomposed {
+            map_scalar(face, &buffer, scalar.value, glyph, start, end)?
+        }
+        p = scalar.next
+    }
+    // A letter that was taken apart leaves its mark before others that belong closer to the letter.
+    if split {
+        for i in (first + 1)..<core.max(first + 1, buffer.slots.count()) {
+            let slot = buffer.slots[i]
+            let order = properties(slot.scalar).combining
+            var j = i
+            while order != 0 && j > first && properties(buffer.slots[j - 1].scalar).combining > order {
+                buffer.slots[j] = buffer.slots[j - 1]
+                j -= 1
+            }
+            buffer.slots[j] = slot
+        }
+    }
+    return .ok(())
+}
+
+func input_slots(
+    _ face: borrowing FontFace,
+    _ input: text.View,
+    _ allocator: borrowing Allocator,
+    _ options: ShapeOptions,
+    positions_marks: Bool = true, apple: Bool = false
+) -> Result<ShapeBuffer, ShapeError> {
+    if text.byte_count(input) > max_run_bytes {
+        return .err(failure(.limit, 0))
+    }
+    var buffer = ShapeBuffer(slots: allocate<Slot>(text.scalar_count(input), allocator)?)
+    buffer.vertical = options.direction == .ttb
+    buffer.rtl = options.direction == .rtl
+    buffer.strict_arabic = options.script == .arabic && !options.itemized
+    buffer.script_tag = script_tag(options.script)
+    buffer.apple = apple
+    buffer.indic = indic_script(options.script) && !apple
+    let universal = universal_script(options.script) && !apple
+    buffer.early_marks = options.script == .myanmar || universal
+    let splits = splits_matras(options.script) && !apple
+    var offset = 0
+    while offset < text.byte_count(input) {
+        let first = core.map_error(text.scalar_at(input, at: offset), text_error)?
+        // NFC quick-check also requires nondecreasing nonzero combining classes.
+        var already_nfc = (scalar_props(Int(first.value)).flags & flag_simple_nfc) != 0
+        var previous_class = properties(Int(first.value)).combining
+        var end = first.next
+        var previous_code = Int(first.value)
+        var cluster_scalars = 1
+        var varied = false
+        while end < text.byte_count(input) {
+            let next = core.map_error(text.scalar_at(input, at: end), text_error)?
+            let code = Int(next.value)
+            // Shaping clusters differ from extended grapheme clusters: ZWNJ
+            // keeps its own source index; combining marks and ZWJ merge back.
+            let props = properties(code)
+            let base = Int(first.value)
+            let hangul_v = base >= 0x1100 && base <= 0x1112 && cluster_scalars == 1 && code >= 0x1161 && code <= 0x1175
+            let hangul_t = ((base >= 0xac00 && base <= 0xd7a3 && (base - 0xac00) % 28 == 0 && cluster_scalars == 1) ||
+                (base >= 0x1100 && base <= 0x1112 && cluster_scalars == 2 && previous_code >= 0x1161 && previous_code <= 0x1175)) &&
+                code >= 0x11a8 && code <= 0x11c2
+            if (props.flags & 1) == 0 && code != 0x200D && !hangul_v && !hangul_t {
+                break
+            }
+            already_nfc = already_nfc && (scalar_props(code).flags & flag_simple_nfc) != 0 &&
+                (props.combining == 0 || previous_class <= props.combining)
+            previous_code = code
+            varied = varied || (code >= 0xfe00 && code <= 0xfe0f)
+            previous_class = props.combining
+            cluster_scalars += 1
+            if cluster_scalars > max_cluster_scalars {
+                return .err(failure(.limit, offset))
+            }
+            end = next.next
+        }
+        if first.next == end && already_nfc && !(universal && (properties(Int(first.value)).flags & 1) != 0) && !(splits && split_matra(Int(first.value)).first != 0) {
+            let glyph = face.nominal_glyph(first.value)?
+            if glyph != 0 {
+                map_scalar(face, &buffer, first.value, glyph, offset, end)?
+                offset = end
+                continue
+            }
+        }
+        let cluster = core.map_error(
+            text.slice(input, range: text.ByteRange(start: offset, end: end)),
+            text_error
+        )?
+        if apple && !varied && (cluster_scalars > 1 || !already_nfc) {
+            map_aat_cluster(face, &buffer, cluster, offset, end, allocator)?
+        } else if options.script == .hebrew && hebrew_scalar(Int(first.value)) {
+            map_hebrew_cluster(face, &buffer, cluster, offset, end, positions_marks, allocator)?
+        } else if varied && (apple || universal || southeast_script(options.script)) {
+            // A variation selector fixes the characters around it as they were written.
+            map_normalized_cluster(face, &buffer, cluster, offset, end, allocator)?
+        } else if universal {
+            map_universal_cluster(face, &buffer, cluster, offset, end, allocator)?
+        } else if splits {
+            map_split_cluster(face, &buffer, cluster, offset, end, allocator)?
+        } else if already_nfc {
+            map_normalized_cluster(face, &buffer, cluster, offset, end, allocator)?
+        } else {
+            let normalized = core.map_error(
+                unicode.normalize(
+                    cluster,
+                    form: .nfc,
+                    max_bytes: max_normalized_bytes,
+                    allocator: allocator
+                ),
+                text_error
+            )?
+            map_normalized_cluster(face, &buffer, normalized.view(), offset, end, allocator)?
+        }
+        offset = end
+    }
+    return .ok(consume buffer)
+}
+
+func assign_joining(_ buffer: inout ShapeBuffer) {
+    var previous = -1
+    var previous_type = 0
+    for i in 0..<buffer.slots.count() {
+        let current = properties(buffer.slots[i].scalar).joining
+        if current == 5 {
+            continue
+        }
+        if current == 1 || current == 2 || current == 3 || current == 4 {
+            buffer.slots[i].form = 1
+        }
+        if previous >= 0 && (previous_type == 2 || previous_type == 3 || previous_type == 4) &&
+            (current == 1 || current == 3 || current == 4) {
+            buffer.slots[i].tatweel = buffer.track_joins && buffer.slots[i].start != buffer.slots[previous].start
+            if buffer.slots[previous].form == 1 {
+                buffer.slots[previous].form = 4
+            } else if buffer.slots[previous].form == 2 {
+                buffer.slots[previous].form = 3
+            }
+            buffer.slots[i].form = 2
+        }
+        previous = i
+        previous_type = current
+    }
+}
+
+// Arabic shadda precedes other vowel marks during shaping. This changes the
+// glyph buffer only: source bytes and their cluster ranges remain untouched.
+func order_arabic_marks(_ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    for i in 1..<buffer.slots.count() {
+        if buffer.slots[i].scalar != 0x0651 {
+            continue
+        }
+        var j = i
+        while j > 0 && properties(buffer.slots[j - 1].scalar).combining >= 27 &&
+            properties(buffer.slots[j - 1].scalar).combining <= 35 {
+            spend(&buffer, 1)?
+            let saved = buffer.slots[j]
+            buffer.slots[j] = buffer.slots[j - 1]
+            buffer.slots[j - 1] = saved
+            j -= 1
+        }
+    }
+    // Hamza and other marks that belong to the letter itself come before vowel marks, as in Unicode's UTR 53.
+    var at = 0
+    while at < buffer.slots.count() {
+        if properties(buffer.slots[at].scalar).combining == 0 { at += 1; continue }
+        var end = at
+        while end < buffer.slots.count() && properties(buffer.slots[end].scalar).combining != 0 { end += 1 }
+        var start = at
+        var i = at
+        for order in [220, 230] {
+            while i < end && properties(buffer.slots[i].scalar).combining < order { i += 1 }
+            var j = i
+            while j < end && properties(buffer.slots[j].scalar).combining == order && letter_mark(buffer.slots[j].scalar) { j += 1 }
+            for k in i..<j {
+                let saved = buffer.slots[k]
+                var place = k
+                while place > start {
+                    spend(&buffer, 1)?
+                    buffer.slots[place] = buffer.slots[place - 1]
+                    place -= 1
+                }
+                buffer.slots[start] = saved
+                start += 1
+            }
+            i = j
+        }
+        at = end
+    }
+    return .ok(())
+}
+func letter_mark(_ code: Int) -> Bool {
+    switch code {
+        case 0x654, 0x655, 0x658, 0x6DC, 0x6E3, 0x6E7, 0x6E8, 0x8CA, 0x8CB, 0x8CD, 0x8CE, 0x8CF, 0x8D3, 0x8F3: return true
+        default: return false
+    }
+}

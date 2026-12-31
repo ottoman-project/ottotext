@@ -1,0 +1,302 @@
+import core
+
+public enum Hinting: core.Equatable, core.Format {
+    case none
+    // Sharpen horizontal strokes, and keep the shapes and spacing along the line.
+    case vertical
+    case full
+}
+const component_rounded: Int = 4
+const component_instructions: Int = 256
+
+// A glyph's origin, its advance, and the same for vertical text, in 1/64 pixel. Instructions may move them.
+typealias Phantoms = [Point; 4]
+
+func hint_buffer(_ count: Int) -> Result<core.Buffer<Int>, ShapeError> {
+    var list = allocate<Int>(count, core.system_allocator())?
+    if !core.try_resize_buffer<Int>(&list, count: count, fill: 0) { return .err(failure(.allocation, 0)) }
+    return .ok(consume list)
+}
+func resize_hints(_ list: inout core.Buffer<Int>, _ count: Int) -> Result<(), ShapeError> {
+    if !core.try_resize_buffer<Int>(&list, count: count, fill: 0) { return .err(failure(.allocation, 0)) }
+    return .ok(())
+}
+func copy_hints(_ from: borrowing core.Buffer<Int>, _ to: inout core.Buffer<Int>) {
+    for i in 0..<from.count() { to[i] = from[i] }
+}
+
+// Prepare a font at one size. None when the font has no instructions, or when they are broken or switched off.
+func hint_machine(_ face: borrowing FontFace, _ size: f64, _ mode: Hinting) -> Result<HintMachine?, ShapeError> {
+    if mode == .none || !face.has_table(tag("glyf")) || !face.has_table(tag("maxp")) || !(size <= f64(max_pixel_size)) { return .ok(.none) }
+    guard case .ok(var machine) = read_hints(face, size, mode) else { return .ok(.none) }
+    if machine.ppem < 1 || !machine.run(hint_font) { return .ok(.none) }
+    // A font program defines functions. The settings it leaves behind don't count.
+    machine.work = hint_work
+    if !machine.run(hint_control) || (machine.state.control & 1) != 0 { return .ok(.none) }
+    machine.kept = if (machine.state.control & 2) != 0 { HintState() } else { machine.state }
+    copy_hints(machine.storage, &machine.kept_storage)
+    copy_hints(machine.controls, &machine.kept_controls)
+    copy_hints(machine.original, &machine.kept_original)
+    copy_hints(machine.current, &machine.kept_current)
+    return .ok(.some(consume machine))
+}
+func read_hints(_ face: borrowing FontFace, _ size: f64, _ mode: Hinting) -> Result<HintMachine, ShapeError> {
+    let alloc = core.system_allocator()
+    var exact = ot_round(size * 64.0)
+    let ppem = (exact + 32) / 64
+    // Some fonts only work at whole sizes.
+    if (face.table(tag("head"))?.u16(16)? & 8) != 0 { exact = ppem * 64 }
+    let scale = hint_ratio(exact, 65536, face.units_per_em())
+    let maxp = face.table(tag("maxp"))?
+    let sized = maxp.u32(0)? == 0x10000 && maxp.contains(0, 32)
+    let twilight = if sized { core.min(maxp.u16(16)?, 65531) + 4 } else { 4 }
+    let stored = if sized { maxp.u16(18)? } else { 0 }
+    let stacked = 32 + (if sized { maxp.u16(24)? } else { 0 })
+    var code = allocate<u8>(0, alloc)?
+    var ranges = [HintCode(); 3]
+    for i in 0..<2 {
+        let start = code.count()
+        let name = if i == 0 { tag("fpgm") } else { tag("prep") }
+        if face.has_table(name), !core.try_append_span(&code, face.table(name)?.data) { return .err(failure(.allocation, 0)) }
+        ranges[i] = HintCode(start: start, end: code.count())
+    }
+    var controls = hint_buffer(0)?
+    if face.has_table(tag("cvt ")) {
+        let table = face.table(tag("cvt "))?
+        let count = table.data.count / 2
+        var deltas = allocate<Point>(0, alloc)?
+        if face.varied_ && face.has_table(tag("cvar")) {
+            let r = face.table(tag("cvar"))?
+            let none = allocate<TTPoint>(0, alloc)?
+            deltas = tuple_sum(face, r, 8, r.u16(4)?, r.u16(6)?, r, 0, 0, 1, none.span(), count, alloc)?
+        }
+        for i in 0..<count {
+            var value = table.i16(i * 2)?
+            if deltas.count() != 0 { value = ot_round((f64(value) + deltas[i][0]) * 64.0) / 64 }
+            append(&controls, hint_scale(value, scale))?
+        }
+    }
+    var opcodes = allocate<HintFunction>(256, alloc)?
+    for _ in 0..<256 { append(&opcodes, HintFunction())? }
+    let coordinates: core.Array<Int>? = if face.axis_count() == 0 { .none } else if let known = face.coords_ { .some(known) }
+        else { .some(freeze(hint_buffer(face.axis_count())?)?) }
+    let count = controls.count()
+    return .ok(HintMachine(full: mode == .full, ppem: ppem, scale: scale, coordinates: coordinates,
+        code: consume code, ranges: ranges, functions: allocate<HintFunction>(64, alloc)?, opcodes: consume opcodes,
+        calls: allocate<HintCall>(hint_call_depth, alloc)?, stack: hint_buffer(stacked)?, storage: hint_buffer(stored)?,
+        controls: consume controls, original: hint_buffer(twilight * 2)?, current: hint_buffer(twilight * 2)?,
+        design: hint_buffer(twilight * 2)?, tags: hint_buffer(twilight)?, ends: hint_buffer(0)?,
+        kept_storage: hint_buffer(stored)?, kept_controls: hint_buffer(count)?, kept_original: hint_buffer(twilight * 2)?,
+        kept_current: hint_buffer(twilight * 2)?, twilight: twilight, glyphs: face.glyph_count()))
+}
+
+func round_pixel(_ n: f64) -> f64 { return f64((Int(n) + 32) & ~63) }
+
+extension HintMachine {
+    mutating func begin() {
+        copy_hints(self.kept_storage, &self.storage)
+        copy_hints(self.kept_controls, &self.controls)
+        copy_hints(self.kept_original, &self.original)
+        copy_hints(self.kept_current, &self.current)
+        for i in 0..<self.twilight { self.tags[i] = 0 }
+        self.work = hint_work
+        self.settled = if self.full || (self.kept.control & 4) != 0 { 0 } else { 4 }
+    }
+    // Run a glyph's instructions over its points. The design is in font units, or empty for a composite glyph.
+    mutating func fit(_ instructions: ReadSpan<u8>, _ points: inout core.Buffer<TTPoint>, _ first: Int,
+        _ design: ReadSpan<Point>, _ phantoms: inout Phantoms) -> Result<(), ShapeError> {
+        let count = points.count() - first
+        self.composite = design.count == 0
+        self.unit = if self.composite { 65536 } else { self.scale }
+        if instructions.count > 0 {
+            let total = self.twilight + count + 4
+            self.points = count + 4
+            resize_hints(&self.original, total * 2)?
+            resize_hints(&self.current, total * 2)?
+            resize_hints(&self.design, total * 2)?
+            resize_hints(&self.tags, total)?
+            self.ends.truncate(count: 0)
+            for i in 0..<(count + 4) {
+                let xy = if i < count { points[first + i].xy } else { phantoms[i - count] }
+                let k = self.twilight + i
+                self.tags[k] = if i < count && (points[first + i].flags & on_curve) != 0 { hint_on_curve } else { 0 }
+                if i < count && points[first + i].last { append(&self.ends, i)? }
+                for axis in 0..<2 {
+                    self.original[k * 2 + axis] = hint_word(Int(xy[axis]))
+                    self.current[k * 2 + axis] = self.original[k * 2 + axis]
+                    self.design[k * 2 + axis] = if self.composite { self.original[k * 2 + axis] } else { Int(design[i][axis]) }
+                }
+            }
+        }
+        let before = phantoms
+        phantoms[0][0] = round_pixel(phantoms[0][0])
+        phantoms[1][0] = round_pixel(phantoms[1][0])
+        phantoms[2][1] = round_pixel(phantoms[2][1])
+        phantoms[3][1] = round_pixel(phantoms[3][1])
+        if instructions.count == 0 {
+            if self.settled != 0 { phantoms = before }
+            return .ok(())
+        }
+        for i in 0..<4 {
+            for axis in 0..<2 { self.current[(self.twilight + count + i) * 2 + axis] = hint_word(Int(phantoms[i][axis])) }
+        }
+        let start = self.ranges[hint_control].end
+        self.code.truncate(count: start)
+        if !core.try_append_span(&self.code, instructions) { return .err(failure(.allocation, 0)) }
+        self.ranges[hint_glyph] = HintCode(start: start, end: self.code.count())
+        // A program that stops early leaves the points where they were, as other renderers do.
+        let _ = self.run(hint_glyph)
+        for i in 0..<(count + 4) {
+            let k = self.twilight + i
+            let xy: Point = [f64(self.current[k * 2]), f64(self.current[k * 2 + 1])]
+            if i >= count { phantoms[i - count] = xy; continue }
+            let old = points[first + i]
+            points[first + i] = TTPoint(xy: xy, flags: self.tags[k] & hint_on_curve, last: old.last)
+        }
+        // Vertical hinting keeps the exact origin and advance.
+        if self.settled != 0 { phantoms = before }
+        return .ok(())
+    }
+}
+
+func hint_phantoms(_ face: borrowing FontFace, _ id: Int, _ data: Reader, _ full: Bool) -> Result<Phantoms, ShapeError> {
+    let left = face.origin_shift(id, data)
+    let advance = face.nominal_advance(id)
+    let high = data.i16(8)?
+    var top = high
+    var height = 0
+    if face.has_table(tag("vmtx")) && face.has_table(tag("vhea")), case .ok(let record) = face.vertical_metric_record(id) {
+        top = high + record.bearing
+        height = record.advance
+    } else {
+        let modern = face.has_table(tag("OS/2"))
+        let table = face.table(if modern { tag("OS/2") } else { tag("hhea") })?
+        top = table.i16(if modern { 68 } else { 4 })?
+        height = top - table.i16(if modern { 70 } else { 6 })?
+    }
+    let middle = if full { 0.0 } else { f64(advance / 2) }
+    return .ok([[f64(left), 0.0], [f64(left + advance), 0.0], [middle, f64(top)], [middle, f64(top - height)]])
+}
+
+// Points in 1/64 pixel, fitted to the grid. Parts of a composite glyph are fitted before they are put together.
+func hinted_points(_ face: borrowing FontFace, _ id: Int, _ machine: inout HintMachine, _ points: inout core.Buffer<TTPoint>,
+    _ depth: Int, _ budget: inout Int) -> Result<Phantoms, ShapeError> {
+    if depth >= max_component_depth || budget <= 0 { return .err(failure(.limit, id)) }
+    budget -= 1
+    if id < 0 || id >= face.glyph_count() { return .err(failure(.invalid_font, id)) }
+    let data = face.glyph_header(id)?
+    let nowhere: Point = [0.0, 0.0]
+    if data.data.count == 0 { return .ok([nowhere; 4]) }
+    var phantoms = hint_phantoms(face, id, data, machine.full)?
+    let scale = machine.scale
+    let first = points.count()
+    let contours = data.i16(0)?
+    if contours == 0 { return .ok([nowhere; 4]) }
+    if contours > 0 {
+        simple_points(data, contours, &points)?
+        let n = points.count() - first
+        let originals = points.span()
+        let deltas = glyph_deltas(face, id, originals[first..<points.count()], n + 4, points.allocator())?
+        var design = allocate<Point>(n + 4, points.allocator())?
+        for i in 0..<(n + 4) {
+            var xy = if i < n { points[first + i].xy } else { phantoms[i - n] }
+            if deltas.count() != 0 { xy = xy + deltas[i] }
+            append(&design, [f64(ot_round(xy[0])), f64(ot_round(xy[1]))])?
+            // Keep the fractions of a variable font until its points are scaled.
+            for axis in 0..<2 {
+                xy[axis] = f64(if deltas.count() == 0 { hint_scale(Int(xy[axis]), scale) }
+                    else { (hint_scale(ot_round(xy[axis] * 64.0), scale) + 32) >> 6 })
+            }
+            if i < n { points[first + i].xy = xy } else { phantoms[i - n] = xy }
+        }
+        let at = 10 + 2 * contours
+        machine.fit(data.slice(at + 2, data.u16(at)?)?.data, &points, first, design.span(), &phantoms)?
+        return .ok(phantoms)
+    }
+    if contours != -1 { return .err(failure(.invalid_font, id)) }
+    let deltas = component_deltas(face, id, data, budget, points.allocator())?
+    if deltas.count() != 0 {
+        for i in 0..<4 { phantoms[i] = phantoms[i] + deltas[deltas.count() - 4 + i] }
+    }
+    for i in 0..<4 {
+        for axis in 0..<2 { phantoms[i][axis] = f64(hint_scale(ot_round(phantoms[i][axis]), scale)) }
+    }
+    var p = 10
+    var flags = more_components
+    var ordinal = 0
+    while (flags & more_components) != 0 {
+        let part = read_component(data, &p)?
+        flags = part.flags
+        let base = points.count()
+        let inner = hinted_points(face, part.glyph, &machine, &points, depth + 1, &budget)?
+        if (flags & use_component_metrics) != 0 { phantoms = inner }
+        if (flags & (component_scale | component_xy_scale | component_matrix)) != 0 {
+            for i in base..<points.count() {
+                let xy = points[i].xy
+                for axis in 0..<2 {
+                    points[i].xy[axis] = f64(hint_scale(Int(xy[0]), Int(part.right[axis] * 65536.0)) +
+                        hint_scale(Int(xy[1]), Int(part.up[axis] * 65536.0)))
+                }
+            }
+        }
+        var offset: Point = [f64(part.x), f64(part.y)]
+        if (flags & component_xy) == 0 {
+            if part.x >= base - first || part.y >= points.count() - base { return .err(failure(.invalid_font, p)) }
+            offset = points[first + part.x].xy - points[base + part.y].xy
+        } else {
+            if deltas.count() != 0 { offset = offset + deltas[ordinal] }
+            if (flags & scaled_component_offset) != 0 { offset = part.right * offset[0] + part.up * offset[1] }
+            offset = [f64(hint_scale(ot_round(offset[0]), scale)), f64(hint_scale(ot_round(offset[1]), scale))]
+            if (flags & component_rounded) != 0 {
+                if machine.settled == 0 { offset[0] = round_pixel(offset[0]) }
+                offset[1] = round_pixel(offset[1])
+            }
+        }
+        ordinal += 1
+        for i in base..<points.count() { points[i].xy = points[i].xy + offset }
+    }
+    if (flags & component_instructions) != 0 && points.count() > first {
+        let size = data.u16(p)?
+        let none = allocate<Point>(0, points.allocator())?
+        if size > 0 { machine.fit(data.slice(p + 2, size)?.data, &points, first, none.span(), &phantoms)? }
+    }
+    return .ok(phantoms)
+}
+
+// Points in 1/64 pixel, with the origin at zero.
+func hinted_glyph(_ face: borrowing FontFace, _ id: Int, _ machine: inout HintMachine) -> Result<core.Buffer<TTPoint>, ShapeError> {
+    var points = allocate<TTPoint>(64, core.system_allocator())?
+    var budget = max_outline_elements
+    machine.begin()
+    let phantoms = hinted_points(face, id, &machine, &points, 0, &budget)?
+    if points.count() > max_outline_elements { return .err(failure(.limit, id)) }
+    for i in 0..<points.count() { points[i].xy[0] -= phantoms[0][0] }
+    return .ok(consume points)
+}
+
+public struct HintedFont {
+    private var machine_: HintMachine
+}
+// Coordinates are in 1/64 pixel, x-right/y-up.
+public struct HintedPoint {
+    public let x: Int
+    public let y: Int
+    public let on_curve: Bool
+    public let last: Bool
+}
+public func hinted_font(_ face: borrowing FontFace, size: f64, hinting: Hinting) -> Result<HintedFont?, ShapeError> {
+    if !core.is_finite(size) || size <= 0.0 || size > f64(max_pixel_size) { return .err(failure(.limit, 0)) }
+    guard let machine = hint_machine(face, size, hinting)? else { return .ok(.none) }
+    return .ok(.some(HintedFont(machine_: consume machine)))
+}
+extension HintedFont {
+    // The face must be the one that this was made from.
+    public mutating func outline(_ face: borrowing FontFace, _ id: Int) -> Result<core.Buffer<HintedPoint>, ShapeError> {
+        let points = hinted_glyph(face, id, &self.machine_)?
+        var result = allocate<HintedPoint>(points.count(), core.system_allocator())?
+        for p in points.span() {
+            append(&result, HintedPoint(x: Int(p.xy[0]), y: Int(p.xy[1]), on_curve: (p.flags & on_curve) != 0, last: p.last))?
+        }
+        return .ok(consume result)
+    }
+}

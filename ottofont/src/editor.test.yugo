@@ -1,0 +1,326 @@
+import core
+import test
+import text
+
+// One font unit is one point on the screen, with the baseline at 400.
+func test_editor() -> Editor {
+    let names: [StaticString; 3] = ["a", "b", "c"]
+    var e = editor(named_document(core.read_span(names)))
+    e.resize(1000.0, 800.0)
+    e.open(0)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    return consume e
+}
+func at(_ kind: EventKind, _ x: f64, _ y: f64, _ shift: Bool = false, _ clicks: Int = 1) -> Event {
+    return Event(kind: kind, x: 100.0 + x, y: 400.0 - y, shift: shift, clicks: clicks)
+}
+func click(_ e: inout Editor, _ x: f64, _ y: f64, _ shift: Bool = false, _ clicks: Int = 1) { e.handle(at(.down, x, y, shift, clicks)); e.handle(at(.up, x, y, shift, clicks)) }
+func stretch(_ e: inout Editor, _ a: (f64, f64), _ b: (f64, f64), _ shift: Bool = false) {
+    e.handle(at(.down, a.0, a.1, shift))
+    for i in 1...4 { let t = f64(i) / 4.0; e.handle(at(.drag, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, shift)) }
+    e.handle(at(.up, b.0, b.1, shift))
+}
+func type_in(_ e: inout Editor, _ f: Field, _ value: StaticString) { e.handle(Event(kind: .field, code: Int(f.raw_value()), value: .some(named(value)))) }
+func shown(_ e: borrowing Editor) -> Glyph { return test.expect_some(e.open_glyph()) }
+
+@test
+func the_pen_draws_lines_and_curves() {
+    var e = test_editor()
+    e.run(.tool_pen)
+    click(&e, 0.0, 0.0)
+    click(&e, 200.0, 0.0)
+    stretch(&e, (200.0, 200.0), (150.0, 250.0))
+    click(&e, 0.0, 200.0)
+    assert(shown(e).contours[0].open())
+    click(&e, 0.0, 0.0)
+    let c = shown(e).contours[0]
+    assert(!c.open() && core.is_none(contour_fault(c.nodes.span())) && e.pen == -1)
+    test.expect_equal(c.nodes.count(), 8)
+    assert(c.nodes[4].smooth && c.nodes[3].x == 250.0 && c.nodes[3].y == 150.0 && c.nodes[5].x == 150.0 && c.nodes[5].y == 250.0)
+    for left in [6, 5, 2, 1, 0] {
+        e.run(.undo)
+        let g = shown(e)
+        let n = if g.contours.count() == 0 { 0 } else { g.contours[0].nodes.count() }
+        assert(n == left || left > 2)
+    }
+    assert(!e.document.dirty())
+}
+
+@test
+func dragging_moves_what_is_selected_in_one_step() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (10.0, 10.0), (110.0, 210.0))
+    e.run(.tool_ellipse)
+    stretch(&e, (300.0, 0.0), (400.0, 50.0), true)
+    let ellipse = test.expect_some(contour_extent(shown(e).contours[1].nodes.span(), .none))
+    assert(ellipse.right == 400.0 && core.abs(ellipse.top - 100.0) < 0.01)
+    e.run(.tool_select)
+    stretch(&e, (-20.0, 150.0), (150.0, 260.0))
+    test.expect_equal(e.selection.count(), 2)
+    stretch(&e, (10.0, 210.0), (15.0, 240.0), true)
+    assert(shown(e).contours[0].nodes[2].y == 240.0 && shown(e).contours[0].nodes[2].x == 110.0 && shown(e).contours[0].nodes[0].y == 10.0)
+    assert(e.selection.count() == 2 && shown(e).contours[0].nodes[3].y == 240.0)
+    e.run(.undo)
+    assert(shown(e).contours[0].nodes[2].y == 210.0)
+    click(&e, 10.0, 210.0, true)
+    test.expect_equal(e.selection.count(), 1)
+    click(&e, 10.0, 210.0, true)
+    test.expect_equal(e.selection.count(), 2)
+    e.handle(Event(kind: .arrow, shift: true, code: 0))
+    assert(shown(e).contours[0].nodes[2].x == 100.0)
+    e.run(.escape)
+    click(&e, 110.0, 10.0)
+    type_in(&e, .x, "120.5")
+    assert(same(e.field(.x).view(), "121"))
+    e.run(.delete)
+    test.expect_equal(shown(e).contours[0].nodes.count(), 3)
+    e.run(.select_all)
+    e.run(.delete)
+    test.expect_equal(shown(e).contours.count(), 0)
+}
+
+@test
+func sidebearings_move_with_the_line_or_the_field() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (50.0, 0.0), (250.0, 300.0))
+    e.run(.tool_select)
+    assert(same(e.field(.left).view(), "50") && same(e.field(.right).view(), "250"))
+    stretch(&e, (500.0, 350.0), (460.0, 350.0))
+    assert(shown(e).width == 460.0)
+    stretch(&e, (0.0, 350.0), (30.0, 350.0))
+    assert(shown(e).width == 430.0 && same(e.field(.left).view(), "20") && same(e.field(.right).view(), "210"))
+    type_in(&e, .left, "60")
+    type_in(&e, .right, "-10")
+    assert(shown(e).width == 250.0 && same(e.field(.left).view(), "60"))
+    type_in(&e, .width, "nope")
+    assert(e.message.byte_count() > 0 && shown(e).width == 250.0)
+    type_in(&e, .width, "-5")
+    assert(shown(e).width == 250.0)
+    type_in(&e, .codes, "U+0061, ç 1F373")
+    assert(same(e.field(.codes).view(), "0061 00E7 1F373"))
+    type_in(&e, .codes, "D800")
+    assert(same(e.field(.codes).view(), "0061 00E7 1F373"))
+}
+
+@test
+func components_cannot_form_a_loop() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (0.0, 0.0), (100.0, 100.0))
+    e.run(.tool_select)
+    e.run(.escape)
+    e.open(1)
+    type_in(&e, .part, "a")
+    test.expect_equal(shown(e).components.count(), 1)
+    e.open(2)
+    type_in(&e, .part, "b")
+    e.open(0)
+    type_in(&e, .part, "c")
+    assert(shown(e).components.count() == 0 && e.message.byte_count() > 0)
+    type_in(&e, .part, "a")
+    assert(shown(e).components.count() == 0)
+    e.open(2)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    stretch(&e, (50.0, 50.0), (60.0, 70.0))
+    assert(shown(e).components[0].place.dx == 10.0 && shown(e).components[0].place.dy == 20.0)
+    e.run(.decompose)
+    assert(shown(e).components.count() == 0 && shown(e).contours[0].nodes[0].x == 10.0 && shown(e).contours[0].nodes[0].y == 20.0)
+    e.run(.undo)
+    e.selection.append(Item(kind: .component, index: 0))
+    e.run(.open_base)
+    assert(test.expect_some(e.glyph) == 1)
+}
+
+@test
+func shapes_transform_around_their_middle() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (0.0, 0.0), (100.0, 50.0))
+    let before = winding(shown(e).contours[0].nodes.span(), Spot(x: 50.0, y: 25.0))
+    e.run(.flip_horizontal)
+    assert(winding(shown(e).contours[0].nodes.span(), Spot(x: 50.0, y: 25.0)) == before)
+    test.expect_equal(e.selection.count(), 4)
+    e.run(.turn_left)
+    let turned = test.expect_some(contour_extent(shown(e).contours[0].nodes.span(), .none))
+    assert(turned.left == 25.0 && turned.right == 75.0 && turned.top == 75.0 && turned.bottom == -25.0)
+    e.run(.tool_knife)
+    stretch(&e, (0.0, 30.0), (90.0, 30.0))
+    test.expect_equal(shown(e).contours.count(), 2)
+    e.run(.tool_select)
+    e.run(.select_all)
+    e.run(.copy)
+    e.open(1)
+    e.run(.paste)
+    test.expect_equal(shown(e).contours.count(), 2)
+}
+
+@test
+func random_input_is_safe() { random_input(67, 150) }
+func random_input(_ start: u64, _ count: Int) {
+    var e = test_editor()
+    var seed = start
+    for i in 0..<count {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let r = Int(seed >> 33)
+        let x = f64(r % 700) - 100.0
+        let y = f64((r >> 10) % 700) - 200.0
+        let shift = (r >> 5) & 1 == 1
+        switch r % 7 {
+            case 0: e.run(Command.from_raw_value(i32((r >> 8) % 48)) ?? .none)
+            case 1: stretch(&e, (x, y), (y, x), shift)
+            case 2: click(&e, x, y, shift, 1 + (r >> 6) % 2)
+            case 3: e.handle(Event(kind: .arrow, shift: shift, code: (r >> 8) % 4))
+            case 4: e.handle(at(EventKind.from_raw_value(i32((r >> 8) % 7)) ?? .none, x, y, shift))
+            case 5: let values: [StaticString; 5] = ["a", "12", "-3", "0041", ""]; type_in(&e, Field.from_raw_value(i32((r >> 8) % 10)) ?? .x, values[(r >> 12) % 5])
+            default: if core.is_none(e.glyph) && e.document.order().count() > 0 { e.open(e.document.order()[0]); e.view = View(scale: 1.0, x: 100.0, y: 400.0) }
+        }
+        if e.document.order().count() > 30 { e = test_editor() }
+        if i % 40 == 0 {
+            assert(e.scene().steps.count() > 0)
+            for id in e.document.order().span() {
+                let g = test.expect_some(e.document.glyph(id))
+                for c in g.contours.span() { assert(core.is_none(contour_fault(c.nodes.span()))) }
+            }
+            if let g = e.open_glyph() { assert(test.expect_ok(parse_glif(frozen(write_glif(g)))) == g) }
+        }
+    }
+    var steps = 0
+    while e.document.undo() { steps += 1 }
+    assert(steps > 0)
+}
+
+@test
+func sample_text_shows_the_glyphs_being_edited() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (0.0, 0.0), (100.0, 100.0))
+    type_in(&e, .codes, "0041")
+    type_in(&e, .width, "300")
+    type_in(&e, .sample, "AAz")
+    let made = test.expect_ok(compile(e.document, details: Details()))
+    let Compiled(file: file, glyphs: glyphs, missing_parts: _, left_out: _, left_out_line: _, prepared: _, replaced: _, passed: passed) = consume made
+    e.set_strip(consume file, glyphs, passed)
+    assert(text.equal(e.strip_message.view(), text.literal("The font has no glyph for 1 character")))
+    test.expect_equal(e.strip.count(), 3)
+    assert(e.strip[0].id == 0 && e.strip[1].id == 0 && e.strip[1].x == 300.0 && e.strip[1].y == 0.0 && e.strip[0].advance == 300.0)
+    assert(e.strip_message.byte_count() > 0)
+    e.open(1)
+    e.handle(Event(kind: .down, x: 20.0, y: 740.0))
+    assert(test.expect_some(e.glyph) == 0)
+}
+
+@test
+func font_guides_show_in_every_glyph() {
+    var e = test_editor()
+    e.handle(at(.hover, 30.0, 120.0))
+    e.run(.add_font_guide)
+    e.open(1)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    stretch(&e, (300.0, 120.0), (310.0, 150.0))
+    let moved_to = test.expect_some(e.document.info().shared_guides()[0].y)
+    assert(moved_to == 150.0 && shown(e).guides.count() == 0)
+    e.handle(Event(kind: .arrow, shift: true, code: 3))
+    type_in(&e, .y, "200")
+    assert(same(e.field(.y).view(), "200"))
+    e.run(.undo)
+    e.run(.undo)
+    e.run(.undo)
+    assert(same(e.field(.y).view(), "120"))
+    e.run(.delete)
+    test.expect_equal(e.document.info().shared_guides().count(), 0)
+}
+
+func set_sample(_ e: inout Editor) {
+    let made = test.expect_ok(compile(e.document, details: Details()))
+    let Compiled(file: file, glyphs: glyphs, missing_parts: _, left_out: _, left_out_line: _, prepared: _, replaced: _, passed: passed) = consume made
+    e.set_strip(consume file, glyphs, passed)
+}
+func kerned_editor(_ codes: StaticString, _ other: StaticString, _ sample: StaticString) -> Editor {
+    var e = test_editor()
+    type_in(&e, .codes, codes)
+    type_in(&e, .width, "500")
+    e.open(1)
+    type_in(&e, .codes, other)
+    type_in(&e, .width, "500")
+    type_in(&e, .sample, sample)
+    set_sample(&e)
+    return consume e
+}
+func drag_pair(_ e: inout Editor, _ by: f64) {
+    let x = e.strip_place(1)
+    let y = e.height - 50.0
+    e.handle(Event(kind: .down, x: x, y: y))
+    for i in 1...4 { e.handle(Event(kind: .drag, x: x + by * f64(i) / 4.0, y: y)); set_sample(&e) }
+    e.handle(Event(kind: .up, x: x + by, y: y))
+}
+@test
+func dragging_between_letters_kerns_them() {
+    var e = kerned_editor("0041", "0042", "AB")
+    let scale = e.strip_view().scale
+    drag_pair(&e, -50.0 * scale)
+    assert(same(e.field(.kern).view(), "-50") && e.strip[1].x == 450.0)
+    assert(test.expect_some(e.glyph) == 1)
+    e.handle(Event(kind: .arrow, shift: true, code: 1))
+    assert(same(e.field(.kern).view(), "-40"))
+    e.run(.undo)
+    e.run(.undo)
+    set_sample(&e)
+    assert(same(e.field(.kern).view(), "0") && e.strip[1].x == 500.0)
+    e.run(.redo)
+    e.run(.delete)
+    test.expect_equal(e.document.info().kern().pairs.count(), 0)
+    type_in(&e, .sample, "BA")
+    set_sample(&e)
+    assert(core.is_none(e.pair))
+}
+@test
+func arabic_letters_kern_toward_the_left() {
+    var e = kerned_editor("062F", "0645", "\u{62F}\u{645}")
+    let scale = e.strip_view().scale
+    // The second letter is on the left. Pulling away from it closes the gap.
+    drag_pair(&e, 30.0 * scale)
+    let p = test.expect_some(e.pair)
+    assert(p.first == 0 && p.second == 1 && p.leftward)
+    assert(same(e.field(.kern).view(), "-30") && e.strip[1].x == 470.0)
+}
+@test
+func kerning_reaches_across_an_accent() {
+    var e = kerned_editor("0041", "0301", "A\u{301}A")
+    // With a width, the accent is a neighbor like any other.
+    assert(e.strip[0].right == 1)
+    type_in(&e, .width, "0")
+    set_sample(&e)
+    test.expect_equal(e.strip.count(), 3)
+    assert(e.strip[0].right == 2 && e.strip[0].next == 1 && e.strip[1].next == 0)
+    let y = e.height - 50.0
+    e.handle(Event(kind: .down, x: e.strip_place(2), y: y))
+    e.handle(Event(kind: .up, x: e.strip_place(2), y: y))
+    let p = test.expect_some(e.pair)
+    assert(p.first == 0 && p.second == 0 && p.right == 2)
+    type_in(&e, .kern, "-50")
+    set_sample(&e)
+    assert(e.strip[2].x == 450.0 && core.is_some(e.pair))
+}
+@test
+func groups_and_exceptions() {
+    var e = kerned_editor("0041", "0042", "AB")
+    e.open(0)
+    type_in(&e, .first_group, "round")
+    e.open(2)
+    type_in(&e, .first_group, "round")
+    assert(same(e.field(.first_group).view(), "round") && same(e.field(.second_group).view(), ""))
+    drag_pair(&e, 0.0)
+    type_in(&e, .kern, "-80")
+    var k = e.document.info().kern()
+    assert(k.pairs.count() == 1 && k.value(0, 1) == -80.0 && k.value(2, 1) == -80.0)
+    e.run(.kern_exception)
+    type_in(&e, .kern, "-20")
+    k = e.document.info().kern()
+    assert(k.value(0, 1) == -20.0 && k.value(2, 1) == -80.0)
+    type_in(&e, .kern, "")
+    assert(same(e.field(.kern).view(), "-80"))
+    type_in(&e, .first_group, "")
+    assert(e.document.info().kern().value(2, 1) == 0.0)
+}

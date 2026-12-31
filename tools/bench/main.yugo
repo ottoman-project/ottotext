@@ -1,0 +1,174 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+@extern("C") unsafe func ot_bench_cpu_ns() -> i64
+
+const ns_per_second: Int = 1_000_000_000
+const first_span_arg: Int = 6
+const span_fields: Int = 3
+
+struct BenchRun {
+    let bytes: text.ByteRange
+    let worker: Int
+}
+struct Totals {
+    var glyphs: Int = 0
+    var advance: Int = 0
+}
+
+func cpu_now() -> i64 {
+    unsafe {
+        return ot_bench_cpu_ns()
+    }
+}
+
+func now() -> Int uses system.Clock {
+    guard case .ok(let t) = system.Clock.monotonic() else {
+        return -1
+    }
+    return t.seconds * ns_per_second + t.nanoseconds
+}
+
+func shape_passage(
+    _ source: text.View,
+    _ runs: ReadSpan<BenchRun>,
+    _ workers: inout core.Buffer<ottotext.ShapeWorker>
+) -> Totals? {
+    var totals = Totals()
+    for run in runs {
+        guard case .ok(let part) = text.slice(source, range: run.bytes),
+            case .ok(let result) = workers[run.worker].shape(part) else {
+            return .none
+        }
+        totals.glyphs += result.glyphs.count()
+        totals.advance += result.advance
+    }
+    return .some(totals)
+}
+
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc) else {
+        return 2
+    }
+    if args.count() < first_span_arg || (args.count() - first_span_arg) % span_fields != 0 {
+        return 2
+    }
+    guard case .ok(let path) = text.validate(args[1].span()),
+        case .ok(let source) = text.validate(args[2].span()),
+        case .ok(let name) = text.validate(args[3].span()),
+        case .ok(let lang) = text.validate(args[4].span()),
+        case .ok(let number) = text.validate(args[5].span()),
+        case .ok(let reps) = text.parse_integer<Int>(number) else {
+        return 2
+    }
+    if reps <= 0 {
+        return 2
+    }
+    let script: ottotext.Script = if text.equal(name, text.literal("arab")) {
+        .arabic
+    } else if text.equal(name, text.literal("cyrl")) {
+        .cyrillic
+    } else if text.equal(name, text.literal("deva")) {
+        .devanagari
+    } else if text.equal(name, text.literal("hani")) { .han } else { .latin }
+    guard case .ok(let bytes) = io.read_file(
+        path,
+        max_bytes: ottotext.max_font_bytes,
+        allocator: alloc
+    ) else {
+        return 1
+    }
+    let itemized = args.count() > first_span_arg
+    let count = core.max(1, (args.count() - first_span_arg) / span_fields)
+    var runs = core.buffer<BenchRun>(capacity: count)
+    var workers = core.buffer<ottotext.ShapeWorker>(capacity: 2)
+    let cold = now()
+    guard case .ok(let face) = ottotext.load_face(consume bytes) else {
+        return 1
+    }
+    for i in 0..<count {
+        var direction: ottotext.Direction = if script == .arabic { .rtl } else { .ltr }
+        var range = text.ByteRange(start: 0, end: text.byte_count(source))
+        if itemized {
+            let at = first_span_arg + i * span_fields
+            guard case .ok(let a) = text.validate(args[at].span()),
+                case .ok(let b) = text.validate(args[at + 1].span()),
+                case .ok(let dir) = text.validate(args[at + 2].span()),
+                case .ok(let start) = text.parse_integer<Int>(a),
+                case .ok(let end) = text.parse_integer<Int>(b) else {
+                return 2
+            }
+            if text.equal(dir, text.literal("rtl")) {
+                direction = .rtl
+            } else if text.equal(dir, text.literal("ltr")) {
+                direction = .ltr
+            } else {
+                return 2
+            }
+            range = text.ByteRange(start: start, end: end)
+        }
+        var index = workers.count()
+        for j in 0..<workers.count() {
+            if workers[j].plan.options.direction == direction {
+                index = j
+                break
+            }
+        }
+        if index == workers.count() {
+            let options = ottotext.ShapeOptions(
+                script: script,
+                direction: direction,
+                language_tag: ottotext.language_tag(lang),
+                itemized: itemized
+            )
+            guard case .ok(let plan) = ottotext.prepare_shape(face, options: options),
+                case .ok(let worker) = ottotext.shape_worker(plan) else {
+                return 1
+            }
+            workers.append(consume worker)
+        }
+        runs.append(BenchRun(bytes: range, worker: index))
+    }
+    guard let first = shape_passage(source, runs.span(), &workers) else {
+        return 1
+    }
+    let ready = now()
+    let cpu_start = cpu_now()
+    var checksum = 0
+    for _ in 0..<reps {
+        guard let result = shape_passage(source, runs.span(), &workers) else {
+            return 1
+        }
+        checksum += result.glyphs + result.advance
+    }
+    let cpu_end = cpu_now()
+    let end = now()
+    if cpu_start < 0 || cpu_end < cpu_start {
+        return 1
+    }
+    for run in runs.span() {
+        guard case .ok(let part) = text.slice(source, range: run.bytes),
+            case .ok(_) = workers[run.worker].shape(text.literal(" ")),
+            case .ok(let checked) = workers[run.worker].shape(part),
+            case .ok(let expected) = ottotext.shape_prepared(workers[run.worker].plan, part) else {
+            return 1
+        }
+        if checked.glyphs.count() != expected.glyphs.count() || checked.advance !=
+            expected.advance {
+            return 1
+        }
+        for i in 0..<expected.glyphs.count() {
+            if checked.glyphs[i] != expected.glyphs[i] {
+                return 1
+            }
+        }
+    }
+    io.print_line(
+        "{\"cold_ns\":\(ready-cold),\"warm_ns\":\(end-ready),\"cpu_ns\":\(cpu_end-cpu_start),\"checksum\":\(checksum),\"glyphs\":\(first.glyphs)}"
+    )
+    return 0
+}

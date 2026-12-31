@@ -1,0 +1,279 @@
+import core
+
+// Validate active lookups and their nested references even for empty text. Unsupported inactive features are harmless.
+func check_records(
+    _ data: Reader,
+    _ p: Int,
+    _ count: Int,
+    _ states: inout core.Buffer<Int>,
+    _ checks: inout PlanChecks,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    if !data.contains(p, count * 4) {
+        return .err(failure(.invalid_font, p))
+    }
+    for i in 0..<count {
+        spend(&checks.budget, 1)?
+        if data.u16(p + i * 4)? >= max_context_glyphs {
+            return .err(failure(.limit, p + i * 4))
+        }
+        check_lookup(
+            data,
+            data.u16(p + i * 4 + 2)?,
+            checks.budget.positioning,
+            &states,
+            &checks,
+            depth + 1
+        )?
+    }
+    return .ok(())
+}
+
+func check_context(
+    _ data: Reader,
+    _ p: Int,
+    _ chained: Bool,
+    _ states: inout core.Buffer<Int>,
+    _ checks: inout PlanChecks,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    var cursor = p + 2
+    if chained {
+        let count = data.u16(cursor)?
+        if count > max_context_glyphs {
+            return .err(failure(.limit, cursor))
+        }
+        if !data.contains(cursor + 2, count * 2) {
+            return .err(failure(.invalid_font, cursor))
+        }
+        cursor += 2 + count * 2
+    }
+    let input = data.u16(cursor)?
+    if input == 0 || input > max_context_glyphs {
+        return .err(failure(.limit, cursor))
+    }
+    cursor += 2
+    var count = 0
+    if !chained {
+        count = data.u16(cursor)?
+        cursor += 2
+    }
+    if !data.contains(cursor, input * 2) {
+        return .err(failure(.invalid_font, cursor))
+    }
+    cursor += input * 2
+    if chained {
+        let ahead = data.u16(cursor)?
+        if ahead > max_context_glyphs {
+            return .err(failure(.limit, cursor))
+        }
+        if !data.contains(cursor + 2, ahead * 2) {
+            return .err(failure(.invalid_font, cursor))
+        }
+        cursor += 2 + ahead * 2
+        count = data.u16(cursor)?
+        cursor += 2
+    }
+    return check_records(data, cursor, count, &states, &checks, depth)
+}
+
+func check_rules(
+    _ data: Reader,
+    _ p: Int,
+    _ format: Int,
+    _ chained: Bool,
+    _ states: inout core.Buffer<Int>,
+    _ checks: inout PlanChecks,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    var header = p + 4
+    if format == 2 {
+        header += if chained { 6 } else { 2 }
+    }
+    let count = data.u16(header)?
+    for i in 0..<count {
+        spend(&checks.budget, 1)?
+        let relative = data.u16(header + 2 + i * 2)?
+        if relative == 0 {
+            continue
+        }
+        let set = p + relative
+        let rules = data.u16(set)?
+        let prepare = (format == 2 || checks.preparation == .glyphs_and_classes) && rules > 0 &&
+            rules <= checks.remaining_rules && checks.remaining_sets > 0
+        if prepare {
+            checks.remaining_rules -= rules
+            checks.remaining_sets -= 1
+        }
+        var headers = allocate<RuleHeader>(if prepare { rules } else { 0 }, states.allocator())?
+        for j in 0..<rules {
+            spend(&checks.budget, 1)?
+            let header = rule_header(data, set, data.u16(set + 2 + j * 2)?, chained)?
+            if prepare {
+                headers.append(header)
+            }
+            check_records(
+                data,
+                header.records_at(set, chained),
+                Int(header.records),
+                &states,
+                &checks,
+                depth
+            )?
+        }
+        if prepare {
+            append(
+                &checks.rule_sets,
+                IndexedRuleSet(
+                    key: rule_set_key(set, chained, checks.budget.positioning),
+                    headers: freeze(consume headers)?
+                )
+            )?
+        }
+    }
+    return .ok(())
+}
+
+func check_subtable(
+    _ data: Reader,
+    _ p: Int,
+    _ kind: Int,
+    _ positioning: Bool,
+    _ states: inout core.Buffer<Int>,
+    _ checks: inout PlanChecks,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    spend(&checks.budget, 1)?
+    if depth >= max_lookup_depth {
+        return .err(failure(.limit, p))
+    }
+    let format = data.u16(p)?
+    let extension_kind = if positioning { 9 } else { 7 }
+    if kind == extension_kind {
+        if format != 1 {
+            return .err(failure(.unsupported_lookup, p))
+        }
+        let inner = data.u16(p + 2)?
+        let relative = data.u32(p + 4)?
+        if inner == extension_kind || relative == 0 {
+            return .err(failure(.invalid_font, p))
+        }
+        return check_subtable(data, p + relative, inner, positioning, &states, &checks, depth + 1)
+    }
+    let context_kind = if positioning { 7 } else { 5 }
+    if kind == context_kind || kind == context_kind + 1 {
+        let chained = kind != context_kind
+        if format == 3 {
+            return check_context(data, p, chained, &states, &checks, depth)
+        }
+        if format == 1 || format == 2 {
+            return check_rules(data, p, format, chained, &states, &checks, depth)
+        }
+    }
+    if positioning {
+        if (kind == 1 || kind == 2) && (format == 1 || format == 2) {
+            return .ok(())
+        }
+        if kind >= 3 && kind <= 6 && format == 1 {
+            return .ok(())
+        }
+    } else {
+        if kind == 1 && (format == 1 || format == 2) {
+            return .ok(())
+        }
+        if kind == 3 && format == 1 {
+            let count = data.u16(p + 4)?
+            if !data.contains(p + 6, count * 2) { return .err(failure(.invalid_font, p)) }
+            for i in 0..<count {
+                let set = p + data.u16(p + 6 + 2 * i)?
+                if !data.contains(set + 2, 2 * data.u16(set)?) { return .err(failure(.invalid_font, set)) }
+            }
+            return .ok(())
+        }
+        if kind == 8 && format == 1 {
+            var cursor = p + 4
+            for _ in 0..<2 {
+                let count = data.u16(cursor)?
+                if count > max_context_glyphs { return .err(failure(.limit, cursor)) }
+                cursor += 2 + count * 2
+            }
+            if !data.contains(cursor + 2, 2 * data.u16(cursor)?) { return .err(failure(.invalid_font, cursor)) }
+            return .ok(())
+        }
+        if (kind == 2 || kind == 4) && format == 1 {
+            return .ok(())
+        }
+    }
+    return .err(failure(.unsupported_lookup, p))
+}
+
+func check_lookup(
+    _ data: Reader,
+    _ index: Int,
+    _ positioning: Bool,
+    _ states: inout core.Buffer<Int>,
+    _ checks: inout PlanChecks,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    if index < 0 || index >= states.count() {
+        return .err(failure(.invalid_font, index))
+    }
+    if states[index] == 2 {
+        return .ok(())
+    }
+    if depth >= max_lookup_depth || states[index] == 1 {
+        return .err(failure(.limit, index))
+    }
+    states[index] = 1
+    let entry = lookup(data, index)?
+    if (entry.flags & 0xE0) != 0 {
+        return .err(failure(.invalid_font, entry.offset))
+    }
+    for i in 0..<entry.count {
+        let relative = data.u16(entry.offset + 6 + i * 2)?
+        if relative == 0 {
+            return .err(failure(.invalid_font, entry.offset))
+        }
+        check_subtable(
+            data,
+            entry.offset + relative,
+            entry.kind,
+            positioning,
+            &states,
+            &checks,
+            depth
+        )?
+    }
+    let context_kind = if positioning { 7 } else { 5 }
+    if checks.preparation != .none && entry.count >= min_indexed_context_subtables && entry.kind >=
+        context_kind && entry.kind <= context_kind + 2 && checks.context_keys.count() <
+        max_context_index_units {
+        append(&checks.context_keys, context_lookup_key(entry.offset, positioning))?
+    }
+    states[index] = 2
+    return .ok(())
+}
+
+func preflight(
+    _ data: Reader,
+    _ indices: ReadSpan<Int>,
+    _ positioning: Bool,
+    _ checks: inout PlanChecks
+) -> Result<(), ShapeError> {
+    checks.budget.positioning = positioning
+    if indices.count == 0 {
+        return .ok(())
+    }
+    let count = data.u16(data.u16(8)?)?
+    if count > 4096 {
+        return .err(failure(.limit, 8))
+    }
+    var states = allocate<Int>(count, checks.budget.slots.allocator())?
+    for _ in 0..<count {
+        append(&states, 0)?
+    }
+    for index in indices {
+        check_lookup(data, index, positioning, &states, &checks, 0)?
+    }
+    return .ok(())
+}

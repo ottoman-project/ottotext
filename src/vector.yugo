@@ -1,0 +1,98 @@
+import core
+import math
+
+// Pixel coordinates, positive y down. A.then(B) applies A before B.
+public struct Transform {
+    public var xx: f64 = 1.0
+    public var xy: f64 = 0.0
+    public var yx: f64 = 0.0
+    public var yy: f64 = 1.0
+    public var tx: f64 = 0.0
+    public var ty: f64 = 0.0
+
+    public func then(_ next: Transform) -> Transform {
+        return Transform(xx: next.xx * self.xx + next.xy * self.yx,
+            xy: next.xx * self.xy + next.xy * self.yy,
+            yx: next.yx * self.xx + next.yy * self.yx,
+            yy: next.yx * self.xy + next.yy * self.yy,
+            tx: next.xx * self.tx + next.xy * self.ty + next.tx,
+            ty: next.yx * self.tx + next.yy * self.ty + next.ty)
+    }
+    func apply(_ p: Point) -> Point {
+        return [self.xx * p[0] + self.xy * p[1] + self.tx, self.yx * p[0] + self.yy * p[1] + self.ty]
+    }
+    func magnification() -> f64 {
+        return core.max(1.0, core.max(core.abs(self.xx) + core.abs(self.xy), core.abs(self.yx) + core.abs(self.yy)))
+    }
+    func valid() -> Bool {
+        return core.abs(self.xx) <= 1024.0 && core.abs(self.xy) <= 1024.0 &&
+            core.abs(self.yx) <= 1024.0 && core.abs(self.yy) <= 1024.0 &&
+            core.abs(self.tx) <= f64(max_surface_pixels) && core.abs(self.ty) <= f64(max_surface_pixels)
+    }
+}
+
+public func rotation(_ radians: f64) -> Transform {
+    let c = math.cos(radians)
+    let s = math.sin(radians)
+    return Transform(xx: c, xy: -s, yx: s, yy: c)
+}
+
+// Contours use nonzero winding. Reverse a contour to cut a hole.
+public struct VectorPath {
+    private var outline: Outline
+    private let transform: Transform
+    private var started: Bool = false
+
+    private func point(_ x: f64, _ y: f64) -> Result<Point, ShapeError> {
+        let p = self.transform.apply([x, y])
+        if !(core.abs(p[0]) <= f64(max_mask_pixels) && core.abs(p[1]) <= f64(max_mask_pixels)) {
+            return .err(failure(.limit, 0))
+        }
+        return .ok(p)
+    }
+    public mutating func move(_ x: f64, _ y: f64) -> Result<(), ShapeError> {
+        let to = self.point(x, y)?
+        self.close()?
+        move_to(&self.outline, to)
+        self.started = true
+        return .ok(())
+    }
+    public mutating func line(_ x: f64, _ y: f64) -> Result<(), ShapeError> {
+        if !self.started { return .err(failure(.unsupported_run, 0)) }
+        let to = self.point(x, y)?
+        return segment(&self.outline, to)
+    }
+    public mutating func curve(_ x1: f64, _ y1: f64, _ x2: f64, _ y2: f64, _ x: f64, _ y: f64)
+        -> Result<(), ShapeError> {
+        if !self.started { return .err(failure(.unsupported_run, 0)) }
+        let a = self.point(x1, y1)?
+        let b = self.point(x2, y2)?
+        let to = self.point(x, y)?
+        return cubic(&self.outline, a, b, to, 0)
+    }
+    public mutating func close() -> Result<(), ShapeError> {
+        if self.started {
+            let to = self.outline.start
+            segment(&self.outline, to)?
+            self.started = false
+        }
+        return .ok(())
+    }
+    public mutating func fill() -> Result<GlyphMask, ShapeError> {
+        self.close()?
+        return scan_outline(self.outline, Transform(), 0)
+    }
+}
+public func vector_path(transform: Transform = Transform()) -> Result<VectorPath, ShapeError> {
+    if !transform.valid() { return .err(failure(.limit, 0)) }
+    let path = Outline(edges: allocate<Edge>(8, core.system_allocator())?, tolerance: flatness_pixels)
+    return .ok(VectorPath(outline: consume path, transform: transform))
+}
+func rectangle_mask(_ rect: Rect, _ transform: Transform) -> Result<GlyphMask, ShapeError> {
+    var path = vector_path(transform: transform)?
+    path.move(rect.x, rect.y)?
+    path.line(rect.x + rect.width, rect.y)?
+    path.line(rect.x + rect.width, rect.y + rect.height)?
+    path.line(rect.x, rect.y + rect.height)?
+    return path.fill()
+}

@@ -1,0 +1,12 @@
+/build/
+/yugo.local.toml
+/docs/
+/tools/*/build/
+/ottofont/build/
+/private/
+__pycache__/
+*.pyc
+.DS_Store
+/NotoNaskhArabic-v2.021.zip
+
+.yugo/

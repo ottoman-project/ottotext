@@ -1,0 +1,156 @@
+import core
+
+// Fonts without positioning tables still show marks over the right letter: each is placed by the
+// shapes of the glyphs, as in HarfBuzz. The box has its top left corner at x and y, and a negative height.
+struct GlyphBox {
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+}
+func glyph_box(_ face: borrowing FontFace, _ glyph: Int) -> Result<GlyphBox?, ShapeError> {
+    if glyph == deleted_glyph { return .ok(.none) }
+    if face.has_table(tag("glyf")) && !face.varied_ {
+        let loca = face.table(tag("loca"))?
+        let long = face.table(tag("head"))?.i16(50)? == 1
+        let a = glyph_location(loca, glyph, long)?
+        if glyph_location(loca, glyph + 1, long)? == a { return .ok(.some(GlyphBox(x: 0, y: 0, width: 0, height: 0))) }
+        let glyf = face.table(tag("glyf"))?
+        let hmtx = face.table(tag("hmtx"))?
+        let long_metrics = face.table(tag("hhea"))?.u16(34)?
+        let p = if glyph < long_metrics { glyph * 4 + 2 } else { long_metrics * 4 + (glyph - long_metrics) * 2 }
+        let left = glyf.i16(a + 2)?
+        return .ok(.some(GlyphBox(x: if hmtx.contains(p, 2) { hmtx.i16(p)? } else { left }, y: glyf.i16(a + 8)?,
+            width: glyf.i16(a + 6)? - left, height: glyf.i16(a + 4)? - glyf.i16(a + 8)?)))
+    }
+    var path = Outline(edges: allocate<Edge>(0, core.system_allocator())?, tolerance: 1.0, recording: true)
+    if face.has_table(tag("glyf")) { tt_outline(face, glyph, &path)? } else { cff_outline(face, glyph, &path)? }
+    guard let commands = borrow path.commands else { return .ok(.some(GlyphBox(x: 0, y: 0, width: 0, height: 0))) }
+    var low: Point = [1.0e9, 1.0e9]
+    var high: Point = [-1.0e9, -1.0e9]
+    for c in commands.pointee.span() {
+        for p in [c.end, if c.kind == path_line || c.kind == path_move { c.end } else { c.a }, if c.kind == path_curve { c.b } else { c.end }] {
+            for axis in 0..<2 {
+                low[axis] = core.min(low[axis], p[axis])
+                high[axis] = core.max(high[axis], p[axis])
+            }
+        }
+    }
+    if high[0] < low[0] { return .ok(.some(GlyphBox(x: 0, y: 0, width: 0, height: 0))) }
+    let left = Int(core.floor(low[0]))
+    let top = Int(core.ceil(high[1]))
+    return .ok(.some(GlyphBox(x: left, y: top, width: Int(core.ceil(high[0])) - left, height: Int(core.floor(low[1])) - top)))
+}
+
+// Where a mark goes, by its combining class: 220 is below and 230 above, and those around them to a side.
+func fallback_class(_ code: Int) -> Int {
+    let thai = if code >= 0xe80 && code < 0xf00 { code - 0x80 } else { code }
+    if code == 0xe31 || (code >= 0xe34 && code <= 0xe37) || code == 0xe47 || (code >= 0xe4c && code <= 0xe4e) { return 232 }
+    if code == 0xeb1 || (code >= 0xeb4 && code <= 0xeb7) || code == 0xebb || code == 0xecc || code == 0xecd { return 230 }
+    if code == 0xebc { return 220 }
+    if code == 0xe3a { return 222 }
+    let combining = properties(code).combining
+    if thai != code && combining >= 118 && combining <= 122 { return if combining == 118 { 220 } else { 230 } }
+    switch combining {
+        case 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 29, 32, 129, 132: return 220
+        case 23: return 214
+        case 24, 107: return 232
+        case 19, 25: return 228
+        case 26, 27, 28, 30, 31, 33, 34, 35, 36, 130: return 230
+        case 103: return 222
+        default: return combining
+    }
+}
+
+func place_marks(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let count = buffer.slots.count()
+    var base = 0
+    while base < count {
+        var end = base + 1
+        while end < count && ((properties(buffer.slots[end].scalar).flags & 1) != 0 || buffer.slots[end].hidden ||
+            buffer.slots[end].glyph == deleted_glyph) { end += 1 }
+        if end > base + 1 && (properties(buffer.slots[base].scalar).flags & 1) == 0 { place_around(face, &buffer, base, end)? }
+        base = end
+    }
+    return .ok(())
+}
+func place_around(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, _ base: Int, _ end: Int) -> Result<(), ShapeError> {
+    spend(&buffer, end - base)?
+    let gap = face.units_per_em() / 16
+    guard let found = glyph_box(face, buffer.slots[base].glyph)? else {
+        for i in (base + 1)..<end { if (properties(buffer.slots[i].scalar).flags & 1) != 0 { buffer.slots[i].advance = 0 } }
+        return .ok(())
+    }
+    // The advance centers marks better than the ink does.
+    var letter = found
+    letter.y += buffer.slots[base].dy
+    letter.x = 0
+    letter.width = face.advance(buffer.slots[base].glyph)?
+    var across = if buffer.rtl || buffer.vertical { 0 } else { -buffer.slots[base].advance }
+    var along = if buffer.vertical { buffer.slots[base].advance } else { 0 }
+    var box = letter
+    var last = 255
+    // A mark over a ligature belongs to one of its letters, and is centered in that part of the width.
+    let parts = if buffer.slots[base].fused { buffer.slots[base].components } else { 1 }
+    var part = -1
+    let whole = letter
+    for i in (base + 1)..<end {
+        let kind = fallback_class(buffer.slots[i].scalar)
+        if kind == 0 || (properties(buffer.slots[i].scalar).flags & 1) == 0 {
+            if buffer.vertical { along += buffer.slots[i].advance }
+            else if buffer.rtl { across += buffer.slots[i].advance } else { across -= buffer.slots[i].advance }
+            continue
+        }
+        if parts > 1 {
+            let mark = buffer.slots[i]
+            let own = if mark.ligature == 0 || mark.ligature != buffer.slots[base].ligature || mark.component >= parts || mark.component < 0 { parts - 1 } else { mark.component }
+            if own != part {
+                part = own
+                last = 255
+                letter = whole
+                letter.x += (if buffer.rtl { parts - 1 - own } else { own }) * whole.width / parts
+                letter.width = whole.width / parts
+            }
+        }
+        // Marks of one class stack up. Another class starts from the letter again.
+        if kind != last { last = kind; box = letter }
+        if let mark = glyph_box(face, buffer.slots[i].glyph)? {
+            place_mark(&buffer, &box, mark, i, kind, gap)
+        }
+        buffer.slots[i].advance = 0
+        buffer.slots[i].dx += across
+        buffer.slots[i].dy += along
+    }
+    return .ok(())
+}
+func place_mark(_ buffer: inout ShapeBuffer, _ box: inout GlyphBox, _ mark: GlyphBox, _ at: Int, _ kind: Int, _ gap: Int) {
+    var x = box.x - mark.x
+    if (kind == 233 || kind == 234) && !buffer.vertical {
+        // Marks across two letters stand over the far edge.
+        x += (if buffer.rtl { 0 } else { box.width }) - mark.width / 2
+    } else if kind == 216 || kind == 222 || kind == 232 { x += box.width - mark.width }
+    else if kind != 200 && kind != 218 && kind != 228 { x += (box.width - mark.width) / 2 }
+    var y = 0
+    let below = kind == 233 || kind == 218 || kind == 220 || kind == 222
+    let above = kind == 234 || kind == 228 || kind == 230 || kind == 232
+    if below || kind == 200 || kind == 202 {
+        if below { box.height -= gap }
+        y = box.y + box.height - mark.y
+        if y > 0 { box.height -= y; y = 0 }
+        box.height += mark.height
+    } else if above || kind == 214 || kind == 216 {
+        if above { box.y += gap; box.height -= gap }
+        y = box.y - (mark.y + mark.height)
+        // Marks above move down only half as far as they could.
+        if y <= 0 {
+            let back = -y / 2
+            box.y += back
+            box.height -= back
+            y += back
+        }
+        box.y -= mark.height
+        box.height += mark.height
+    }
+    buffer.slots[at].dx = x
+    buffer.slots[at].dy = y
+}

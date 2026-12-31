@@ -1,0 +1,93 @@
+import core
+
+// Slots before pending - removed are the finished prefix. Slots from pending
+// onward are in input coordinates. A lookup can read ahead as far as needed.
+struct LigatureWriter {
+    var pending: Int = 0
+    var removed: Int = 0
+
+    mutating func copy_until(_ buffer: inout ShapeBuffer, _ end: Int) {
+        if self.removed > 0 && self.pending < end {
+            move_within<Slot>(
+                buffer.slots.mutable_span(), from: self.pending,
+                to: self.pending - self.removed,
+                count: end - self.pending
+            )
+        }
+        self.pending = end
+    }
+
+    mutating func remove_components(
+        _ buffer: inout ShapeBuffer,
+        _ positions: borrowing MatchPositions
+    ) -> Result<(), ShapeError> {
+        // Charge the same right-to-left removals as an immediate contraction.
+        // Prior holes shift the logical length and component index equally.
+        var remaining = buffer.slots.count()
+        var i = positions.used - 1
+        while i > 0 {
+            spend(&buffer, remaining - positions.values[i])?
+            remaining -= 1
+            i -= 1
+        }
+        // Keep the replacement and each gap of ignored marks. Defer the suffix
+        // until the next match or the end of the lookup.
+        for j in 1..<positions.used {
+            let component = positions.values[j]
+            self.copy_until(&buffer, component)
+            self.pending = component + 1
+            self.removed += 1
+        }
+        return .ok(())
+    }
+
+    mutating func finish(_ buffer: inout ShapeBuffer) {
+        if self.removed > 0 {
+            let count = buffer.slots.count()
+            self.copy_until(&buffer, count)
+            buffer.slots.truncate(count: count - self.removed)
+        }
+    }
+}
+
+func apply_ligature_stage(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ stage: Stage,
+    _ masks: ReadSpan<u64>,
+    _ bit: u64,
+    _ buffer: inout ShapeBuffer
+) -> Result<(), ShapeError> {
+    var writer = LigatureWriter()
+    let entry = stage.entry
+    let count = buffer.slots.count()
+    var at = 0
+    while at < count {
+        spend(&buffer, 1)?
+        let slot = buffer.slots[at]
+        var next = at + 1
+        if stage.selects(slot, masks[slot.glyph], bit) && !ignored(face, slot.glyph, entry)? {
+            for j in 0..<entry.count {
+                spend(&buffer, 1)?
+                var p = entry.offset + data.u16(entry.offset + 6 + j * 2)?
+                if entry.kind == 7 {
+                    p += data.u32(p + 4)?
+                }
+                let result = write_ligature(face, data, p, entry, &buffer, at, &writer)?
+                if result.matched {
+                    next = result.next
+                    // Every survivor between components was already filtered
+                    // by this lookup. Replay its ordinary outer-loop visit.
+                    let components = 1 - result.delta
+                    for _ in 0..<(next - at - components) {
+                        spend(&buffer, 1)?
+                    }
+                    break
+                }
+            }
+        }
+        at = next
+    }
+    writer.finish(&buffer)
+    return .ok(())
+}

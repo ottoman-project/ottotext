@@ -1,0 +1,411 @@
+import core
+import math
+
+func as_cubic(_ p: Piece2) -> Piece2 {
+    guard case .quadratic(let a, let b, let c) = p else { return p }
+    return .cubic(a, a.toward(b, 2.0 / 3.0), c.toward(b, 2.0 / 3.0), c)
+}
+// The way a curve leaves its start, with length 1. Handles without a length say nothing.
+func setting_out(_ p: Piece2) -> Spot {
+    let a = start_of(p)
+    var next = [end_of(p), end_of(p), end_of(p)]
+    switch p {
+        case .line(_, _): {}
+        case .quadratic(_, let b, _): next[0] = b
+        case .cubic(_, let b, let c, _): next[0] = b; next[1] = c
+    }
+    for q in next { let d = q.minus(a); if d.length() > 1.0e-6 { return d.times(1.0 / d.length()) } }
+    return Spot()
+}
+func arriving(_ p: Piece2) -> Spot { return setting_out(backward(p)).times(-1.0) }
+func left_of(_ d: Spot) -> Spot { return Spot(x: -d.y, y: d.x) }
+func shifted_place(_ p: Piece2, _ t: f64, _ by: f64) -> Spot {
+    let d = pace(p, t)
+    let length = d.length()
+    let way = if length > 1.0e-6 { d.times(1.0 / length) } else if t < 0.5 { setting_out(p) } else { arriving(p) }
+    return p.at(t).plus(left_of(way).times(by))
+}
+func shifted_curve(_ p: Piece2, _ by: f64, _ depth: Int, _ out: inout core.Buffer<Piece2>) {
+    let u = setting_out(p)
+    let v = arriving(p)
+    let a = start_of(p).plus(left_of(u).times(by))
+    let d = end_of(p).plus(left_of(v).times(by))
+    if case .line(_, _) = p { out.append(.line(a, d)); return }
+    // Handles that lead through the middle. Where they point the same way, any share of the length will do.
+    let middle = shifted_place(p, 0.5, by)
+    let w = middle.minus(a.toward(d, 0.5)).times(8.0 / 3.0)
+    let cross = u.x * v.y - u.y * v.x
+    let reach = d.minus(a).length() / 3.0
+    var k = reach
+    var m = reach
+    if core.abs(cross) > 0.02 {
+        k = (w.x * v.y - w.y * v.x) / cross
+        m = (w.x * u.y - w.y * u.x) / cross
+    }
+    let made: Piece2 = .cubic(a, a.plus(u.times(k)), d.minus(v.times(m)), d)
+    var good = k >= 0.0 && m >= 0.0 && k < reach * 6.0 && m < reach * 6.0
+    if good { for t in [0.2, 0.35, 0.5, 0.65, 0.8] { if closest(made, shifted_place(p, t, by)).1 > 0.15 { good = false } } }
+    if good { out.append(made); return }
+    if depth == 0 { out.append(.line(a, d)); return }
+    shifted_curve(part_of(p, 0.0, 0.5), by, depth - 1, &out)
+    shifted_curve(part_of(p, 0.5, 1.0), by, depth - 1, &out)
+}
+func arc(_ middle: Spot, _ from: Spot, _ to: Spot, _ counterclockwise: Bool, _ out: inout core.Buffer<Piece2>) {
+    let radius = from.length()
+    let a = math.atan2(from.y, from.x)
+    var turn = math.atan2(to.y, to.x) - a
+    let whole = 6.283185307179586
+    if counterclockwise { while turn < 0.0 { turn += whole } } else { while turn > 0.0 { turn -= whole } }
+    let steps = core.max(1, Int(core.ceil(core.abs(turn) / 1.5707963267949 - 0.001)))
+    let step = turn / f64(steps)
+    let k = 4.0 / 3.0 * math.tan(step / 4.0) * radius
+    for i in 0..<steps {
+        let p = direction(a + step * f64(i))
+        let q = direction(a + step * f64(i + 1))
+        let start = if i == 0 { middle.plus(from) } else { middle.plus(p.times(radius)) }
+        let end = if i + 1 == steps { middle.plus(to) } else { middle.plus(q.times(radius)) }
+        out.append(.cubic(start, start.plus(left_of(p).times(k)), end.minus(left_of(q).times(k)), end))
+    }
+}
+enum Joint: core.Equatable { case round; case sharp }
+// The parts of a stroke. Each is a closed contour and counts on its own, since parts that run in different directions
+// would cancel each other out where they overlap.
+struct Parts {
+    var list: core.Buffer<Contour>
+    var curves: core.Buffer<Piece2>
+    // The middles of the circles so far. Another one very close to them adds nothing.
+    var middles: core.Buffer<Spot>
+}
+extension Parts {
+    mutating func close() {
+        if self.curves.count() == 0 { return }
+        let from = end_of(self.curves[self.curves.count() - 1])
+        let to = start_of(self.curves[0])
+        if from.minus(to).length() > 1.0e-9 { self.curves.append(.line(from, to)) }
+        self.list.append(curves_contour(self.curves.span()))
+        self.curves.clear()
+    }
+    mutating func disc(_ middle: Spot, _ radius: f64) {
+        for m in self.middles.span() { if m.minus(middle).length() < 0.3 { return } }
+        self.middles.append(middle)
+        arc(middle, Spot(x: radius), Spot(x: -radius), true, &self.curves)
+        arc(middle, Spot(x: -radius), Spot(x: radius), true, &self.curves)
+        self.close()
+    }
+    // The strip on the left of a curve, up to a distance, or on its right for a negative one.
+    mutating func strip(_ p: Piece2, _ by: f64) {
+        var cuts = core.buffer<f64>(capacity: 8)
+        cuts.append(0.0)
+        cuts.append(1.0)
+        for axis in 0..<2 { for t in turning_points(p, axis) { if t > 0.02 && t < 0.98 { cuts.append(t) } } }
+        for i in 0..<bend_samples {
+            var low = f64(i) / f64(bend_samples)
+            var high = f64(i + 1) / f64(bend_samples)
+            let side = folds(p, low, by)
+            if side == folds(p, high, by) { continue }
+            for _ in 0..<40 { let t = (low + high) * 0.5; if folds(p, t, by) == side { low = t } else { high = t } }
+            cuts.append(low)
+        }
+        var earlier = { [] (a: borrowing f64, b: borrowing f64) -> Bool in return a < b }
+        core.sort(cuts.mutable_span(), &earlier)
+        for k in 1..<cuts.count() {
+            if cuts[k] - cuts[k - 1] < 1.0e-6 { continue }
+            let q = part_of(p, cuts[k - 1], cuts[k])
+            // A curve that turns around on the spot has an end there.
+            if k > 1 {
+                let u = arriving(part_of(p, cuts[k - 2], cuts[k - 1]))
+                let v = setting_out(q)
+                if u.x * v.x + u.y * v.y < 0.9 { self.disc(start_of(q), core.max(core.abs(by) * 0.5, core.abs(by) - 0.06)) }
+            }
+            if folds(p, (cuts[k - 1] + cuts[k]) * 0.5, by) {
+                // The curve bends around a point closer than the edge, which would turn back. Circles reach as far.
+                // They stay a little smaller, because edges that only touch are hard to tell apart.
+                for t in [0.0, 0.5, 1.0] { self.disc(q.at(t), core.max(core.abs(by) * 0.5, core.abs(by) - 0.06)) }
+                continue
+            }
+            shifted_curve(q, by, 6, &self.curves)
+            let last = end_of(self.curves[self.curves.count() - 1])
+            if last.minus(end_of(q)).length() > 1.0e-9 { self.curves.append(.line(last, end_of(q))) }
+            self.curves.append(backward(q))
+            self.close()
+        }
+    }
+    mutating func corner(_ at: Spot, _ u: Spot, _ v: Spot, _ reach: f64, _ joint: Joint) {
+        let turn = u.x * v.y - u.y * v.x
+        let along = u.x * v.x + u.y * v.y
+        let by = if turn > 0.0 { -reach } else { reach }
+        let a = left_of(u).times(by)
+        let b = left_of(v).times(by)
+        if a.minus(b).length() < 0.01 { return }
+        self.curves.append(.line(at, at.plus(a)))
+        // Very narrow corners would reach too far.
+        if joint == .round || along <= -0.875 { arc(at, a, b, by < 0.0, &self.curves) } else {
+            let tip = at.plus(a.plus(b).times(1.0 / (1.0 + along)))
+            self.curves.append(.line(at.plus(a), tip))
+            self.curves.append(.line(tip, at.plus(b)))
+        }
+        self.close()
+    }
+    mutating func stroke(_ c: Contour, _ width: f64, _ joint: Joint) {
+        let by = width / 2.0
+        let curves = contour_curves(c.nodes.span())
+        let n = curves.count()
+        for i in 0..<n {
+            let p = as_cubic(curves[i])
+            self.strip(p, by)
+            self.strip(p, -by)
+            if i + 1 < n || !c.open() { self.corner(end_of(p), arriving(p), setting_out(curves[(i + 1) % n]), by, joint) }
+        }
+        if n > 0 && c.open() {
+            for end in [(end_of(curves[n - 1]), arriving(curves[n - 1])), (start_of(curves[0]), setting_out(curves[0]).times(-1.0))] {
+                let side = left_of(end.1).times(-by)
+                arc(end.0, side, side.times(-1.0), true, &self.curves)
+                self.close()
+            }
+        }
+    }
+}
+const bend_samples: Int = 24
+// Whether the edge at a distance runs backward there, since the curve bends more tightly.
+func folds(_ p: Piece2, _ t: f64, _ by: f64) -> Bool {
+    guard case .cubic(let a, let b, let c, let d) = p else { return false }
+    let v = pace(p, t)
+    let w = c.minus(b.times(2.0)).plus(a).toward(d.minus(c.times(2.0)).plus(b), t).times(6.0)
+    let speed = v.length()
+    return speed * speed * speed < by * (v.x * w.y - v.y * w.x)
+}
+func curves_contour(_ curves: ReadSpan<Piece2>) -> Contour {
+    var out = core.buffer<Node>(capacity: curves.count * 3)
+    for p in curves {
+        let a = start_of(p)
+        if out.count() == 0 { out.append(Node(x: a.x, y: a.y)) }
+        let e = end_of(p)
+        switch p {
+            case .line(_, _): out.append(Node(x: e.x, y: e.y))
+            case .quadratic(_, let b, _): out.append(Node(x: b.x, y: b.y, kind: .control)); out.append(Node(x: e.x, y: e.y, kind: .quadratic))
+            case .cubic(_, let b, let c, _):
+                out.append(Node(x: b.x, y: b.y, kind: .control))
+                out.append(Node(x: c.x, y: c.y, kind: .control))
+                out.append(Node(x: e.x, y: e.y, kind: .curve))
+        }
+    }
+    if out.count() > 1 {
+        let last = out[out.count() - 1]
+        out[0].kind = last.kind
+        out.truncate(count: out.count() - 1)
+    }
+    return Contour(nodes: core.freeze(consume out))
+}
+func contour_curves(_ nodes: ReadSpan<Node>) -> core.Buffer<Piece2> {
+    var out = core.buffer<Piece2>(capacity: nodes.count)
+    for s in segments(nodes).span() { for p in pieces(nodes, s).span() { if start_of(p).minus(end_of(p)).length() > 1.0e-6 || bulge(p) > 1.0e-6 { out.append(p) } } }
+    return consume out
+}
+// Points in the middle of a bend, where both sides point the same way, are smooth.
+func with_smooth_points(_ list: core.Array<Contour>) -> core.Array<Contour> {
+    var out = core.buffer<Contour>(capacity: list.count())
+    for c in list.span() {
+        var nodes = core.copy_to_buffer(c.nodes)
+        let all = segments(c.nodes.span())
+        for i in 0..<all.count() {
+            if c.open() && i + 1 == all.count() { continue }
+            let next = all[(i + 1) % all.count()]
+            if all[i].controls == 0 && next.controls == 0 { continue }
+            let u = arriving(pieces(c.nodes.span(), all[i])[core.max(0, pieces(c.nodes.span(), all[i]).count() - 1)])
+            let v = setting_out(pieces(c.nodes.span(), next)[0])
+            if u.x * v.x + u.y * v.y > 0.9994 { nodes[all[i].to].smooth = true }
+        }
+        out.append(Contour(nodes: core.freeze(consume nodes), identifier: c.identifier))
+    }
+    return core.freeze(consume out)
+}
+func stroked(_ contours: ReadSpan<Contour>, _ width: f64, _ clockwise: Bool) -> core.Array<Contour>? {
+    var parts = Parts(list: core.buffer<Contour>(capacity: 64), curves: core.buffer<Piece2>(capacity: 16), middles: core.buffer<Spot>(capacity: 8))
+    for c in contours { parts.stroke(c, width, .round) }
+    var shapes = core.buffer<Int>(capacity: parts.list.count())
+    for i in 0..<parts.list.count() { shapes.append(i) }
+    guard let made = combined(parts.list.span(), shapes.span(), core.freeze(core.buffer_repeating<Bool>(false, count: shapes.count())), .union, clockwise) else { return .none }
+    return .some(with_smooth_points(made))
+}
+func grown(_ contours: ReadSpan<Contour>, _ by: f64, _ clockwise: Bool) -> core.Array<Contour>? {
+    var parts = Parts(list: core.buffer<Contour>(capacity: 64), curves: core.buffer<Piece2>(capacity: 16), middles: core.buffer<Spot>(capacity: 8))
+    for c in contours { if !c.open() { parts.list.append(c) } }
+    let own = parts.list.count()
+    for c in contours { if !c.open() { parts.stroke(c, core.abs(by) * 2.0, .sharp) } }
+    var shapes = core.buffer<Int>(capacity: parts.list.count())
+    var second = core.buffer<Bool>(capacity: parts.list.count())
+    second.append(false)
+    for i in 0..<parts.list.count() { if i < own { shapes.append(0) } else { shapes.append(second.count()); second.append(true) } }
+    guard let made = combined(parts.list.span(), shapes.span(), core.freeze(consume second), if by > 0.0 { .union } else { .subtract }, clockwise) else { return .none }
+    return .some(with_smooth_points(made))
+}
+
+func length_of(_ p: Piece2) -> f64 {
+    if case .line(let a, let b) = p { return b.minus(a).length() }
+    var sum = 0.0
+    for i in 0..<32 { sum += p.at(f64(i + 1) / 32.0).minus(p.at(f64(i) / 32.0)).length() }
+    return sum
+}
+func trimmed(_ curves: borrowing core.Buffer<Piece2>, _ by: f64) -> core.Buffer<Piece2> {
+    var left = by
+    var out = core.buffer<Piece2>(capacity: curves.count())
+    for p in curves.span() {
+        if left <= 0.0 { out.append(p); continue }
+        let length = length_of(p)
+        if length <= left { left -= length; continue }
+        var low = 0.0
+        var high = 1.0
+        if case .line(_, _) = p { low = left / length; high = low } else {
+            for _ in 0..<40 { let t = (low + high) * 0.5; if length_of(part_of(p, 0.0, t)) < left { low = t } else { high = t } }
+        }
+        out.append(part_of(p, low, 1.0))
+        left = 0.0
+    }
+    return consume out
+}
+func reversed_curves(_ curves: borrowing core.Buffer<Piece2>) -> core.Buffer<Piece2> {
+    var out = core.buffer<Piece2>(capacity: curves.count())
+    for i in 0..<curves.count() { out.append(backward(curves[curves.count() - 1 - i])) }
+    return consume out
+}
+// Replace corners by arcs. Without a choice, all of them. Where a side is too short for two arcs, each gets half of it.
+func rounded_corners(_ nodes: ReadSpan<Node>, _ chosen: ReadSpan<Int>, _ radius: f64) -> core.Array<Node> {
+    let all = segments(nodes)
+    let n = all.count()
+    if n < 2 { return core.freeze(copied_nodes(nodes)) }
+    let open = nodes[0].kind == .move
+    var parts = core.buffer<core.Buffer<Piece2>>(capacity: n)
+    for s in all.span() { parts.append(pieces(nodes, s)) }
+    // How much each corner takes off its two sides. Corner i is where segment i starts.
+    var turns = core.buffer<f64>(capacity: n)
+    var some = false
+    for i in 0..<n {
+        let before = (i + n - 1) % n
+        var turn = 0.0
+        if !(open && i == 0) && (chosen.count == 0 || includes(chosen, all[i].from)) {
+            let u = arriving(parts[before][parts[before].count() - 1])
+            let v = setting_out(parts[i][0])
+            turn = math.atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y)
+            if core.abs(turn) < 0.05 || core.abs(turn) > 3.1 { turn = 0.0 }
+        }
+        if turn != 0.0 { some = true }
+        turns.append(turn)
+    }
+    if !some { return core.freeze(copied_nodes(nodes)) }
+    var cuts = core.buffer<f64>(capacity: n)
+    for i in 0..<n {
+        let before = (i + n - 1) % n
+        if turns[i] == 0.0 { cuts.append(0.0); continue }
+        var room = f64.infinity
+        for side in [(before, before), (i, (i + 1) % n)] {
+            var length = 0.0
+            for p in parts[side.0].span() { length += length_of(p) }
+            room = core.min(room, if turns[side.1] != 0.0 { length * 0.495 } else { length * 0.98 })
+        }
+        cuts.append(core.min(room, radius * math.tan(core.abs(turns[i]) / 2.0)))
+    }
+    var out = core.buffer<Node>(capacity: nodes.count + n * 3)
+    if open { out.append(nodes[0]) }
+    for k in 0..<n {
+        let i = k
+        let next = (i + 1) % n
+        let last = open && i + 1 == n
+        let whole = cuts[i] == 0.0 && (last || cuts[next] == 0.0)
+        var curves = core.buffer<Piece2>(capacity: 4)
+        if !whole {
+            curves = trimmed(parts[i], cuts[i])
+            if !last && cuts[next] > 0.0 { curves = reversed_curves(trimmed(reversed_curves(curves), cuts[next])) }
+        }
+        if !open && k == 0 {
+            if cuts[i] == 0.0 { out.append(nodes[all[i].from]) } else { let p = start_of(curves[0]); out.append(Node(x: p.x, y: p.y, smooth: true)) }
+        }
+        if whole { for j in 1..<(all[i].controls + 2) { out.append(nodes[(all[i].from + j) % nodes.count]) } } else {
+            for j in 0..<curves.count() {
+                let e = end_of(curves[j])
+                var end = Node(x: e.x, y: e.y, smooth: j + 1 < curves.count() || (!last && cuts[next] > 0.0))
+                if !end.smooth { let old = nodes[all[i].to]; end.smooth = old.smooth; end.name = old.name; end.identifier = old.identifier }
+                switch curves[j] {
+                    case .line(_, _): {}
+                    case .quadratic(_, let b, _): out.append(Node(x: b.x, y: b.y, kind: .control)); end.kind = .quadratic
+                    case .cubic(_, let b, let c, _): out.append(Node(x: b.x, y: b.y, kind: .control)); out.append(Node(x: c.x, y: c.y, kind: .control)); end.kind = .curve
+                }
+                out.append(end)
+            }
+        }
+        if last || cuts[next] == 0.0 { continue }
+        let from = out[out.count() - 1]
+        let u = arriving(curves[curves.count() - 1])
+        let following = trimmed(pieces(nodes, all[next]), cuts[next])
+        let v = setting_out(following[0])
+        let to = start_of(following[0])
+        let bend = core.abs(math.atan2(u.x * v.y - u.y * v.x, u.x * v.x + u.y * v.y))
+        // The share of a circle's handles in the way to where the sides would meet.
+        let handle = cuts[next] / math.tan(core.max(0.01, core.abs(turns[next])) / 2.0) * 4.0 / 3.0 * math.tan(bend / 4.0)
+        let one = spot(from).plus(u.times(handle))
+        let two = to.minus(v.times(handle))
+        out.append(Node(x: one.x, y: one.y, kind: .control))
+        out.append(Node(x: two.x, y: two.y, kind: .control))
+        out.append(Node(x: to.x, y: to.y, kind: .curve, smooth: true))
+    }
+    if !open && out.count() > 1 {
+        let last = out[out.count() - 1]
+        out[0].kind = last.kind
+        out.truncate(count: out.count() - 1)
+    }
+    return tidied(rounded_nodes(out.span()).span())
+}
+
+extension Editor {
+    mutating func reshape<F: Call<(ReadSpan<Contour>) -> core.Array<Contour>?>>(_ g: Glyph, _ open_too: Bool, _ edit: F) {
+        var used = core.buffer<Contour>(capacity: g.contours.count())
+        var list = core.buffer<Contour>(capacity: g.contours.count())
+        for i in 0..<g.contours.count() {
+            let c = g.contours[i]
+            if (self.selection.count() == 0 || self.chosen(i).count() > 0) && (open_too || !c.open()) { used.append(c) } else { list.append(c) }
+        }
+        if used.count() == 0 { self.say(if open_too { "There are no contours" } else { "There are no closed contours" }); return }
+        guard let made = edit(used.span()) else { self.say("This did not work with these contours. Try a slightly different value"); return }
+        for c in made.span() { list.append(c) }
+        var next = g
+        next.contours = core.freeze(consume list)
+        self.selection.clear()
+        self.change(next)
+    }
+    mutating func apply_value(_ f: Field, _ value: f64) {
+        guard let g = self.open_glyph() else { self.say("First open a glyph"); return }
+        if value == 0.0 { return }
+        let clockwise = self.clockwise
+        let limit = self.document.info().units * 2.0
+        if core.abs(value) > limit && f != .slant { self.say("This value is too large"); return }
+        switch f {
+            case .stroke:
+                if value < 0.0 { self.say("The width of a stroke cannot be negative"); return }
+                self.reshape(g, true, { [value, clockwise] (list: ReadSpan<Contour>) -> core.Array<Contour>? in return stroked(list, value, clockwise) })
+            case .offset: self.reshape(g, false, { [value, clockwise] (list: ReadSpan<Contour>) -> core.Array<Contour>? in return grown(list, value, clockwise) })
+            case .corners:
+                if value < 0.0 { self.say("The radius of corners cannot be negative"); return }
+                self.clean(g, "There are no corners to round", { [value] (nodes: core.Array<Node>, own: core.Array<Int>) -> core.Array<Node> in return rounded_corners(nodes.span(), own.span(), value) })
+            case .slant:
+                if core.abs(value) > 60.0 { self.say("Type an angle between -60 and 60 degrees"); return }
+                self.slant(g, value)
+            default: {}
+        }
+    }
+    mutating func slant(_ g: Glyph, _ degrees: f64) {
+        let lean = math.tan(degrees * 0.017453292519943295)
+        let place = Placement(yx: lean)
+        let all = self.selection.count() == 0
+        var next = g
+        var contours = core.copy_to_buffer(g.contours)
+        for i in 0..<contours.count() { if all || self.chosen(i).count() > 0 { contours[i] = Contour(nodes: rounded_nodes(place_nodes(contours[i].nodes.span(), place).span()), identifier: contours[i].identifier) } }
+        // The glyphs of components are slanted by themselves, so only their places move.
+        var parts = core.copy_to_buffer(g.components)
+        for i in 0..<parts.count() { if all || self.is_selected(Item(kind: .component, index: i)) { parts[i].place.dx = core.floor(parts[i].place.dx + lean * parts[i].place.dy + 0.5) } }
+        var anchors = core.copy_to_buffer(g.anchors)
+        for i in 0..<anchors.count() { if all || self.is_selected(Item(kind: .anchor, index: i)) { anchors[i].x = core.floor(anchors[i].x + lean * anchors[i].y + 0.5) } }
+        next.contours = core.freeze(consume contours)
+        next.components = core.freeze(consume parts)
+        next.anchors = core.freeze(consume anchors)
+        self.change(next)
+    }
+}

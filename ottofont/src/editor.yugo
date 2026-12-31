@@ -1,0 +1,862 @@
+import core
+import text
+
+public enum Tool: i32, core.Equatable {
+    case select
+    case pen
+    case knife
+    case rectangle
+    case ellipse
+    case measure
+    case lasso
+}
+public enum EventKind: i32, core.Equatable {
+    case none
+    case down
+    case drag
+    case up
+    case hover
+    case scroll
+    // The factor in dx, around x and y.
+    case zoom
+    // The arrow in code: 0 left, 1 right, 2 down, 3 up.
+    case arrow
+    case command
+    // Text typed into a side panel field, with the field in code.
+    case field
+    // The space bar went down or up, in code.
+    case space
+}
+public enum Command: i32, core.Equatable {
+    case none
+    case new_font
+    case open_font
+    case save
+    case save_as
+    case export
+    case close
+    case undo
+    case redo
+    case cut
+    case copy
+    case paste
+    case duplicate
+    case delete
+    case select_all
+    case escape
+    case grid
+    case previous_glyph
+    case next_glyph
+    case zoom_in
+    case zoom_out
+    case zoom_fit
+    case tool_select
+    case tool_pen
+    case tool_knife
+    case tool_rectangle
+    case tool_ellipse
+    case tool_measure
+    case reverse
+    case set_start
+    case flip_horizontal
+    case flip_vertical
+    case turn_left
+    case turn_right
+    case grow
+    case shrink
+    case add_component
+    case open_base
+    case decompose
+    case add_anchor
+    case add_guide
+    case add_glyph
+    case toggle_smooth
+    case save_as_ufo
+    case export_cubic
+    case add_font_guide
+    case kern_exception
+    case tidy
+    case add_extremes
+    case round_places
+    case correct_directions
+    case harmonize
+    case balance
+    case half_turn
+    case duplicate_again
+    case invert_selection
+    case next_point
+    case previous_point
+    case remove_overlap
+    case subtract
+    case intersect
+    case exclude
+    case next_master
+    case previous_master
+    case show_masters
+    case check_masters
+    case reinterpolate
+    case export_variable
+    case edit_features
+    case edit_kerning
+    case edit_groups
+    case edit_info
+    case mark_none
+    case mark_red
+    case mark_orange
+    case mark_yellow
+    case mark_green
+    case mark_blue
+    case mark_purple
+    case mark_gray
+    case filter_all
+    case filter_color
+    case filter_uncolored
+    case filter_composite
+    case filter_unencoded
+    case filter_empty
+    case filter_latin
+    case filter_greek
+    case filter_cyrillic
+    case filter_hebrew
+    case filter_arabic
+    case copy_to_layer
+    case swap_layer
+    case clear_layer
+    case show_layer
+    case next_layer
+    case tool_lasso
+    case show_curvature
+    case build_accents
+    case import_svg
+    case export_svg
+    case trace_image
+    case place_image
+    case select_image
+    case remove_image
+}
+public enum Field: i32, core.Equatable {
+    case name
+    case codes
+    case width
+    case left
+    case right
+    case x
+    case y
+    case search
+    case sample
+    case part
+    case kern
+    // The kerning groups of the glyph, as the first and the second glyph of a pair.
+    case first_group
+    case second_group
+    // Values to reshape the outline with. They are used once and show nothing.
+    case stroke
+    case offset
+    case corners
+    case slant
+    case layer
+}
+public const field_count: Int = 18
+public struct Event {
+    public let kind: EventKind
+    public let x: f64 = 0.0
+    public let y: f64 = 0.0
+    public let dx: f64 = 0.0
+    public let dy: f64 = 0.0
+    public let shift: Bool = false
+    public let option: Bool = false
+    public let command: Bool = false
+    public let clicks: Int = 1
+    public let code: Int = 0
+    public let value: text.String? = nil
+}
+public enum ItemKind: core.Equatable {
+    case node
+    case component
+    case anchor
+    case guide
+    case font_guide
+    // The picture behind the glyph. Only the menu selects it, so that it is not in the way.
+    case image
+}
+public struct Item: core.Equatable {
+    public let kind: ItemKind
+    public let index: Int
+    public let contour: Int = 0
+}
+enum Gesture {
+    case none
+    case move(Spot, Glyph)
+    case move_shared(Spot, FontInfo)
+    case marquee(Spot, core.Array<Item>)
+    case lasso(core.Array<Item>)
+    case bearing(Bool, Spot, Glyph)
+    case shape(Spot, Glyph)
+    case line(Spot)
+    case pan(f64, f64)
+    case kern(f64, FontInfo)
+    case handle(Spot)
+}
+const reach: f64 = 7.0
+const cell_width: f64 = 104.0
+const cell_height: f64 = 124.0
+public const strip_height: f64 = 120.0
+
+public struct Editor {
+    public var document: Document
+    public var view: View = View()
+    public var tool: Tool = .select
+    public var glyph: Int? = nil
+    public var selection: core.Buffer<Item>
+    public var cells: core.Buffer<Int>
+    public var width: f64 = 900.0
+    public var height: f64 = 700.0
+    public var message: text.String
+    public var sample: text.String
+    public var search: text.String
+    public var filter: Filter
+    public var layer: text.String
+    public var default_layer: text.String
+    public var image: ImageFile? = nil
+    var hide_layer: Bool = false
+    // The glyphs around the open one while a component is edited in its place, the outermost first.
+    var hosts: core.Buffer<Host>
+    var lasso: core.Buffer<Spot>
+    var show_curvature: Bool = false
+    var scroll: f64 = 0.0
+    var gesture: Gesture
+    // A selected thing that Shift was held on. It leaves the selection unless a drag follows.
+    var toggled: Item? = nil
+    var group: Int = 0
+    var pointer: Spot = Spot()
+    var peek: Bool = false
+    var pen: Int = -1
+    var pending: Spot? = nil
+    var line_end: Spot = Spot()
+    var clip: Glyph? = nil
+    var copied: CopiedPart? = nil
+    public var strip: core.Array<StripGlyph>
+    var others: core.Array<Contour>
+    public var strip_message: text.String
+    public var pair: KernChoice? = nil
+    // New outlines run clockwise in TrueType fonts.
+    public var clockwise: Bool = false
+    public var locked: text.String? = nil
+    public var can_delete_glyphs: Bool = true
+    public var can_add_glyphs: Bool = true
+    // Finished fonts have no place for anchors and guides.
+    public var outlines_only: Bool = false
+}
+public struct StripGlyph {
+    public let id: Int
+    public let x: f64
+    public let y: f64
+    public let advance: f64
+    // The next letter on the right, past accents without a width, and how it relates to this one: 1 follows it, -1 comes before it as in Arabic, 0 neither.
+    public let next: Int
+    public let right: Int
+}
+public struct KernChoice {
+    public let place: Int
+    public let right: Int
+    public let first: Int
+    public let second: Int
+    public let leftward: Bool
+}
+public func editor(_ document: Document) -> Editor {
+    let sample = first_sample(document)
+    return Editor(document: consume document, selection: core.buffer<Item>(capacity: 8), cells: core.buffer<Int>(capacity: 8), message: named(""), sample: sample,
+        search: named(""), filter: .all, layer: named(background_layer), default_layer: named("public.default"), hosts: core.buffer<Host>(capacity: 0), lasso: core.buffer<Spot>(capacity: 0), gesture: .none, strip: empty_array<StripGlyph>(), others: empty_array<Contour>(), strip_message: named(""))
+}
+func first_sample(_ d: borrowing Document) -> text.String {
+    let usual = named("Hamburgefonstiv")
+    if d.order().count() == 0 || core.is_some(d.find_code(0x61)) { return usual }
+    var codes = core.buffer<Int>(capacity: 64)
+    for id in d.order().span() {
+        guard let g = d.glyph(id) else { continue }
+        for c in g.codes.span() { if c > 0xBF && !(c >= 0x2000 && c < 0x2C00) && !(c >= 0xE000 && c < 0xF900) && c < 0xFE00 && g.width > 0.0 { codes.append(c) } }
+    }
+    if codes.count() == 0 { return usual }
+    var earlier = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(codes.mutable_span(), &earlier)
+    var out = make_text()
+    let start = if codes.count() > 40 { 12 } else { 0 }
+    for i in start..<core.min(codes.count(), start + 12) { if codes[i] < 0xD800 || codes[i] > 0xDFFF { put_scalar_text(&out, Char(u32(codes[i]))) } }
+    return finish_text(consume out)
+}
+
+extension Editor {
+    public func open_glyph() -> Glyph? { return if let id = self.glyph { self.document.glyph(id) } else { .none } }
+    func canvas_height() -> f64 { return core.max(100.0, self.height - strip_height) }
+    func is_selected(_ item: Item) -> Bool {
+        for s in self.selection.span() { if s == item { return true } }
+        return false
+    }
+    mutating func say(_ detail: StaticString) { self.message = named(detail) }
+    mutating func report(_ p: Problem) { self.message = p.describe() }
+
+    public mutating func open(_ id: Int) {
+        if core.is_none(self.document.glyph(id)) { return }
+        self.glyph = .some(id)
+        self.hosts.clear()
+        self.selection.clear()
+        self.pen = -1
+        self.pending = .none
+        self.gesture = .none
+        self.say("")
+        self.fit()
+    }
+    public mutating func show_grid() {
+        self.cells.clear()
+        if let id = self.glyph { self.cells.append(id) }
+        self.glyph = .none
+        self.hosts.clear()
+        self.selection.clear()
+        self.gesture = .none
+        self.pen = -1
+        self.pending = .none
+        self.reveal()
+    }
+    public mutating func resize(_ width: f64, _ height: f64) {
+        self.view.x += (width - self.width) / 2.0
+        self.view.y += (height - self.height) / 2.0
+        self.width = width
+        self.height = height
+    }
+    public mutating func fit() {
+        guard let g = self.open_glyph() else { return }
+        let info = self.document.info()
+        var box = Extent(left: 0.0, bottom: info.descender, right: core.max(g.width, info.units * 0.2), top: info.ascender)
+        if let ink = glyph_extent(self.document, g) {
+            box = Extent(left: core.min(box.left, ink.left), bottom: core.min(box.bottom, ink.bottom), right: core.max(box.right, ink.right), top: core.max(box.top, ink.top))
+        }
+        let w = core.max(1.0, box.right - box.left)
+        let h = core.max(1.0, box.top - box.bottom)
+        self.view.scale = core.min(20.0, core.max(0.01, core.min(self.width / w, self.canvas_height() / h) * 0.8))
+        self.view.x = self.width / 2.0 - (box.left + box.right) / 2.0 * self.view.scale
+        self.view.y = self.canvas_height() / 2.0 + (box.bottom + box.top) / 2.0 * self.view.scale
+    }
+    mutating func zoom(_ factor: f64, _ x: f64, _ y: f64) {
+        let p = self.view.font(x, y)
+        self.view.scale = core.min(100.0, core.max(0.01, self.view.scale * factor))
+        self.view.x = x - p.x * self.view.scale
+        self.view.y = y + p.y * self.view.scale
+    }
+
+    mutating func change(_ g: Glyph, _ group: Int = 0) {
+        guard let id = self.glyph else { return }
+        if let why = self.locked { self.message = why; return }
+        if case .err(let e) = self.document.replace(id, g, group: group) { self.report(e) }
+    }
+    func chosen(_ contour: Int) -> core.Buffer<Int> {
+        var out = core.buffer<Int>(capacity: 8)
+        for s in self.selection.span() { if s.kind == .node && s.contour == contour { out.append(s.index) } }
+        return consume out
+    }
+    // After undo the selection may name things that are gone.
+    mutating func prune() {
+        if let id = self.glyph, core.is_none(self.document.glyph(id)) { self.show_grid() }
+        var cells = core.buffer<Int>(capacity: self.cells.count())
+        for c in self.cells.span() { if core.is_some(self.document.glyph(c)) { cells.append(c) } }
+        self.cells = consume cells
+        guard let g = self.open_glyph() else { return }
+        var kept = core.buffer<Item>(capacity: self.selection.count())
+        for s in self.selection.span() {
+            let limit = switch s.kind {
+                case .node: if s.contour < g.contours.count() { g.contours[s.contour].nodes.count() } else { 0 }
+                case .component: g.components.count()
+                case .anchor: g.anchors.count()
+                case .guide: g.guides.count()
+                case .font_guide: self.document.info().shared_guides().count()
+                case .image: if core.is_some(g.image) { 1 } else { 0 }
+            }
+            if s.index < limit { kept.append(s) }
+        }
+        self.selection = consume kept
+        if self.pen >= g.contours.count() || (self.pen >= 0 && !g.contours[self.pen].open()) { self.pen = -1; self.pending = .none }
+    }
+
+    func shifted(_ g: Glyph, _ by: Spot) -> Glyph {
+        var out = g
+        var contours = core.buffer<Contour>(capacity: g.contours.count())
+        for i in 0..<g.contours.count() {
+            let picked = self.chosen(i)
+            let c = g.contours[i]
+            contours.append(if picked.count() == 0 { c } else { Contour(nodes: move_points(c.nodes.span(), picked.span(), by), identifier: c.identifier) })
+        }
+        out.contours = core.freeze(consume contours)
+        var parts = core.copy_to_buffer(g.components)
+        var anchors = core.copy_to_buffer(g.anchors)
+        var guides = core.copy_to_buffer(g.guides)
+        for s in self.selection.span() {
+            switch s.kind {
+                case .node, .font_guide: {}
+                case .image: out.image = moved_image(g.image, by)
+                case .component:
+                    parts[s.index].place.dx = core.floor(parts[s.index].place.dx + by.x + 0.5)
+                    parts[s.index].place.dy = core.floor(parts[s.index].place.dy + by.y + 0.5)
+                case .anchor:
+                    anchors[s.index].x = core.floor(anchors[s.index].x + by.x + 0.5)
+                    anchors[s.index].y = core.floor(anchors[s.index].y + by.y + 0.5)
+                case .guide: guides[s.index] = moved_guide(guides[s.index], by)
+            }
+        }
+        out.components = core.freeze(consume parts)
+        out.anchors = core.freeze(consume anchors)
+        out.guides = core.freeze(consume guides)
+        return out
+    }
+    func slid(_ g: Glyph, _ by: f64) -> Glyph {
+        var out = g
+        let place = Placement(dx: by)
+        var contours = core.buffer<Contour>(capacity: g.contours.count())
+        for c in g.contours.span() { contours.append(Contour(nodes: place_nodes(c.nodes.span(), place), identifier: c.identifier)) }
+        out.contours = core.freeze(consume contours)
+        var parts = core.copy_to_buffer(g.components)
+        for i in 0..<parts.count() { parts[i].place.dx += by }
+        out.components = core.freeze(consume parts)
+        var anchors = core.copy_to_buffer(g.anchors)
+        for i in 0..<anchors.count() { anchors[i].x += by }
+        out.anchors = core.freeze(consume anchors)
+        out.image = moved_image(g.image, Spot(x: by))
+        out.width += by
+        return out
+    }
+    // On-curve points take precedence over handles at the same position.
+    func hit(_ g: borrowing Glyph, _ at: Spot) -> Item? {
+        var best: Item? = .none
+        var least = reach
+        for c in 0..<g.contours.count() {
+            let nodes = g.contours[c].nodes
+            for i in 0..<nodes.count() {
+                let far = self.view.screen(spot(nodes[i])).minus(at).length() + (if nodes[i].kind == .control { 0.5 } else { 0.0 })
+                if far < least { least = far; best = .some(Item(kind: .node, index: i, contour: c)) }
+            }
+        }
+        for i in 0..<g.anchors.count() {
+            let far = self.view.screen(Spot(x: g.anchors[i].x, y: g.anchors[i].y)).minus(at).length()
+            if far < least { least = far; best = .some(Item(kind: .anchor, index: i)) }
+        }
+        if let found = best { return .some(found) }
+        let p = self.view.font(at.x, at.y)
+        for i in 0..<g.guides.count() { if guide_distance(g.guides[i], p) * self.view.scale < 4.0 { return .some(Item(kind: .guide, index: i)) } }
+        let shared = self.document.info().shared_guides()
+        for i in 0..<shared.count() { if guide_distance(shared[i], p) * self.view.scale < 4.0 { return .some(Item(kind: .font_guide, index: i)) } }
+        if self.is_selected(Item(kind: .image, index: 0)) && self.on_image(g, p) { return .some(Item(kind: .image, index: 0)) }
+        var i = g.components.count() - 1
+        while i >= 0 {
+            var one_part = blank_glyph(g.name)
+            one_part.components = one(g.components[i])
+            var list = core.buffer<Contour>(capacity: 4)
+            flattened(self.document, one_part, Placement(), &list)
+            var turns = 0
+            for c in list.span() { turns += winding(c.nodes.span(), p) }
+            if turns != 0 { return .some(Item(kind: .component, index: i)) }
+            i -= 1
+        }
+        return .none
+    }
+    // The selected guide of the whole font, or -1. It is always selected alone.
+    func shared_guide() -> Int { return if self.selection.count() == 1 && self.selection[0].kind == .font_guide { self.selection[0].index } else { -1 } }
+    mutating func move_shared(_ base: FontInfo, _ by: Spot, _ group: Int) {
+        let index = self.shared_guide()
+        var list = core.copy_to_buffer(base.shared_guides())
+        if index < 0 || index >= list.count() { return }
+        if let why = self.locked { self.message = why; return }
+        list[index] = moved_guide(list[index], by)
+        var info = base
+        info.guides = .some(core.freeze(consume list))
+        if case .err(let e) = self.document.set_info(info, group: group) { self.report(e) }
+    }
+    mutating func pick(_ item: Item, _ extend: Bool) {
+        if !extend || item.kind == .font_guide || self.shared_guide() >= 0 { if !self.is_selected(item) { self.selection.clear(); self.selection.append(item) }; return }
+        var kept = core.buffer<Item>(capacity: self.selection.count() + 1)
+        var known = false
+        for s in self.selection.span() { if s == item { known = true } else { kept.append(s) } }
+        if !known { kept.append(item) }
+        self.selection = consume kept
+    }
+    mutating func select_box(_ g: borrowing Glyph, _ a: Spot, _ b: Spot, _ base: ReadSpan<Item>) {
+        let low = Spot(x: core.min(a.x, b.x), y: core.min(a.y, b.y))
+        let high = Spot(x: core.max(a.x, b.x), y: core.max(a.y, b.y))
+        self.selection.clear()
+        for s in base { self.selection.append(s) }
+        for c in 0..<g.contours.count() {
+            for i in 0..<g.contours[c].nodes.count() {
+                let n = g.contours[c].nodes[i]
+                let item = Item(kind: .node, index: i, contour: c)
+                // Handles follow their points, so a box picks only points on the curve.
+                if n.kind != .control && n.x >= low.x && n.x <= high.x && n.y >= low.y && n.y <= high.y && !self.is_selected(item) { self.selection.append(item) }
+            }
+        }
+        for i in 0..<g.anchors.count() {
+            let n = g.anchors[i]
+            let item = Item(kind: .anchor, index: i)
+            if n.x >= low.x && n.x <= high.x && n.y >= low.y && n.y <= high.y && !self.is_selected(item) { self.selection.append(item) }
+        }
+    }
+
+    public mutating func handle(_ e: Event) {
+        if e.kind == .command { self.run(Command.from_raw_value(i32(e.code)) ?? .none); return }
+        if e.kind == .field { self.type_field(e); return }
+        if e.kind == .space { self.peek = e.code != 0; return }
+        self.pointer = Spot(x: e.x, y: e.y)
+        if self.kern_event(e) { return }
+        guard let g = self.open_glyph() else { self.grid_event(e); return }
+        switch e.kind {
+            case .scroll:
+                if e.command { self.zoom(core.min(1.25, core.max(0.8, 1.0 + e.dy * 0.01)), e.x, e.y) } else { self.view.x += e.dx; self.view.y += e.dy }
+            case .zoom: self.zoom(core.min(4.0, core.max(0.25, e.dx)), e.x, e.y)
+            case .arrow:
+                let step = if e.command { 100.0 } else if e.shift { 10.0 } else { 1.0 }
+                let by = [Spot(x: -step), Spot(x: step), Spot(y: -step), Spot(y: step)][core.min(3, core.max(0, e.code))]
+                if self.selection.count() == 0 { self.run(if e.code == 0 { .previous_glyph } else if e.code == 1 { .next_glyph } else { .none }) } else if self.shared_guide() >= 0 { self.move_shared(self.document.info(), by, 0) } else { self.change(self.shifted(g, by)) }
+            case .down:
+                if e.y > self.canvas_height() { self.strip_click(e); return }
+                self.group += 1
+                self.say("")
+                if self.peek { self.gesture = .pan(e.x, e.y) } else { self.press(e, g) }
+            case .drag: self.pull(e, g)
+            case .up: self.release(e, g)
+            default: {}
+        }
+    }
+    func pair_at(_ x: f64) -> KernChoice? {
+        if self.outlines_only || core.is_some(self.locked) { return .none }
+        let v = self.strip_view()
+        var best: KernChoice? = .none
+        var least = 1.0e9
+        for i in 0..<(self.strip.count() - 1) {
+            let a = self.strip[i]
+            if a.next == 0 { continue }
+            let b = self.strip[a.right]
+            if a.id < 0 || b.id < 0 { continue }
+            let limit = core.min(6.0, core.min(a.advance, b.advance) * v.scale * 0.25)
+            let far = core.abs(v.x + b.x * v.scale - x)
+            if far <= limit && far < least {
+                least = far
+                best = .some(if a.next > 0 { KernChoice(place: i, right: a.right, first: a.id, second: b.id, leftward: false) } else { KernChoice(place: i, right: a.right, first: b.id, second: a.id, leftward: true) })
+            }
+        }
+        return best
+    }
+    mutating func check_pair() {
+        guard let p = self.pair else { return }
+        if p.right < self.strip.count() {
+            let a = self.strip[p.place]
+            let b = self.strip[p.right].id
+            if a.right == p.right && a.next != 0 && (if p.leftward { b } else { a.id }) == p.first && (if p.leftward { a.id } else { b }) == p.second { return }
+        }
+        self.pair = .none
+        if case .kern(_, _) = self.gesture { self.gesture = .none }
+    }
+    mutating func set_kern(_ base: FontInfo, _ value: f64?, _ group: Int = 0) {
+        guard let p = self.pair else { return }
+        let k = base.kern()
+        let rule = k.rule(p.first, p.second)
+        if rule < 0 && core.is_none(value) { return }
+        // Change the rule that applies now. A new one covers the groups of both letters.
+        let first = if rule < 0 { k.side(p.first, false) } else { k.pairs[rule].first }
+        let second = if rule < 0 { k.side(p.second, true) } else { k.pairs[rule].second }
+        self.put_kerning(base, k.setting(first, second, value), group)
+    }
+    mutating func put_kerning(_ base: FontInfo, _ k: Kerning, _ group: Int) {
+        var info = base
+        info.kerning = .some(k)
+        if case .err(let e) = self.document.set_info(info, group: group) { self.report(e) }
+    }
+    mutating func kern_event(_ e: Event) -> Bool {
+        if case .kern(let from, let base) = self.gesture {
+            guard let p = self.pair else { self.gesture = .none; return false }
+            if e.kind == .up { self.gesture = .none; return true }
+            if e.kind != .drag { return false }
+            let by = (e.x - from) / self.strip_view().scale
+            self.set_kern(base, .some(core.floor(base.kern().value(p.first, p.second) + (if p.leftward { -by } else { by }) + 0.5)), self.group)
+            return true
+        }
+        if e.kind == .down {
+            self.pair = if e.y > self.canvas_height() { self.pair_at(e.x) } else { .none }
+            if core.is_none(self.pair) { return false }
+            self.group += 1
+            self.say("")
+            self.gesture = .kern(e.x, self.document.info())
+            return true
+        }
+        guard let p = self.pair, e.kind == .arrow, e.code == 0 || e.code == 1 else { return false }
+        let step = (if e.command { 100.0 } else if e.shift { 10.0 } else { 1.0 }) * (if (e.code == 0) == p.leftward { 1.0 } else { -1.0 })
+        self.set_kern(self.document.info(), .some(self.document.info().kern().value(p.first, p.second) + step))
+        return true
+    }
+    mutating func strip_click(_ e: Event) {
+        let v = self.strip_view()
+        for s in self.strip.span() {
+            let left = v.x + s.x * v.scale
+            if e.x >= left && e.x < left + core.max(6.0, s.advance * v.scale) && s.id >= 0 { self.open(s.id); return }
+        }
+    }
+    public func strip_place(_ index: Int) -> f64 { let v = self.strip_view(); return v.x + self.strip[index].x * v.scale }
+    func strip_view() -> View {
+        let info = self.document.info()
+        let scale = (strip_height - 34.0) / core.max(1.0, info.ascender - info.descender)
+        return View(scale: scale, x: 16.0, y: self.canvas_height() + 20.0 + info.ascender * scale)
+    }
+
+    mutating func press(_ e: Event, _ g: Glyph) {
+        let p = self.view.font(e.x, e.y)
+        let at = Spot(x: e.x, y: e.y)
+        switch self.tool {
+            case .select:
+                if let item = self.hit(g, at) {
+                    if e.clicks == 2 && item.kind == .node { self.selection.clear(); self.selection.append(item); self.run(.toggle_smooth); return }
+                    if e.clicks == 2 && item.kind == .component { self.selection.clear(); self.enter(g, item.index); return }
+                    self.toggled = if e.shift && self.is_selected(item) { .some(item) } else { .none }
+                    if core.is_none(self.toggled) { self.pick(item, e.shift) }
+                    self.gesture = if item.kind == .font_guide { .move_shared(p, self.document.info()) } else { .move(p, g) }
+                    return
+                }
+                let info = self.document.info()
+                if p.y > info.descender && p.y < info.ascender {
+                    if core.abs(p.x - g.width) * self.view.scale < 4.0 { self.gesture = .bearing(false, p, g); return }
+                    if core.abs(p.x) * self.view.scale < 4.0 { self.gesture = .bearing(true, p, g); return }
+                }
+                if e.clicks == 2 && self.hosts.count() > 0 { self.leave(); return }
+                if !e.shift { self.selection.clear() }
+                self.line_end = p
+                self.gesture = .marquee(p, core.freeze(copy_items(self.selection.span())))
+            case .lasso:
+                if !e.shift { self.selection.clear() }
+                self.lasso.clear()
+                self.lasso.append(p)
+                self.gesture = .lasso(core.freeze(copy_items(self.selection.span())))
+            case .pen: self.place_point(e, g)
+            case .rectangle, .ellipse: self.selection.clear(); self.gesture = .shape(p, g)
+            case .knife, .measure: self.line_end = p; self.gesture = .line(p)
+        }
+    }
+    mutating func pull(_ e: Event, _ now: Glyph) {
+        let p = self.view.font(e.x, e.y)
+        switch self.gesture {
+            case .none, .kern(_, _): {}
+            case .pan(let x, let y): self.view.x += e.x - x; self.view.y += e.y - y; self.gesture = .pan(e.x, e.y)
+            case .move(let from, let g):
+                self.toggled = .none
+                var by = p.minus(from)
+                if e.shift { if core.abs(by.x) > core.abs(by.y) { by.y = 0.0 } else { by.x = 0.0 } }
+                self.change(self.shifted(g, snapped(by)), self.group)
+            case .move_shared(let from, let info): self.move_shared(info, snapped(p.minus(from)), self.group)
+            case .bearing(let left, let from, let g):
+                let by = core.floor(p.x - from.x + 0.5)
+                var next = g
+                if left { next = self.slid(g, -by) } else { next.width = g.width + by }
+                if next.width < 0.0 { return }
+                self.change(next, self.group)
+            case .marquee(let from, let base): self.line_end = p; self.select_box(now, from, p, base.span())
+            case .lasso(let base): self.lasso.append(p); self.select_lasso(now, base.span())
+            case .shape(let from, let g):
+                var to = p
+                if e.shift {
+                    let side = core.max(core.abs(p.x - from.x), core.abs(p.y - from.y))
+                    to = Spot(x: from.x + (if p.x < from.x { -side } else { side }), y: from.y + (if p.y < from.y { -side } else { side }))
+                }
+                let made = drawn_shape(snapped(from), snapped(to), self.tool == .ellipse, self.clockwise)
+                var next = g
+                var list = core.copy_to_buffer(g.contours)
+                if core.is_some(contour_area(made)) { list.append(Contour(nodes: made)) }
+                next.contours = core.freeze(consume list)
+                self.change(next, self.group)
+                self.selection.clear()
+                if next.contours.count() > g.contours.count() { for i in 0..<made.count() { if made[i].kind != .control { self.selection.append(Item(kind: .node, index: i, contour: g.contours.count())) } } }
+            case .line(let from): self.line_end = if e.shift { straight(from, p) } else { p }
+            case .handle(let from): self.pull_handles(e, now, from)
+        }
+    }
+    mutating func release(_ e: Event, _ now: Glyph) {
+        if let item = self.toggled { self.toggled = .none; self.pick(item, true) }
+        if case .line(let from) = self.gesture, self.tool == .knife {
+            if let cut = cut_contours(now.contours.span(), from, self.line_end) {
+                var next = now
+                next.contours = cut
+                self.selection.clear()
+                self.change(next, self.group)
+            }
+            self.gesture = .none
+        }
+        if case .line(_) = self.gesture, self.tool == .measure { return }
+        self.gesture = .none
+    }
+
+    mutating func place_point(_ e: Event, _ g: Glyph) {
+        let at = Spot(x: e.x, y: e.y)
+        let p = snapped(self.view.font(e.x, e.y))
+        var next = g
+        if let item = self.hit(g, at), item.kind == .node {
+            let c = g.contours[item.contour]
+            let last = c.nodes.count() - 1
+            if self.pen == item.contour && item.index == 0 && last > 0 {
+                next.contours = self.with_contour(g, self.pen, closed_contour(c.nodes.span(), self.pending))
+                self.pen = -1
+                self.pending = .none
+                self.change(next, self.group)
+                return
+            }
+            if self.pen < 0 && c.open() && (item.index == last || item.index == 0) {
+                if item.index == 0 && last > 0 { next.contours = self.with_contour(g, item.contour, reverse_contour(c.nodes.span())); self.change(next, self.group) }
+                self.pen = item.contour
+                self.pending = .none
+                self.selection.clear()
+                self.selection.append(Item(kind: .node, index: last, contour: item.contour))
+                return
+            }
+        }
+        if self.pen < 0 {
+            var close_to = -1
+            var found: Nearest? = .none
+            for i in 0..<g.contours.count() {
+                guard let n = nearest(g.contours[i].nodes.span(), self.view.font(e.x, e.y)) else { continue }
+                if n.distance * self.view.scale < 5.0 && (core.is_none(found) || n.distance < nearest_distance(found)) { found = .some(n); close_to = i }
+            }
+            if let n = found {
+                let made = insert_point(g.contours[close_to].nodes.span(), n)
+                next.contours = self.with_contour(g, close_to, rounded_nodes(made.0.span()))
+                self.selection.clear()
+                self.selection.append(Item(kind: .node, index: made.1, contour: close_to))
+                self.change(next, self.group)
+                return
+            }
+            var list = core.copy_to_buffer(g.contours)
+            list.append(Contour(nodes: one(Node(x: p.x, y: p.y, kind: .move))))
+            self.pen = list.count() - 1
+            next.contours = core.freeze(consume list)
+        } else {
+            var nodes = core.copy_to_buffer(g.contours[self.pen].nodes)
+            let from = spot(nodes[nodes.count() - 1])
+            if let h = self.pending {
+                nodes.append(Node(x: h.x, y: h.y, kind: .control))
+                nodes.append(Node(x: p.x, y: p.y, kind: .control))
+                nodes.append(Node(x: p.x, y: p.y, kind: .curve))
+            } else if from.x != p.x || from.y != p.y { nodes.append(Node(x: p.x, y: p.y)) }
+            next.contours = self.with_contour(g, self.pen, core.freeze(consume nodes))
+        }
+        self.pending = .none
+        self.change(next, self.group)
+        self.selection.clear()
+        if core.is_none(self.locked) { self.selection.append(Item(kind: .node, index: next.contours[self.pen].nodes.count() - 1, contour: self.pen)) } else { self.pen = -1; return }
+        self.gesture = .handle(p)
+    }
+    func with_contour(_ g: Glyph, _ index: Int, _ nodes: core.Array<Node>) -> core.Array<Contour> {
+        var list = core.copy_to_buffer(g.contours)
+        list[index] = Contour(nodes: nodes, identifier: g.contours[index].identifier)
+        return core.freeze(consume list)
+    }
+    mutating func pull_handles(_ e: Event, _ g: Glyph, _ from: Spot) {
+        if self.pen < 0 || self.pen >= g.contours.count() { return }
+        var to = self.view.font(e.x, e.y)
+        if e.shift { to = straight(from, to) }
+        to = snapped(to)
+        if to.minus(from).length() * self.view.scale < 3.0 { return }
+        self.pending = .some(to)
+        var nodes = core.copy_to_buffer(g.contours[self.pen].nodes)
+        let last = nodes.count() - 1
+        if last == 0 { return }
+        // The handle on the near side mirrors the one under the pointer.
+        let back = from.times(2.0).minus(to)
+        if nodes[last].kind == .line {
+            let start = spot(nodes[last - 1])
+            nodes.truncate(count: last)
+            nodes.append(Node(x: start.x, y: start.y, kind: .control))
+            nodes.append(Node(x: back.x, y: back.y, kind: .control))
+            nodes.append(Node(x: from.x, y: from.y, kind: .curve, smooth: true))
+        } else if nodes[last].kind == .curve {
+            nodes[last - 1] = moved(nodes[last - 1], back)
+            nodes[last].smooth = true
+        }
+        var next = g
+        let end = nodes.count() - 1
+        next.contours = self.with_contour(g, self.pen, core.freeze(consume nodes))
+        self.selection.clear()
+        self.selection.append(Item(kind: .node, index: end, contour: self.pen))
+        self.change(next, self.group)
+    }
+}
+func copy_items(_ list: ReadSpan<Item>) -> core.Buffer<Item> {
+    var out = core.buffer<Item>(capacity: list.count)
+    for i in list { out.append(i) }
+    return consume out
+}
+func nearest_distance(_ n: Nearest?) -> f64 { return if let v = n { v.distance } else { f64.infinity } }
+func rounded_nodes(_ nodes: ReadSpan<Node>) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count)
+    for n in nodes { out.append(moved(n, snapped(spot(n)))) }
+    return core.freeze(consume out)
+}
+func straight(_ from: Spot, _ to: Spot) -> Spot {
+    let d = to.minus(from)
+    let x = core.abs(d.x)
+    let y = core.abs(d.y)
+    if y < x * 0.41421356 { return Spot(x: to.x, y: from.y) }
+    if x < y * 0.41421356 { return Spot(x: from.x, y: to.y) }
+    let m = (x + y) * 0.5
+    return Spot(x: from.x + (if d.x < 0.0 { -m } else { m }), y: from.y + (if d.y < 0.0 { -m } else { m }))
+}
+func contour_area(_ nodes: core.Array<Node>) -> Extent? {
+    guard let e = contour_extent(nodes.span(), .none), e.right > e.left, e.top > e.bottom else { return .none }
+    return .some(e)
+}
+func drawn_shape(_ a: Spot, _ b: Spot, _ ellipse: Bool, _ clockwise: Bool) -> core.Array<Node> {
+    let l = core.min(a.x, b.x)
+    let r = core.max(a.x, b.x)
+    let low = core.min(a.y, b.y)
+    let top = core.max(a.y, b.y)
+    var out = core.buffer<Node>(capacity: 12)
+    if !ellipse {
+        for p in [(l, low), (r, low), (r, top), (l, top)] { out.append(Node(x: p.0, y: p.1)) }
+    } else {
+        let x = core.floor((l + r) / 2.0)
+        let y = core.floor((low + top) / 2.0)
+        let k = 0.5522847498
+        let right = (r - x) * k
+        let left = (x - l) * k
+        let up = (top - y) * k
+        let down = (y - low) * k
+        let list = [(r, y, true), (r, y + up, false), (x + right, top, false), (x, top, true), (x - left, top, false), (l, y + up, false),
+            (l, y, true), (l, y - down, false), (x - left, low, false), (x, low, true), (x + right, low, false), (r, y - down, false)]
+        for p in list {
+            let q = snapped(Spot(x: p.0, y: p.1))
+            out.append(Node(x: q.x, y: q.y, kind: if p.2 { .curve } else { .control }, smooth: p.2))
+        }
+    }
+    let nodes = core.freeze(consume out)
+    return if clockwise { reverse_contour(nodes.span()) } else { nodes }
+}
+// An open contour whose end meets its start. Control points at the end belong to the first point.
+func closed_contour(_ nodes: ReadSpan<Node>, _ pending: Spot?) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count + 2)
+    for n in nodes { out.append(n) }
+    out[0].kind = .line
+    if let h = pending {
+        out[0].kind = .curve
+        out.append(Node(x: h.x, y: h.y, kind: .control))
+        out.append(Node(x: nodes[0].x, y: nodes[0].y, kind: .control))
+    }
+    return core.freeze(consume out)
+}
+func moved_guide(_ g: Guide, _ by: Spot) -> Guide {
+    var out = g
+    if let x = g.x { out.x = .some(core.floor(x + by.x + 0.5)) }
+    if let y = g.y { out.y = .some(core.floor(y + by.y + 0.5)) }
+    return out
+}
+func guide_distance(_ g: Guide, _ p: Spot) -> f64 {
+    guard let line = guide_line(g) else { return f64.infinity }
+    let d = line.1
+    return core.abs(d.x * (p.y - line.0.y) - d.y * (p.x - line.0.x))
+}
+func guide_line(_ g: Guide) -> (Spot, Spot)? {
+    if let x = g.x {
+        guard let y = g.y else { return .some((Spot(x: x), Spot(y: 1.0))) }
+        let angle = (g.angle ?? 0.0) * 0.017453292519943295
+        return .some((Spot(x: x, y: y), direction(angle)))
+    }
+    if let y = g.y { return .some((Spot(y: y), Spot(x: 1.0))) }
+    return .none
+}

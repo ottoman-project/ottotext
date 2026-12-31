@@ -1,0 +1,47 @@
+import core
+
+public enum TextPosition: core.Equatable {
+    case normal
+    case raised
+    case lowered
+}
+struct ScriptMetrics {
+    // Fractions of the size of the text around it. Up is positive.
+    var size: f64 = 1.0
+    var raise: f64 = 0.0
+}
+
+// Fonts recommend a size and a height, but some leave them empty or use other units.
+func script_metrics(_ face: borrowing FontFace, _ position: TextPosition) -> Result<ScriptMetrics, ShapeError> {
+    if position == .normal { return .ok(ScriptMetrics()) }
+    let above = position == .raised
+    var size = 0.6
+    var move = if above { 0.35 } else { 0.15 }
+    if face.has_table(tag("OS/2")) {
+        let os = face.table(tag("OS/2"))?
+        let em = f64(face.units_per_em())
+        let first = if above { 18 } else { 10 }
+        let height = f64(os.i16(first + 2)?) / em
+        let offset = f64(os.i16(first + 6)?) / em
+        if height >= 0.4 && height <= 0.85 { size = height }
+        if offset >= (if above { 0.2 } else { 0.05 }) && offset <= (if above { 0.6 } else { 0.35 }) { move = offset }
+    }
+    return .ok(ScriptMetrics(size: size, raise: if above { move } else { -move }))
+}
+
+func expand_unit(_ mode: WritingMode, _ fonts: ReadSpan<FontFace>, _ u: Unit, _ shaped: borrowing ShapedRun?,
+    _ ascent: inout f64, _ descent: inout f64) -> Result<f64, ShapeError> {
+    if u.raise == 0.0 { return expand_line(mode, fonts, u, shaped, &ascent, &descent) }
+    var above = 0.0
+    var below = 0.0
+    let shift = expand_line(mode, fonts, u, shaped, &above, &below)?
+    if mode == .horizontal_tb {
+        ascent = core.max(ascent, above + u.raise)
+        descent = core.max(descent, below - u.raise)
+        return .ok(shift - u.raise)
+    }
+    // Columns are centered, so both sides grow. Raised text moves right.
+    ascent = core.max(ascent, above + core.abs(u.raise))
+    descent = ascent
+    return .ok(shift + u.raise)
+}

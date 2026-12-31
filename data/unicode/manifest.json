@@ -1,0 +1,43 @@
+{
+  "version": "17.0.0",
+  "archive_sha256": "2066d1909b2ea93916ce092da1c0ee4808ea3ef8407c94b4f14f5b7eb263d28e",
+  "source": "https://www.unicode.org/Public/17.0.0/ucd/UCD.zip",
+  "files": {
+    "ReadMe.txt.gz": {
+      "source": "ReadMe.txt",
+      "sha256": "9fe1a90bd32659d7953616283dc2bffaa165518aae9ace026040c42c559ba606"
+    },
+    "UnicodeData.txt.gz": {
+      "source": "UnicodeData.txt",
+      "sha256": "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c"
+    },
+    "ArabicShaping.txt.gz": {
+      "source": "ArabicShaping.txt",
+      "sha256": "39afa01e680e27d0fd10b67a9b27be13fbaa3d0efecfb5be45991de9a0d267d0"
+    },
+    "extracted_DerivedJoiningType.txt.gz": {
+      "source": "extracted/DerivedJoiningType.txt",
+      "sha256": "f39ebe974825d6736aee15582250307aa532b2cfab3caf3f86bd23fddc9c5c4d"
+    },
+    "Scripts.txt.gz": {
+      "source": "Scripts.txt",
+      "sha256": "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf"
+    },
+    "DerivedCoreProperties.txt.gz": {
+      "source": "DerivedCoreProperties.txt",
+      "sha256": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08"
+    },
+    "BidiMirroring.txt.gz": {
+      "source": "BidiMirroring.txt",
+      "sha256": "a2f16fb873ab4fcdf3221cb1a8a85a134ddd6ed03603181823ff5206af3741ce"
+    },
+    "IndicSyllabicCategory.txt.gz": {
+      "source": "IndicSyllabicCategory.txt",
+      "sha256": "3fc122f4cf58b0c19268d5f810263b04ab4e1e67743386ec0e0ada9c76aec5be"
+    },
+    "IndicPositionalCategory.txt.gz": {
+      "source": "IndicPositionalCategory.txt",
+      "sha256": "68cedc29a7e57f984d90fe2c7712f2e6d0c717e253db219607daea8997d6c480"
+    }
+  }
+}

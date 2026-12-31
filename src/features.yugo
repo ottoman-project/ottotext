@@ -1,0 +1,231 @@
+import core
+import text
+
+public struct LayoutFeature {
+    public let tag: Int
+    public var required: Bool
+}
+
+extension FontFace {
+    // Advertised GSUB and GPOS features in the language system used by the shaper.
+    // FeatureVariations can replace a tag's lookups without changing its membership.
+    public func layout_features(script_tag: Int, language_tag: Int = 0) -> Result<core.Array<LayoutFeature>, ShapeError> {
+        var found = allocate<LayoutFeature>(16, core.system_allocator())?
+        for table_tag in [tag("GSUB"), tag("GPOS")] {
+            if !self.has_table(table_tag) { continue }
+            let data = self.table(table_tag)?
+            let _ = layout_version(data)?
+            guard let list = language_features(data, known_tag(data, script_tag)?, language_tag)? else { continue }
+            for i in 0..<(list.count + 1) {
+                let index = if i == list.count { list.required } else { data.u16(list.lang + 6 + i * 2)? }
+                if i == list.count && index == 65535 { continue }
+                let record = list.record(data, index)?
+                let name = data.u32(record)?
+                for shift in [24, 16, 8, 0] {
+                    let byte = (name >> shift) & 255
+                    if byte < 32 || byte > 126 { return .err(failure(.invalid_font, record)) }
+                }
+                append(&found, LayoutFeature(tag: name, required: index == list.required))?
+            }
+        }
+        var by_tag = { [] (a: borrowing LayoutFeature, b: borrowing LayoutFeature) -> Bool in
+            return a.tag < b.tag
+        }
+        core.sort(found.mutable_span(), &by_tag)
+        var unique = 0
+        for i in 0..<found.count() {
+            let feature = found[i]
+            if unique > 0 && found[unique - 1].tag == feature.tag {
+                if feature.required { found[unique - 1].required = true }
+            } else {
+                found[unique] = feature
+                unique += 1
+            }
+        }
+        found.truncate(count: unique)
+        return freeze(consume found)
+    }
+}
+
+public struct FeatureSetting {
+    public let tag: Int
+    public let value: u32
+    public var range: text.ByteRange? = .none
+}
+
+public func validate_feature_ranges(_ features: core.Array<FeatureSetting>?, _ input: text.View)
+    -> Result<(), ShapeError> {
+    if let entries = features {
+        let bytes = text.bytes(input)
+        for entry in entries.span() {
+            if let r = entry.range {
+                if r.start < 0 || r.end < r.start || r.end > bytes.count {
+                    return .err(failure(.unsupported_run, r.start))
+                }
+                for i in [r.start, r.end] {
+                    if i < bytes.count && (bytes[i] & 192) == 128 {
+                        return .err(failure(.unsupported_run, i))
+                    }
+                }
+            }
+        }
+    }
+    return .ok(())
+}
+func fraction_tag(_ f: Int) -> Bool {
+    return f == tag("frac") || f == tag("numr") || f == tag("dnom")
+}
+func feature_value(
+    _ f: Int,
+    _ base: Int,
+    _ slot: borrowing Slot,
+    _ settings: core.Array<FeatureSetting>?,
+    _ offset: Int
+) -> Int {
+    var value = base
+    if fraction_tag(f) {
+        value = if (f == tag("frac") && slot.fraction != 0) || (
+            f == tag("numr") && (slot.fraction & 1) != 0
+        ) || (f == tag("dnom") && (slot.fraction & 2) != 0) { 1 } else { 0 }
+    }
+    var disabled_by_fraction = false
+    if let entries = settings {
+        for entry in entries.span() {
+            if let r = entry.range {
+                if slot.feature_source + offset < r.start || slot.feature_source + offset >= r.end {
+                    continue
+                }
+            }
+            if entry.tag == f {
+                value = Int(entry.value)
+                disabled_by_fraction = false
+            } else if fraction_tag(f) && entry.tag == tag("frac") {
+                disabled_by_fraction = entry.value == 0
+            }
+        }
+    }
+    return if disabled_by_fraction { 0 } else { value }
+}
+func assign_fractions(_ buffer: inout ShapeBuffer) {
+    for i in 0..<buffer.slots.count() {
+        if buffer.slots[i].scalar != 0x2044 || i == 0 || i + 1 == buffer.slots.count() ||
+            !decimal_digit(buffer.slots[i - 1].scalar) || !decimal_digit(
+                buffer.slots[i + 1].scalar
+            ) {
+            continue
+        }
+        buffer.slots[i].fraction = 4
+        var j = i
+        while j > 0 && decimal_digit(buffer.slots[j - 1].scalar) {
+            j -= 1
+            buffer.slots[j].fraction |= 1
+        }
+        j = i + 1
+        while j < buffer.slots.count() && decimal_digit(buffer.slots[j].scalar) {
+            buffer.slots[j].fraction |= 2
+            j += 1
+        }
+    }
+}
+
+func decimal_digit(_ scalar: Int) -> Bool {
+    return (properties(scalar).flags & 32) != 0
+}
+func has_features(_ features: core.Array<FeatureSetting>?) -> Bool {
+    if let settings = features {
+        return settings.count() != 0
+    }
+    return false
+}
+func component_enabled(_ buffer: inout ShapeBuffer, _ at: Int) -> Bool {
+    return lookup_value(
+        buffer.active_feature,
+        buffer.feature_default,
+        buffer.aliases,
+        buffer.slots[at],
+        buffer.settings,
+        buffer.feature_offset
+    ) != 0
+}
+
+struct FeatureDefault {
+    let tag: Int
+    let value: Int
+}
+
+func includes_feature(_ stages: ReadSpan<Stage>, _ tag: Int) -> Bool {
+    for stage in stages {
+        if stage.feature == tag { return true }
+        if let shared = stage.aliases {
+            for entry in shared.span() { if entry.tag == tag { return true } }
+        }
+    }
+    return false
+}
+
+// Several features can reference one lookup in a phase. Run it once with
+// the union of their masks, including the values of numbered alternates.
+func lookup_value(
+    _ feature: Int,
+    _ base: Int,
+    _ others: core.Array<FeatureDefault>?,
+    _ slot: borrowing Slot,
+    _ settings: core.Array<FeatureSetting>?,
+    _ offset: Int
+) -> Int {
+    var value = feature_value(feature, base, slot, settings, offset)
+    if let shared = others {
+        for f in shared.span() {
+            value = core.max(value, feature_value(f.tag, f.value, slot, settings, offset))
+        }
+    }
+    return value
+}
+func merge_stage(_ first: inout Stage, _ other: borrowing Stage, _ alloc: borrowing Allocator)
+    -> Result<(), ShapeError> {
+    var aliases = allocate<FeatureDefault>(2, alloc)?
+    if let previous = first.aliases {
+        for f in previous.span() {
+            append(&aliases, f)?
+        }
+    }
+    append(&aliases, FeatureDefault(tag: other.feature, value: other.default_value))?
+    if let shared = other.aliases {
+        for f in shared.span() {
+            append(&aliases, f)?
+        }
+    }
+    first.aliases = .some(freeze(consume aliases)?)
+    return .ok(())
+}
+func order_feature_phase(_ stages: inout core.Buffer<Stage>, _ first: Int) -> Result<(),
+    ShapeError> {
+    let end = stages.count()
+    if end - first < 2 {
+        return .ok(())
+    }
+    var ascending = { [] (a: borrowing Stage, b: borrowing Stage) -> Bool in
+        if a.index != b.index { return a.index < b.index }
+        // Features that always run lead, so that fractions and vertical forms only add to them.
+        let x = fraction_tag(a.feature) || a.feature == tag("vert")
+        let y = fraction_tag(b.feature) || b.feature == tag("vert")
+        if x != y { return y }
+        return a.form < b.form || (a.form == b.form && a.feature < b.feature)
+    }
+    let span = stages.mutable_span()
+    core.sort(inout span[first..<end], &ascending)
+    var next = first + 1
+    for i in (first + 1)..<end {
+        let stage = stages[i]
+        if stage.index == stages[next - 1].index && stage.form == stages[next - 1].form && stage.indic_mask == stages[next - 1].indic_mask &&
+            (stage.feature == tag("vert")) == (stages[next - 1].feature == tag("vert")) {
+            let alloc = stages.allocator()
+            merge_stage(&stages[next - 1], stage, alloc)?
+        } else {
+            stages[next] = stage
+            next += 1
+        }
+    }
+    stages.truncate(count: next)
+    return .ok(())
+}

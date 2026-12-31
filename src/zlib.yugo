@@ -1,0 +1,191 @@
+import core
+
+const max_stored_block: Int = 0xffff
+const adler_modulus: Int = 65521
+// Two header bytes, at least one DEFLATE block and four checksum bytes.
+const min_zlib_bytes: Int = 8
+
+extension LsbBits {
+    mutating func trees(_ fixed: Bool, _ literals: inout PrefixCode, _ distances: inout PrefixCode)
+        -> Result<(), ShapeError> {
+        var lengths: [Int; 320] = [0; 320]
+        var nlit = 288
+        var ndist = 32
+        if fixed {
+            for i in 0..<144 { lengths[i] = 8 }
+            for i in 144..<256 { lengths[i] = 9 }
+            for i in 256..<280 { lengths[i] = 7 }
+            for i in 280..<288 { lengths[i] = 8 }
+            for i in 288..<320 { lengths[i] = 5 }
+        } else {
+            nlit = 257 + self.read(5)?
+            ndist = 1 + self.read(5)?
+            let ncode = 4 + self.read(4)?
+            if nlit > 286 {
+                return .err(failure(.invalid_font, self.pos >> 3))
+            }
+            let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+            var widths: [Int; 19] = [0; 19]
+            for i in 0..<ncode {
+                widths[order[i]] = self.read(3)?
+            }
+            var codes = PrefixCode()
+            if !codes.build(core.read_span(widths), 0, 19, complete: true) {
+                return .err(failure(.invalid_font, self.pos >> 3))
+            }
+            // Repeats can cross the boundary between the two alphabets.
+            var i = 0
+            while i < nlit + ndist {
+                let code = self.symbol(codes)?
+                var width = code
+                var run = 1
+                if code == 16 {
+                    if i == 0 {
+                        return .err(failure(.invalid_font, self.pos >> 3))
+                    }
+                    width = lengths[i - 1]
+                    run = 3 + self.read(2)?
+                } else if code == 17 || code == 18 {
+                    width = 0
+                    run = if code == 17 { 3 + self.read(3)? } else { 11 + self.read(7)? }
+                }
+                if run > nlit + ndist - i {
+                    return .err(failure(.invalid_font, self.pos >> 3))
+                }
+                for j in 0..<run { lengths[i + j] = width }
+                i += run
+            }
+        }
+        if lengths[256] == 0 || !literals.build(core.read_span(lengths), 0, nlit) ||
+            !distances.build(core.read_span(lengths), nlit, ndist) {
+            return .err(failure(.invalid_font, self.pos >> 3))
+        }
+        return .ok(())
+    }
+}
+
+// Decode the DEFLATE blocks between two bytes into exactly one buffer. Back-references
+// can span blocks but can never reach what precedes the buffer.
+func inflate(_ input: Reader, _ start: Int, _ trailer: Int, _ limit: Int, _ out: WriteSpan<u8>)
+    -> Result<ReadSpan<u8>, ShapeError> from out {
+    var bits = LsbBits(data: input.data, end: trailer * 8, pos: start * 8)
+    var literals = PrefixCode()
+    var distances = PrefixCode()
+    var fixed = false
+    var written = 0
+    var last = false
+    while !last {
+        last = bits.read(1)? != 0
+        let kind = bits.read(2)?
+        if kind == 3 {
+            return .err(failure(.invalid_font, bits.pos >> 3))
+        }
+        if kind == 0 {
+            bits.pos = (bits.pos + 7) & ~7
+            let n = bits.read(16)?
+            if bits.read(16)? != max_stored_block - n || n > out.count - written ||
+                n * 8 > bits.end - bits.pos {
+                return .err(failure(.invalid_font, bits.pos >> 3))
+            }
+            for i in 0..<n {
+                out[written + i] = input.data[(bits.pos >> 3) + i]
+            }
+            bits.pos += n * 8
+            written += n
+            continue
+        }
+        if kind != 1 || !fixed {
+            fixed = kind == 1
+            bits.trees(fixed, &literals, &distances)?
+        }
+        while true {
+            let code = bits.symbol(literals)?
+            if code == 256 { break }
+            if code > 285 || written >= out.count {
+                return .err(failure(.invalid_font, bits.pos >> 3))
+            }
+            if code < 256 {
+                out[written] = u8(code)
+                written += 1
+                continue
+            }
+            // RFC 1951 section 3.2.5 groups lengths by four and distances
+            // by two for each additional bit. Length 258 has its own code.
+            var length = code - 254
+            if code == 285 {
+                length = 258
+            } else if code >= 265 {
+                let extra = (code - 261) / 4
+                length = 3 + ((4 + ((code - 265) & 3)) << extra) + bits.read(extra)?
+            }
+            let d = bits.symbol(distances)?
+            if d >= 30 {
+                return .err(failure(.invalid_font, bits.pos >> 3))
+            }
+            var distance = d + 1
+            if d >= 4 {
+                let extra = d / 2 - 1
+                distance = 1 + ((2 + (d & 1)) << extra) + bits.read(extra)?
+            }
+            if distance > written || distance > limit || length > out.count - written {
+                return .err(failure(.invalid_font, bits.pos >> 3))
+            }
+            // Copy forwards so a short pattern can repeat within the match.
+            for _ in 0..<length {
+                out[written] = out[written - distance]
+                written += 1
+            }
+        }
+    }
+    if written != out.count || (bits.pos + 7) / 8 != trailer {
+        return .err(failure(.invalid_font, bits.pos >> 3))
+    }
+    return .ok(core.read_only(consume out))
+}
+
+func inflate_zlib(_ input: Reader, _ out: WriteSpan<u8>) -> Result<(), ShapeError> {
+    let header = input.u16(0)?
+    let window = header >> 12
+    if input.data.count < min_zlib_bytes || (header & 0x0f00) != 0x0800 || window > 7 ||
+        header % 31 != 0 || (header & 32) != 0 {
+        return .err(failure(.invalid_font, 0))
+    }
+    let limit = 1 << (window + 8)
+    let trailer = input.data.count - 4
+    let table = inflate(input, 2, trailer, limit, consume out)?
+    var a = 1
+    var b = 0
+    for value in table {
+        a = (a + Int(value)) % adler_modulus
+        b = (b + a) % adler_modulus
+    }
+    if ((b << 16) | a) != input.u32(trailer)? {
+        return .err(failure(.invalid_font, trailer))
+    }
+    return .ok(())
+}
+
+func inflate_gzip(_ input: Reader, _ limit: Int) -> Result<core.Buffer<u8>, ShapeError> {
+    if input.u16(0)? != 0x1f8b || read_byte(input, 2)? != 8 { return .err(failure(.invalid_font, 0)) }
+    let flags = read_byte(input, 3)?
+    var p = 10
+    if (flags & 4) != 0 { p += 2 + read_byte(input, 10)? + read_byte(input, 11)? * 256 }
+    // A file name and a comment, each ending in a zero.
+    for bit in [8, 16] {
+        if (flags & bit) == 0 { continue }
+        while read_byte(input, p)? != 0 { p += 1 }
+        p += 1
+    }
+    if (flags & 2) != 0 { p += 2 }
+    let trailer = input.data.count - 8
+    if (flags & 0xe0) != 0 || p >= trailer { return .err(failure(.invalid_font, p)) }
+    var size = 0
+    for i in 0..<4 { size = size | (Int(input.data[trailer + 4 + i]) << (i * 8)) }
+    // DEFLATE shrinks data by a factor of 1032 at most.
+    if size > limit { return .err(failure(.limit, trailer)) }
+    if size > (trailer - p) * 1032 { return .err(failure(.invalid_font, trailer)) }
+    var out = allocate<u8>(size, core.system_allocator())?
+    if !core.try_resize_buffer<u8>(&out, count: size, fill: 0) { return .err(failure(.allocation, 0)) }
+    let _ = inflate(input, p, trailer, 32768, out.mutable_span())?
+    return .ok(consume out)
+}

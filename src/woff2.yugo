@@ -1,0 +1,293 @@
+import core
+
+struct Woff2Table {
+    let tag: Int
+    let start: Int
+    let size: Int
+    let transformed: Bool
+    var length: Int
+    var offset: Int = -1
+    var checksum: Int = 0
+}
+
+struct Woff2Ref {
+    let tag: Int
+    let index: Int
+}
+
+struct Woff2Face {
+    let flavor: Int
+    let base: Int
+    let records: core.Array<Woff2Ref>
+
+    func find(_ name: Int) -> Int {
+        for record in self.records.span() {
+            if record.tag == name { return record.index }
+        }
+        return -1
+    }
+}
+
+extension Woff2Cursor {
+    mutating func uint32() -> Result<Int, ShapeError> {
+        let value = self.data.u32(self.pos)?
+        self.pos += 4
+        return .ok(value)
+    }
+
+    mutating func table(_ start: Int) -> Result<Woff2Table, ShapeError> {
+        let flags = self.byte()?
+        let index = flags & 63
+        let version = flags >> 6
+        // WOFF2 section 4.1, known tags in index order.
+        let names = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+        let known = Reader(data: core.static_bytes(names), memo: nil)
+        let name = if index == 63 { self.uint32()? } else { known.u32(index * 4)? }
+        let outline = name == tag("glyf") || name == tag("loca")
+        let transformed = if outline { version != 3 } else { version != 0 }
+        if transformed && !((outline && version == 0) || (name == tag("hmtx") && version == 1)) {
+            return .err(failure(.unsupported_font, self.pos - 1))
+        }
+        let length = self.base128()?
+        let size = if transformed { self.base128()? } else { length }
+        if transformed && name == tag("loca") && size != 0 {
+            return .err(failure(.invalid_font, self.pos))
+        }
+        if size > max_font_bytes - start { return .err(failure(.limit, self.pos)) }
+        return .ok(Woff2Table(tag: name, start: start, size: size,
+            transformed: transformed, length: length))
+    }
+
+    mutating func face(_ tables: ReadSpan<Woff2Table>, _ flavor: Int, _ base: Int,
+        _ alloc: borrowing Allocator) -> Result<Woff2Face, ShapeError> {
+        let collection = flavor == tag("ttcf")
+        let count = if collection { self.uint255()? } else { tables.count }
+        let kind = if collection { self.uint32()? } else { flavor }
+        if kind != 0x10000 && kind != tag("OTTO") {
+            return .err(failure(.unsupported_font, 4))
+        }
+        if count == 0 || count > max_sfnt_tables || count > tables.count {
+            return .err(failure(.invalid_font, self.pos))
+        }
+        var records = allocate<Woff2Ref>(count, alloc)?
+        for i in 0..<count {
+            let index = if collection { self.uint255()? } else { i }
+            if index >= tables.count { return .err(failure(.invalid_font, self.pos)) }
+            append(&records, Woff2Ref(tag: tables[index].tag, index: index))?
+        }
+        var by_tag = { [] (a: borrowing Woff2Ref, b: borrowing Woff2Ref) -> Bool in
+            return a.tag < b.tag
+        }
+        core.sort(records.mutable_span(), &by_tag)
+        for i in 1..<count {
+            if records[i].tag == records[i - 1].tag { return .err(failure(.invalid_font, self.pos)) }
+        }
+        let face = Woff2Face(flavor: kind, base: base, records: freeze(consume records)?)
+        let glyf = face.find(tag("glyf"))
+        let loca = face.find(tag("loca"))
+        if (glyf < 0) != (loca < 0) || (glyf >= 0 && (loca <= glyf ||
+            tables[glyf].transformed != tables[loca].transformed || (collection && loca != glyf + 1))) {
+            return .err(failure(.invalid_font, self.pos))
+        }
+        return .ok(face)
+    }
+}
+
+// Reinsert omitted bearings from xMin, including the zero bearing of empty
+// glyphs. Both transformed and verbatim outlines are in sfnt format here.
+func woff2_metrics(_ input: Reader, _ loca: Reader, _ glyf: Reader, _ long: Bool,
+    _ metrics: Int, _ count: Int, _ output: WriteSpan<u8>) -> Result<(), ShapeError> {
+    let flags = read_byte(input, 0)?
+    if flags < 1 || flags > 3 || metrics == 0 || metrics > count ||
+        output.count != 2 * (metrics + count) {
+        return .err(failure(.invalid_font, 0))
+    }
+    var p = 1 + 2 * metrics
+    for i in 0..<count {
+        var bearing = 0
+        let omitted = if i < metrics { (flags & 1) != 0 } else { (flags & 2) != 0 }
+        if omitted {
+            let start = glyph_location(loca, i, long)?
+            let end = glyph_location(loca, i + 1, long)?
+            if end < start || end > glyf.data.count || (end != start && end - start < 10) {
+                return .err(failure(.invalid_font, start))
+            }
+            if start != end { bearing = glyf.u16(start + 2)? }
+        } else {
+            bearing = input.u16(p)?
+            p += 2
+        }
+        let q = if i < metrics { 4 * i } else { 2 * (metrics + i) }
+        if i < metrics {
+            let width = input.u16(1 + 2 * i)?
+            output[q] = u8(width >> 8)
+            output[q + 1] = u8(width & 255)
+        }
+        let b = if i < metrics { q + 2 } else { q }
+        output[b] = u8(bearing >> 8)
+        output[b + 1] = u8(bearing & 255)
+    }
+    if p != input.data.count { return .err(failure(.invalid_font, p)) }
+    return .ok(())
+}
+
+func woff2_transform(_ face: borrowing Woff2Face, _ tables: inout core.Buffer<Woff2Table>,
+    _ stream: Reader, _ out: inout core.Buffer<u8>) -> Result<(), ShapeError> {
+    let g = face.find(tag("glyf"))
+    let l = face.find(tag("loca"))
+    let h = face.find(tag("hmtx"))
+    let metrics = h >= 0 && tables[h].transformed && tables[h].offset < 0
+    if !metrics && (g < 0 || !tables[g].transformed || tables[g].offset >= 0) { return .ok(()) }
+    let maxp = face.find(tag("maxp"))
+    let head = face.find(tag("head"))
+    if g < 0 || maxp < 0 || head < 0 { return .err(failure(.invalid_font, face.base)) }
+    let count = stream.slice(tables[maxp].start, tables[maxp].size)?.u16(4)?
+    let format = stream.slice(tables[head].start, tables[head].size)?.u16(50)?
+    if count == 0 || format > 1 { return .err(failure(.invalid_font, face.base)) }
+    if tables[g].transformed && tables[g].offset < 0 {
+        let input = stream.slice(tables[g].start, tables[g].size)?
+        let start = out.count()
+        let length = tables[l].length
+        woff2_outlines(input, &out, count, format, length)?
+        tables[l].offset = start
+        let glyf = start + ((length + 3) & ~3)
+        tables[g].offset = glyf
+        tables[g].length = out.count() - glyf
+        woff2_align(&out)?
+    }
+    if metrics {
+        let hhea = face.find(tag("hhea"))
+        if hhea < 0 { return .err(failure(.invalid_font, face.base)) }
+        let n = stream.slice(tables[hhea].start, tables[hhea].size)?.u16(34)?
+        if tables[h].length != (count + n) * 2 {
+            return .err(failure(.invalid_font, tables[h].start))
+        }
+        guard var bytes = core.try_buffer_zeroed<u8>(count: tables[h].length, allocator: out.allocator())
+            else { return .err(failure(.allocation, 0)) }
+        let data = Reader(data: out.span(), memo: nil)
+        woff2_metrics(stream.slice(tables[h].start, tables[h].size)?,
+            data.slice(tables[l].offset, tables[l].length)?, data.slice(tables[g].offset, tables[g].length)?,
+            format == 1, n, count, bytes.mutable_span())?
+        tables[h].offset = out.count()
+        woff2_bytes(&out, bytes.span())?
+        woff2_align(&out)?
+    }
+    return .ok(())
+}
+
+func woff2_align(_ out: inout core.Buffer<u8>) -> Result<(), ShapeError> {
+    let n = (4 - (out.count() & 3)) & 3
+    if n > 0 { woff2_space(&out, n)? }
+    return .ok(())
+}
+
+func woff2_sfnt(_ stream: Reader, _ tables: inout core.Buffer<Woff2Table>,
+    _ faces: ReadSpan<Woff2Face>, _ collection: Bool, _ header: Int)
+    -> Result<core.Buffer<u8>, ShapeError> {
+    // totalSfntSize and transformed glyf.origLength are advisory. Limit the
+    // actual bytes written instead of trusting either as an allocation size.
+    let alloc = tables.allocator()
+    var out = allocate<u8>(core.min(max_font_bytes, header + stream.data.count), alloc)?
+    woff2_space(&out, header)?
+    if collection {
+        sfnt_word(out.mutable_span(), 0, tag("ttcf"))
+        sfnt_word(out.mutable_span(), 4, 0x10000)
+        sfnt_word(out.mutable_span(), 8, faces.count)
+    }
+    for i in 0..<tables.count() {
+        let entry = tables[i]
+        if entry.transformed { continue }
+        let offset = out.count()
+        tables[i].offset = offset
+        woff2_bytes(&out, stream.slice(entry.start, entry.size)?.data)?
+        woff2_align(&out)?
+        if entry.tag == tag("head") {
+            if entry.length < 12 { return .err(failure(.invalid_font, entry.start)) }
+            sfnt_word(out.mutable_span(), offset + 8, 0)
+        }
+    }
+    for face in faces {
+        woff2_transform(face, &tables, stream, &out)?
+    }
+    for i in 0..<tables.count() {
+        let t = tables[i]
+        if t.offset < 0 { return .err(failure(.invalid_font, t.start)) }
+        tables[i].checksum = sfnt_checksum(Reader(data: out.span(), memo: nil), t.offset, t.length, t.tag)?
+    }
+    for i in 0..<faces.count {
+        let face = faces[i]
+        if collection { sfnt_word(out.mutable_span(), 12 + i * 4, face.base) }
+        sfnt_header(&out, face.base, face.flavor, face.records.count())
+        var p = face.base + 12
+        for record in face.records.span() {
+            let table = tables[record.index]
+            sfnt_word(out.mutable_span(), p, table.tag)
+            sfnt_word(out.mutable_span(), p + 4, table.checksum)
+            sfnt_word(out.mutable_span(), p + 8, table.offset)
+            sfnt_word(out.mutable_span(), p + 12, table.length)
+            p += 16
+        }
+    }
+    if !collection {
+        let head = faces[0].find(tag("head"))
+        if head < 0 { return .err(failure(.invalid_font, 0)) }
+        let sum = sfnt_checksum(Reader(data: out.span(), memo: nil), 0, out.count(), 0)?
+        sfnt_word(out.mutable_span(), tables[head].offset + 8, (0xb1b0afba - sum) & 0xffffffff)
+    }
+    return .ok(consume out)
+}
+
+func decode_woff2(_ data: Reader, _ index: Int, _ allocator: borrowing Allocator)
+    -> Result<core.Buffer<u8>, ShapeError> {
+    if !data.contains(0, 48) || data.u32(8)? != data.data.count {
+        return .err(failure(.invalid_font, 8))
+    }
+    let flavor = data.u32(4)?
+    let collection = flavor == tag("ttcf")
+    let count = data.u16(12)?
+    if count == 0 || (!collection && count > max_sfnt_tables) || !data.contains(48, count * 2) {
+        return .err(failure(.invalid_font, 12))
+    }
+    let compressed = data.u32(20)?
+    if compressed == 0 || !data.contains(48, compressed) {
+        return .err(failure(.invalid_font, 20))
+    }
+    var cursor = Woff2Cursor(data: data, pos: 48)
+    var tables = allocate<Woff2Table>(count, allocator)?
+    var size = 0
+    for _ in 0..<count {
+        let entry = cursor.table(size)?
+        size += entry.size
+        append(&tables, entry)?
+    }
+    var n = 1
+    var header = 0
+    if collection {
+        let version = cursor.uint32()?
+        if version != 0x10000 && version != 0x20000 {
+            return .err(failure(.unsupported_font, cursor.pos - 4))
+        }
+        n = cursor.uint255()?
+        header = 12 + 4 * n
+    }
+    if n == 0 || n > max_collection_faces || index < 0 || index >= n {
+        return .err(failure(.invalid_font, cursor.pos))
+    }
+    var faces = allocate<Woff2Face>(n, allocator)?
+    for _ in 0..<n {
+        let face = cursor.face(tables.span(), flavor, header, allocator)?
+        header += 12 + 16 * face.records.count()
+        append(&faces, face)?
+    }
+    let input = data.slice(cursor.pos, compressed)?
+    var end = cursor.pos + compressed
+    if end < data.data.count { end = woff_padding(data, end)? }
+    woff_trailer(data, end, fields: 28)?
+    guard var stream = core.try_buffer_zeroed<u8>(count: size, allocator: allocator) else {
+        return .err(failure(.allocation, 0))
+    }
+    if case .err(let e) = decode_brotli(input.data, &stream) {
+        return .err(failure(e.kind, cursor.pos + e.offset))
+    }
+    return woff2_sfnt(Reader(data: stream.span(), memo: nil), &tables, faces.span(), collection, header)
+}

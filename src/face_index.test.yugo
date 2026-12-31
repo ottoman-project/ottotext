@@ -1,0 +1,62 @@
+import core
+import test
+
+// GDEF 1.0 has four uint16 offsets after its version. Place the attachment
+// ClassDef directly after that header. The glyph classes are supplied separately.
+func gdef_attachment_bytes(_ definition: ReadSpan<Int>) -> core.Buffer<u8> {
+    var bytes = core.buffer<u8>(capacity: 12 + definition.count * 2)
+    for w in [1, 0, 0, 0, 0, 12] {
+        bytes.append(u8(w >> 8))
+        bytes.append(u8(w & 255))
+    }
+    for w in definition {
+        bytes.append(u8(w >> 8))
+        bytes.append(u8(w & 255))
+    }
+    return consume bytes
+}
+
+@test
+func attachment_classes_preserve_every_selectable_byte() {
+    // Include unmapped glyphs, class zero, class 255 and an unselectable
+    // value that would collide with class 255 if truncated to one byte.
+    let sequential = [1, 2, 5, 0, 1, 255, 511, 0]
+    let ranges = [2, 3, 3, 3, 1, 4, 4, 255, 5, 5, 511]
+    for ranged in [false, true] {
+        let bytes = if ranged {
+            gdef_attachment_bytes(core.read_span(ranges))
+        } else { gdef_attachment_bytes(core.read_span(sequential)) }
+        let gdef = Reader(data: bytes.span(), memo: nil)
+        var classes = core.buffer_from([u8(0), 1, 1, 3, 3, 3, 1, 1])
+        let glyphs = classes.count()
+        let offset = cache_mark_attachments(gdef, &classes)
+        test.expect_equal(offset, glyphs)
+        test.expect_equal(classes.count(), 2 * glyphs)
+        for glyph in 0..<glyphs {
+            let expected = test.expect_ok(read_class_def(gdef, 12, glyph))
+            for requested in 1..<(Int(u8.max_value) + 1) {
+                test.expect_equal(
+                    Int(classes[offset + glyph]) == requested,
+                    expected == requested
+                )
+            }
+        }
+    }
+}
+
+@test
+func malformed_attachment_ranges_keep_glyph_dependent_results() {
+    // The middle range matches glyph 3 before a binary search can reach the
+    // reversed final range. Reading glyph 7 does reach that malformed range.
+    let bytes = gdef_attachment_bytes(core.read_span([2, 3, 0, 0, 1, 3, 4, 2, 6, 5, 1]))
+    let data = Reader(data: bytes.span(), memo: nil)
+    let original = [u8(0), 1, 1, 3, 3, 3, 1, 3]
+    var classes = core.buffer_from(original)
+    test.expect_equal(cache_mark_attachments(data, &classes), -1)
+    test.expect_equal(classes.count(), core.read_span(original).count)
+    for i in 0..<classes.count() {
+        test.expect_equal(classes[i], original[i])
+    }
+    test.expect_equal(read_class_def(data, 12, 3), .ok(2))
+    test.expect_equal(read_class_def(data, 12, 7), .err(failure(.invalid_font, 28)))
+}

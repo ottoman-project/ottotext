@@ -1,0 +1,1285 @@
+import core
+import text
+import unicode
+
+public enum WritingMode: core.Equatable {
+    case horizontal_tb
+    case vertical_rl
+    case vertical_lr
+}
+public func parse_writing_mode(_ name: text.View) -> WritingMode? {
+    if text.equal(name, text.literal("horizontal-tb")) { return .some(.horizontal_tb) }
+    if text.equal(name, text.literal("vertical-rl")) { return .some(.vertical_rl) }
+    if text.equal(name, text.literal("vertical-lr")) { return .some(.vertical_lr) }
+    return .none
+}
+// Natural alignment preserves the justification inset.
+public enum TextAlignment: core.Equatable {
+    case natural
+    case left
+    case center
+    case right
+}
+public struct StyleSpan {
+    public var range: text.ByteRange
+    public var language_tag: Int = 0
+    public var preferred_face: Int = 0
+    public var ligatures: Bool = true
+    // Zero inherits the paragraph size.
+    public var size: f64 = 0.0
+    public var ink: Ink? = .none
+    public var bold: Bool = false
+    public var italic: Bool = false
+    public var underline: Bool = false
+    public var strikethrough: Bool = false
+    public var underline_style: LineStyle = .solid
+    // Without its own color, an underline takes the color of the text.
+    public var underline_ink: Ink? = .none
+    public var position: TextPosition = .normal
+    public var emphasis: Emphasis? = .none
+    // In columns, numbers of up to this many ASCII digits stand upright in the space of one character.
+    public var combine_digits: Int = 0
+    // Combine the entire span into one upright cell.
+    public var combine: Bool = false
+    // What to show in place of each U+FFFC in this span.
+    public var object: InlineObject? = .none
+    // Letter spacing disables standard ligatures but preserves cursive joins.
+    public var letter_spacing: f64 = 0.0
+    public var word_spacing: f64 = 0.0
+    // CPAL palette for color glyphs. A face without this palette uses its first one.
+    public var palette: Int = 0
+}
+public struct Rect {
+    public let x: f64
+    public let y: f64
+    public let width: f64
+    public let height: f64
+}
+public struct VisualRun {
+    let shift: f64 = 0.0
+    public let tatweels: core.Array<Int>? = .none
+    public let script: Script = .latin
+    public let language_tag: Int = 0
+    let raise: f64 = 0.0
+    let line_size: f64
+    public let size: f64
+    public let shape: ShapedRun
+    public var source: text.ByteRange
+    public let level: Int
+    public let face_index: Int
+    public var x: f64
+    public var y: f64 = 0.0
+    public let sideways: Bool = false
+    // A generated run has an empty source range at the point where text was cut.
+    public let ellipsis: Bool = false
+    public let hyphen: Bool = false
+    public var ruby: text.ByteRange? = .none
+    // An emphasis mark, whose range is in ruby.
+    let mark: Bool = false
+    let object: ObjectSize? = .none
+    var paint_at: Int = 0
+    func generated() -> Bool {
+        if let _ = self.ruby { return true }
+        return self.ellipsis || self.hyphen
+    }
+}
+public struct Line {
+    var examined: Int = 0
+    let elided: Bool = false
+    var ascent: f64 = 0.0
+    var descent: f64 = 0.0
+    let inset: f64 = 0.0
+    public var bounds: Rect = Rect(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+    public var baseline_x: f64 = 0.0
+    public let source: text.ByteRange
+    public let runs: text.ByteRange
+    public let top: f64
+    public let baseline: f64
+    public let bottom: f64
+    public let advance: f64
+}
+public enum Affinity: core.Equatable {
+    case upstream
+    case downstream
+}
+public struct Caret: core.Equatable {
+    public let offset: Int
+    public let affinity: Affinity
+}
+struct Cell {
+    var start: Int
+    var end: Int
+    let left: f64
+    let right: f64
+    var line: Int
+    let rtl: Bool
+}
+public struct Paragraph {
+    let styles: core.Array<StyleSpan>? = .none
+    var cache: LayoutCache? = .none
+    public let writing_mode: WritingMode = .horizontal_tb
+    public let size: f64
+    public let lines: core.Array<Line>
+    public let runs: core.Array<VisualRun>
+    public let elided: text.ByteRange? = .none
+    let cells: core.Array<Cell>
+}
+struct Unit {
+    var size: f64
+    let combine: Int = 0
+    let object: ObjectSize? = .none
+    var combined: f64 = 0.0
+    let emphasis: Int = 0
+    // The size before shrinking a superscript or subscript, and its height above the baseline.
+    let line_size: f64
+    let raise: f64 = 0.0
+    let letter_spacing: f64 = 0.0
+    let word_spacing: f64 = 0.0
+    let style_boundary: Bool = false
+    let code: Int = 0
+    var upright: Bool = false
+    var probe_vertical: Bool = false
+    var start: Int
+    var end: Int
+    var script: Script
+    var level: Int
+    let base: Int
+    let bidi: Int
+    let hard: Bool
+    let skip: Bool
+    var can_break: Bool
+    var hyphen: Bool = false
+    // Which half of the square holds ink, and whether a neighbor removes the blank half.
+    var side: Int = 0
+    var trimmed: Bool = false
+    var gap: Int = 0
+    // Annotated text, with font units added around it to fit its reading and their part on the left.
+    var ruby: Bool = false
+    var pad: Int = 0
+    var lead: Int = 0
+    let language: Int
+    let preferred: Int
+    let liga: Bool
+    var face: Int = 0
+    var width: f64 = 0.0
+}
+struct SavedPlan {
+    let face: Int
+    let plan: ShapePlan
+}
+const max_saved_plans: Int = 16
+struct LayoutWork {
+    let alignment: TextAlignment
+    let capture: Bool = false
+    let edit: LayoutEdit? = .none
+    var stats: LayoutStats = LayoutStats()
+    var measuring_lines: Bool = false
+    var measures: core.Buffer<RunRecord>
+    var fragments: core.Buffer<RunRecord>
+    let justification: Justification = .none
+    let breaking: LineBreaking = .greedy
+    var extent: f64 = 0.0
+    let full_extent: f64 = 0.0
+    let indent: f64 = 0.0
+    var line_indent: f64 = 0.0
+    let line_spacing: f64 = 0.0
+    let paragraph_spacing: f64 = 0.0
+    let tab_width: f64
+    let tab_gap: f64
+    let tab_stops: core.Array<f64>? = .none
+    let mode: WritingMode
+    let punctuation: PunctuationSpacing = .full
+    let autospace: Bool = false
+    // A negative limit measures the entire paragraph.
+    var line_start: Int = -1
+    var line_end: Int = -1
+    var squeeze: Bool = false
+    var features: core.Array<FeatureSetting>? = .none
+    let shaping: ShapingMode = .cpu
+    var units: core.Buffer<Unit>
+    var plans: core.Buffer<CachedPlan>
+    let clock: Int = 0
+    var runs: core.Buffer<VisualRun>
+    var lines: core.Buffer<Line>
+    var cells: core.Buffer<Cell>
+    var readings: core.Buffer<Reading>
+}
+
+func locale_prefix(_ locale: ReadSpan<u8>, _ prefix: StaticString) -> Bool {
+    let head = core.string_bytes(prefix)
+    if locale.count < head.count || (locale.count > head.count && locale[head.count] != 45) {
+        return false
+    }
+    for i in 0..<head.count {
+        let c = locale[i]
+        if (if c >= 65 && c <= 90 { c + 32 } else { c }) != head[i] {
+            return false
+        }
+    }
+    return true
+}
+public func language_tag(_ locale: text.View) -> Int {
+    let v = text.bytes(locale)
+    if locale_prefix(v, "ja") { return tag("JAN ") }
+    if locale_prefix(v, "he") || locale_prefix(v, "iw") { return tag("IWR ") }
+    if locale_prefix(v, "yi") { return tag("JII ") }
+    if locale_prefix(v, "ko") { return tag("KOR ") }
+    if locale_prefix(v, "hi") {
+        return tag("HIN ")
+    }
+    if locale_prefix(v, "bn") { return tag("BEN ") }
+    if locale_prefix(v, "as") { return tag("ASM ") }
+    if locale_prefix(v, "ta") { return tag("TAM ") }
+    if locale_prefix(v, "gu") { return tag("GUJ ") }
+    if locale_prefix(v, "pa") { return tag("PAN ") }
+    if locale_prefix(v, "te") { return tag("TEL ") }
+    if locale_prefix(v, "kn") { return tag("KAN ") }
+    if locale_prefix(v, "ml") { return tag("MAL ") }
+    if locale_prefix(v, "or") { return tag("ORI ") }
+    if locale_prefix(v, "si") { return tag("SNH ") }
+    if locale_prefix(v, "bo") { return tag("TIB ") }
+    if locale_prefix(v, "dz") { return tag("DZN ") }
+    if locale_prefix(v, "jv") { return tag("JAV ") }
+    if locale_prefix(v, "ban") { return tag("BAN ") }
+    if locale_prefix(v, "su") { return tag("SUN ") }
+    if locale_prefix(v, "nqo") { return tag("NKO ") }
+    if locale_prefix(v, "ff") { return tag("FUL ") }
+    if locale_prefix(v, "syr") { return tag("SYR ") }
+    if locale_prefix(v, "dv") { return tag("DIV ") }
+    if locale_prefix(v, "km") { return tag("KHM ") }
+    if locale_prefix(v, "my") { return tag("BRM ") }
+    if locale_prefix(v, "lo") { return tag("LAO ") }
+    if locale_prefix(v, "mr") {
+        return tag("MAR ")
+    }
+    if locale_prefix(v, "ota") {
+        return tag("OTA ")
+    }
+    if locale_prefix(v, "sr") {
+        return tag("SRB ")
+    }
+    if locale_prefix(v, "mk") {
+        return tag("MKD ")
+    }
+    if locale_prefix(v, "bg") {
+        return tag("BGR ")
+    }
+    if locale_prefix(v, "tr") {
+        return tag("TRK ")
+    }
+    if locale_prefix(v, "zh-hant") || locale_prefix(v, "zh-tw") {
+        return tag("ZHT ")
+    }
+    if locale_prefix(v, "zh-hans") || locale_prefix(v, "zh-cn") {
+        return tag("ZHS ")
+    }
+    return 0
+}
+func default_script(_ code: Int, _ previous: Script) -> Script {
+    let value = scalar_props(code).script
+    if value >= script_universal { return .universal(universal_tag_at(value - script_universal)) }
+    if value == script_devanagari {
+        return .devanagari
+    }
+    if value == script_arabic {
+        return .arabic
+    }
+    if value == script_hebrew { return .hebrew }
+    if value == script_syriac { return .syriac }
+    if value == script_thaana { return .thaana }
+    if value == script_thai { return .thai }
+    if value == script_bengali { return .bengali }
+    if value == script_tamil { return .tamil }
+    if value == script_gujarati { return .gujarati }
+    if value == script_gurmukhi { return .gurmukhi }
+    if value == script_telugu { return .telugu }
+    if value == script_kannada { return .kannada }
+    if value == script_malayalam { return .malayalam }
+    if value == script_khmer { return .khmer }
+    if value == script_myanmar { return .myanmar }
+    if value == script_lao { return .lao }
+    if value == script_oriya { return .odia }
+    if value == script_latin {
+        return .latin
+    }
+    if value == script_cyrillic {
+        return .cyrillic
+    }
+    if value == script_katakana || value == script_hiragana { return .kana }
+    if value == script_hangul { return .hangul }
+    if value == script_han {
+        return .han
+    }
+    return previous
+}
+func split_text(_ input: text.View, _ start: Int, _ end: Int) -> Result<text.View, ShapeError>
+    from input {
+    return core.map_error(
+        text.slice(input, range: text.ByteRange(start: start, end: end)),
+        text_error
+    )
+}
+func covers(_ face: borrowing FontFace, _ input: text.View) -> Result<Bool, ShapeError> {
+    var p = 0
+    while p < text.byte_count(input) {
+        let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+        if c.next < text.byte_count(input) {
+            let next = core.map_error(text.scalar_at(input, at: c.next), text_error)?
+            if variation_selector(Int(next.value)) {
+                if let id = face.variation_glyph(c.value, selector: next.value)? {
+                    if id == 0 {
+                        return .ok(false)
+                    }
+                    p = next.next
+                    continue
+                }
+                // Presentation selectors request a style. The base glyph is still usable without one.
+                if Int(next.value) != 0xfe0e && Int(next.value) != 0xfe0f { return .ok(false) }
+            }
+        }
+        if (properties(Int(c.value)).flags & 2) == 0 && face.nominal_glyph(c.value)? == 0 {
+            return .ok(false)
+        }
+        if lacks_tables(face, Int(c.value)) {
+            let nfc = core.map_error(unicode.normalize(input, form: .nfc, max_bytes: max_normalized_bytes,
+                allocator: core.system_allocator()), text_error)?
+            if text.byte_count(nfc.view()) == text.byte_count(input) { return .ok(false) }
+            return covers(face, nfc.view())
+        }
+        p = c.next
+    }
+    return .ok(true)
+}
+func choose_face(_ fonts: ReadSpan<FontFace>, _ preferred: Int, _ input: text.View) -> Result<Int,
+    ShapeError> {
+    // A Korean face may encode a whole syllable without individual modern jamo.
+    if text.byte_count(input) > 3 {
+        let first = Int(core.map_error(text.scalar_at(input, at: 0), text_error)?.value)
+        if (first >= 0x1100 && first <= 0x1112) || (first >= 0xac00 && first <= 0xd7a3) {
+            let nfc = core.map_error(unicode.normalize(input, form: .nfc, max_bytes: max_normalized_bytes,
+                allocator: core.system_allocator()), text_error)?
+            if covers(fonts[preferred], nfc.view())? || covers(fonts[preferred], input)? { return .ok(preferred) }
+            for i in 0..<fonts.count {
+                if i != preferred && (covers(fonts[i], nfc.view())? || covers(fonts[i], input)?) { return .ok(i) }
+            }
+            return .ok(-1)
+        }
+    }
+    if covers(fonts[preferred], input)? {
+        return .ok(preferred)
+    }
+    for i in 0..<fonts.count {
+        if i != preferred && covers(fonts[i], input)? {
+            return .ok(i)
+        }
+    }
+    return .ok(-1)
+}
+func itemize(
+    _ input: text.View,
+    _ fonts: ReadSpan<FontFace>,
+    _ styles: ReadSpan<StyleSpan>,
+    _ direction: BaseDirection, _ mode: WritingMode,
+    _ base_size: f64, _ units: inout core.Buffer<Unit>, _ edited: Bool = false
+) -> Result<(), ShapeError> {
+    let breaks = line_breaks(input)?
+    let alloc = units.allocator()
+    var span = 0
+    var br = 0
+    var start = 0
+    var prior_end = 0
+    for style in styles {
+        if style.range.start < prior_end || style.range.end <= style.range.start ||
+            style.range.end > text.byte_count(input) || style.preferred_face < 0 || style.palette < 0 ||
+            style.preferred_face >= fonts.count || !core.is_finite(style.size) || style.size < 0.0 ||
+            style.size > f64(max_pixel_size) || !(core.abs(style.letter_spacing) <= f64(max_pixel_size)) ||
+            !(core.abs(style.word_spacing) <= f64(max_pixel_size)) || style.combine_digits < 0 ||
+            style.combine_digits > max_combined_digits {
+            return .err(failure(.unsupported_run, style.range.start))
+        }
+        if let object = style.object, !valid_object(object) { return .err(failure(.limit, style.range.start)) }
+        prior_end = style.range.end
+    }
+    var color = false
+    for face in fonts { if face.has_color() { color = true; break } }
+    while start < text.byte_count(input) {
+        var end = start
+        while end < text.byte_count(input) {
+            let c = core.map_error(text.scalar_at(input, at: end), text_error)?
+            end = c.next
+            if scalar_props(Int(c.value)).bidi == bidi_b {
+                if Int(c.value) == 13 && end < text.byte_count(input) && text.bytes(input)[end] ==
+                    10 {
+                    end += 1
+                }
+                break
+            }
+        }
+        let part = split_text(input, start, end)?
+        let para = bidi_paragraph(part, direction)?
+        let string = core.map_error(
+            text.from_utf8(text.bytes(part), allocator: alloc),
+            text_error
+        )?
+        guard case .ok(let owned) = text.freeze(consume string) else {
+            return .err(failure(.allocation, start))
+        }
+        var iterator = unicode.graphemes(owned)
+        var script: Script = .latin
+        var supported = SupportedScript()
+        if para.base == 1 {
+            // Leading digits and punctuation join the first right-to-left script.
+            script = .arabic
+            for k in 0..<para.chars.count() {
+                let first = default_script(para.chars[k].code, .latin)
+                if right_to_left(first) { script = first; break }
+            }
+        }
+        var i = 0
+        var at = start
+        var prior_style = -2
+        while let grapheme = iterator.next() {
+            let next = at + text.byte_count(grapheme)
+            let first_char = i
+            let c = para.chars[i]
+            while i < para.chars.count() && start + para.chars[i].end <= next {
+                i += 1
+            }
+            while span < styles.count && styles[span].range.end <= at {
+                span += 1
+            }
+            var selected_style = -1
+            var pixels = base_size
+            var around = base_size
+            var raise = 0.0
+            var combine = 0
+            var emphasis = 0
+            var object: ObjectSize? = .none
+            var lang = 0
+            var preferred = 0
+            var liga = true
+            var letter = 0.0
+            var word = 0.0
+            if span < styles.count {
+                let style = styles[span]
+                if !edited && ((style.range.start > at && style.range.start < next) || (
+                    style.range.end > at && style.range.end < next
+                )) {
+                    return .err(failure(.unsupported_run, at))
+                }
+                if style.range.start <= at {
+                    selected_style = span
+                    if style.size > 0.0 { pixels = style.size; around = style.size }
+                    if style.position != .normal {
+                        let metrics = script_metrics(fonts[style.preferred_face], style.position)?
+                        pixels = around * metrics.size
+                        raise = around * metrics.raise
+                    }
+                    combine = if style.combine { combine_all } else { style.combine_digits }
+                    if let marks = style.emphasis { emphasis = marks.code() }
+                    if c.code == object_replacement, let o = style.object {
+                        object = .some(ObjectSize(width: o.width, height: o.height, descent: o.descent))
+                    }
+                    lang = style.language_tag
+                    preferred = style.preferred_face
+                    liga = style.ligatures
+                    letter = style.letter_spacing
+                    word = style.word_spacing
+                }
+            }
+            while br < breaks.count() && breaks[br] < next {
+                br += 1
+            }
+            let props = scalar_props(c.code)
+            var orientation = (props.flags >> 5) & 3
+            var boxed = false
+            if let _ = object { boxed = true; orientation = 1 }
+            if mode != .horizontal_tb {
+                for j in first_char..<i {
+                    if (scalar_props(para.chars[j].code).flags & 128) != 0 { orientation = 1 }
+                }
+                if props.script == script_common && orientation != 0 {
+                    if lang == tag("JAN ") { script = .kana }
+                    else if lang == tag("KOR ") { script = .hangul }
+                    else if script != .kana && script != .hangul { script = .han }
+                }
+            }
+            script = default_script(c.code, script)
+            for k in (first_char + 1)..<i {
+                let inner = default_script(para.chars[k].code, .latin)
+                if indic_script(inner) { script = inner; break }
+            }
+            if c.code == 0x964 || c.code == 0x965 {
+                if lang == tag("HIN ") { script = .devanagari }
+                else if lang == tag("BEN ") || lang == tag("ASM ") { script = .bengali }
+            }
+            var emoji = -1
+            var shown = -1
+            if color {
+                let wanted = presentation(grapheme)?
+                if wanted == .emoji { emoji = choose_presented_face(fonts, preferred, grapheme, true)? }
+                else if wanted == .text { shown = choose_presented_face(fonts, preferred, grapheme, false)? }
+            }
+            if script != supported.script { supported = SupportedScript(script: script, found: shaped_by(fonts, script)?) }
+            if !supported.found { script = .latin }
+            // Color emoji shape apart from the neighboring script, whose features they lack.
+            let run_script: Script = if emoji >= 0 { .latin } else { script }
+            // Gaps would break cursive joins. Emoji sequences may be built with ligatures.
+            if arabic_rules(run_script) || universal_joins(run_script) { letter = 0.0 }
+            if letter != 0.0 && emoji < 0 { liga = false }
+            var level = c.level
+            if c.removed && at > start {
+                level = units[units.count() - 1].level
+            }
+            let hard = mandatory(props.line)
+            let joiner = c.code == 0x200c || c.code == 0x200d
+            let skip = hard || (c.removed && !joiner && c.code != soft_hyphen) || isolate(c.original) || c.original ==
+                bidi_pdi || c.original == bidi_s
+            let id = if emoji >= 0 { emoji } else if skip || indic_script(script) { preferred }
+                else if shown >= 0 { shown }
+                else if c.code == soft_hyphen && at > start && units[units.count() - 1].preferred == preferred {
+                    units[units.count() - 1].face
+                } else { choose_face(fonts, preferred, grapheme)? }
+            append(
+                &units,
+                Unit(
+                    size: pixels, combine: if boxed { 0 } else { combine }, object: object, emphasis: emphasis, line_size: around, raise: raise, letter_spacing: letter, word_spacing: word,
+                    style_boundary: selected_style != prior_style, code: c.code, upright: mode != .horizontal_tb && orientation != 0,
+                    probe_vertical: mode != .horizontal_tb && orientation == 3 && !skip && !boxed,
+                    start: at,
+                    end: next,
+                    script: run_script,
+                    level: level,
+                    base: para.base,
+                    bidi: c.original,
+                    hard: hard,
+                    skip: skip,
+                    can_break: br < breaks.count() && breaks[br] ==
+                        next,
+                    hyphen: c.code == soft_hyphen && br < breaks.count() && breaks[br] == next,
+                    language: lang,
+                    preferred: preferred,
+                    liga: liga,
+                    face: if id < 0 { preferred } else { id }
+                )
+            )?
+            prior_style = selected_style
+            at = next
+        }
+        start = end
+    }
+    resolve_indic_faces(input, fonts, &units)?
+    if mode != .horizontal_tb { combine_units(input, fonts, &units)? }
+    // Retry a whole joining segment in one face when individual clusters chose different fonts.
+    var i = 0
+    while i < units.count() {
+        let a = units[i]
+        if !arabic_rules(a.script) || a.skip || a.bidi == bidi_ws {
+            i += 1
+            continue
+        }
+        var j = i + 1
+        var mixed = false
+        while j < units.count() {
+            let b = units[j]
+            if b.script != a.script || b.skip || b.bidi == bidi_ws || b.preferred != a.preferred ||
+                b.language != a.language || a.level != b.level {
+                break
+            }
+            if b.face != a.face {
+                mixed = true
+            }
+            j += 1
+        }
+        if mixed {
+            let id = choose_face(
+                fonts,
+                a.preferred,
+                split_text(input, a.start, units[j - 1].end)?
+            )?
+            if id >= 0 {
+                for k in i..<j {
+                    units[k].face = id
+                }
+            }
+        }
+        i = j
+    }
+    return .ok(())
+}
+func same_run(_ a: Unit, _ b: Unit) -> Bool {
+    if let _ = a.object { return false }
+    if let _ = b.object { return false }
+    return !a.skip && !b.skip && a.combined == 0.0 && b.combined == 0.0 && !(a.upright && a.level % 2 == 1) && a.upright == b.upright && a.level == b.level && a.script == b.script && a.face == b.face &&
+        a.language == b.language && a.liga == b.liga && a.size == b.size && a.raise == b.raise &&
+        a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing
+}
+func worker_index(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ u: Unit) -> Result<Int,
+    ShapeError> {
+    let dir: Direction = if u.combined > 0.0 { .ltr } else if u.upright { .ttb } else if u.level % 2 == 0 { .ltr } else { .rtl }
+    for i in 0..<work.plans.count() {
+        let o = work.plans[i].worker.plan.options
+        let known = if work.plans[i].used == work.clock { work.plans[i].face == u.face }
+            else { o.shaping == work.shaping && same_face(work.plans[i].worker.plan.face, fonts[u.face]) && same_features(work.plans[i].worker.plan.features, work.features) }
+        if known && o.direction == dir && o.script == u.script &&
+            o.language_tag == u.language && o.standard_ligatures == u.liga && o.sideways == (work.mode != .horizontal_tb && !u.upright) {
+            work.plans[i].face = u.face
+            work.plans[i].used = work.clock
+            return .ok(i)
+        }
+    }
+    // Ranges of features move with the text, so only plans without them stay valid after an edit.
+    if !core.is_some(work.features), let edit = work.edit, let old = edit.cache.plans {
+        for entry in old.span() {
+            let o = entry.plan.options
+            if entry.face == u.face && o.direction == dir && o.script == u.script && o.language_tag == u.language &&
+                o.standard_ligatures == u.liga && o.sideways == (work.mode != .horizontal_tb && !u.upright) {
+                append(&work.plans, CachedPlan(face: u.face, worker: shape_worker(entry.plan)?, used: work.clock))?
+                return .ok(work.plans.count() - 1)
+            }
+        }
+    }
+    let plan = prepare_shape(
+        fonts[u.face],
+        options: ShapeOptions(
+            shaping: work.shaping,
+            script: u.script,
+            direction: dir,
+            language_tag: u.language,
+            itemized: true,
+            standard_ligatures: u.liga, sideways: work.mode != .horizontal_tb && !u.upright
+        ), features: work.features
+    )?
+    append(&work.plans, CachedPlan(face: u.face, worker: shape_worker(plan)?, used: work.clock))?
+    return .ok(work.plans.count() - 1)
+}
+func saved_plans(_ work: borrowing LayoutWork) -> Result<core.Array<SavedPlan>?, ShapeError> {
+    if core.is_some(work.features) { return .ok(.none) }
+    var out = allocate<SavedPlan>(work.plans.count(), core.system_allocator())?
+    for i in 0..<core.min(work.plans.count(), max_saved_plans) { append(&out, SavedPlan(face: work.plans[i].face, plan: work.plans[i].worker.plan))? }
+    if let edit = work.edit, let old = edit.cache.plans {
+        for entry in old.span() {
+            if out.count() >= max_saved_plans { break }
+            var known = false
+            let o = entry.plan.options
+            for i in 0..<out.count() {
+                let n = out[i].plan.options
+                if out[i].face == entry.face && n.direction == o.direction && n.script == o.script && n.language_tag == o.language_tag &&
+                    n.standard_ligatures == o.standard_ligatures && n.sideways == o.sideways { known = true; break }
+            }
+            if !known { append(&out, entry)? }
+        }
+    }
+    return .ok(.some(freeze(consume out)?))
+}
+func unit_at(_ units: ReadSpan<Unit>, _ first: Int, _ end: Int, _ byte: Int) -> Int {
+    var lo = first
+    var hi = end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if units[mid].end <= byte {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+func holds(_ units: ReadSpan<Unit>, _ first: Int, _ end: Int, _ k: Int, _ byte: Int) -> Bool {
+    return k >= first && k < end && units[k].start <= byte && byte < units[k].end
+}
+func measure_segment(
+    _ work: inout LayoutWork,
+    _ input: text.View,
+    _ fonts: ReadSpan<FontFace>,
+    _ a: Int,
+    _ b: Int
+) -> Result<ShapedRun, ShapeError> {
+    let u = work.units[a]
+    if let size = u.object {
+        let box = add_spacing(work, a, b, input, object_shape(fonts[u.face], u, size)?)?
+        measure_shape(&work, box, a, b, u.size)?
+        return .ok(box)
+    }
+    let end = work.units[b - 1].end
+    var cached: ShapedRun? = .none
+    if let edit = work.edit { cached = previous_shape(edit, u, end, work.measuring_lines) }
+    if work.measuring_lines && !core.is_some(cached) { cached = recorded_shape(work.measures.span(), u, end, 0) }
+    let shape: ShapedRun
+    if let hit = cached {
+        shape = hit
+        work.stats.reused_runs += 1
+    } else {
+        let index = worker_index(&work, fonts, u)?
+        shape = work.plans[index].worker.shape_with_cache(split_text(input, u.start, end)?, allow_gpu: true,
+            source_offset: u.start, track_joins: work.mode == .horizontal_tb && work.justification != .none && u.script == .arabic)?
+        work.stats.shaped_runs += 1
+    }
+    let record = RunRecord(unit: u, end: end, shape: shape)
+    if !work.measuring_lines { append(&work.measures, record)? }
+    else if work.capture { append(&work.fragments, record)? }
+    // The edit cache keeps natural shapes. Pixel spacing depends on the current style.
+    let spaced = add_spacing(work, a, b, input, if u.combined > 0.0 { combined_shape(u, shape)? } else { shape })?
+    measure_shape(&work, spaced, a, b, u.size)?
+    return .ok(spaced)
+}
+func measure_shape(_ work: inout LayoutWork, _ shape: borrowing ShapedRun, _ a: Int, _ b: Int, _ size: f64)
+    -> Result<(), ShapeError> {
+    let u = work.units[a]
+    let scale = size / f64(shape.face.units_per_em())
+    for k in a..<b {
+        work.units[k].width = 0.0
+    }
+    var g = 0
+    var near = a
+    while g < shape.glyphs.count() {
+        let glyph = shape.glyphs[g]
+        var advance = 0
+        var after = glyph.cluster.end
+        while g < shape.glyphs.count() && shape.glyphs[g].cluster.start == glyph.cluster.start {
+            after = core.max(after, shape.glyphs[g].cluster.end)
+            advance += if u.upright { -shape.glyphs[g].y_advance } else { shape.glyphs[g].x_advance }
+            g += 1
+        }
+        let from = u.start + glyph.cluster.start
+        let lo = if holds(work.units.span(), a, b, near, from) { near } else if holds(work.units.span(), a, b, near - 2, from) { near - 2 }
+            else { unit_at(work.units.span(), a, b, from) }
+        let last = u.start + after - 1
+        let hi = 1 + (if holds(work.units.span(), a, b, lo, last) { lo } else { unit_at(work.units.span(), a, b, last) })
+        near = lo + 1
+        if hi > b || lo >= hi {
+            return .err(failure(.invalid_font, u.start))
+        }
+        var previous = 0.0
+        for k in lo..<hi {
+            var next = f64(advance) * f64(k - lo + 1) / f64(hi - lo)
+            if !u.upright && k + 1 < hi {
+                if let v = ligature_caret(
+                    shape.face,
+                    glyph.id,
+                    if u.level % 2 == 0 { k - lo } else { hi - 2 - k },
+                    hi - lo - 1
+                )? {
+                    next = if u.level % 2 == 0 { f64(v) } else { f64(advance - v) }
+                    next = core.min(f64(advance), core.max(previous, next))
+                }
+            }
+            work.units[k].width += (next - previous) * scale
+            previous = next
+        }
+    }
+    return .ok(())
+}
+func ligature_caret(_ face: borrowing FontFace, _ id: Int, _ index: Int, _ needed: Int)
+    -> Result<Optional<Int>, ShapeError> {
+    if !face.has_table(tag("GDEF")) {
+        return .ok(.none)
+    }
+    let d = face.table(tag("GDEF"))?
+    let p = d.u16(8)?
+    if p == 0 {
+        return .ok(.none)
+    }
+    let c = coverage(d, p + d.u16(p)?, id)?
+    if c < 0 {
+        return .ok(.none)
+    }
+    if c >= d.u16(p + 2)? {
+        return .err(failure(.invalid_font, p))
+    }
+    let glyph = p + d.u16(p + 4 + c * 2)?
+    if d.u16(glyph)? != needed {
+        return .ok(.none)
+    }
+    let caret = glyph + d.u16(glyph + 2 + index * 2)?
+    let fmt = d.u16(caret)?
+    if fmt == 1 || fmt == 3 {
+        var value = d.i16(caret + 2)?
+        if fmt == 3 {
+            let offset = d.u16(caret + 4)?
+            if offset != 0 { value += face.layout_delta(d, caret + offset)? }
+        }
+        return .ok(.some(value))
+    }
+    return .ok(.none)
+}
+struct Piece {
+    let a: Int
+    let b: Int
+    let level: Int
+    let generated: Bool = false
+    let baseline_shift: f64 = 0.0
+    var shaped: Optional<ShapedRun>
+    var tatweels: core.Array<Int>? = .none
+}
+// TrueType glyf bounds include composite ink. GPOS offsets can move marks or
+// a descending Nastaliq join beyond the face's default hhea line metrics.
+func expand_vertical_ink(
+    _ run: borrowing ShapedRun,
+    _ scale: f64,
+    _ ascent: inout f64,
+    _ descent: inout f64
+) -> Result<(), ShapeError> {
+    let face = run.face
+    if face.has_color_graphs() {
+        for glyph in run.glyphs.span() {
+            guard let height = face.painted_height(glyph.id)? else { continue }
+            ascent = core.max(ascent, (height[1] + f64(glyph.y_offset)) * scale)
+            descent = core.max(descent, -(height[0] + f64(glyph.y_offset)) * scale)
+        }
+        return .ok(())
+    }
+    if face.varied_ || face.has_table(tag("CFF2")) {
+        var outline = Outline(edges: allocate<Edge>(32, core.system_allocator())?, tolerance: flatness_pixels / scale)
+        for glyph in run.glyphs.span() {
+            outline.edges.clear()
+            outline.current = [0.0, 0.0]
+            outline.start = [0.0, 0.0]
+            if face.has_table(tag("glyf")) { tt_outline(face, glyph.id, &outline)? }
+            else { cff_outline(face, glyph.id, &outline)? }
+            for edge in outline.edges.span() {
+                let high = core.max(edge.a[1], edge.b[1]) + f64(glyph.y_offset)
+                let low = core.min(edge.a[1], edge.b[1]) + f64(glyph.y_offset)
+                ascent = core.max(ascent, high * scale)
+                descent = core.max(descent, -low * scale)
+            }
+        }
+        return .ok(())
+    }
+    if !face.has_table(tag("glyf")) {
+        return .ok(())
+    }
+    let format = face.table(tag("head"))?.i16(50)?
+    if format != 0 && format != 1 {
+        return .err(failure(.invalid_font, 50))
+    }
+    let loca = face.table(tag("loca"))?
+    let glyf = face.table(tag("glyf"))?
+    for glyph in run.glyphs.span() {
+        let a = glyph_location(loca, glyph.id, format == 1)?
+        let b = glyph_location(loca, glyph.id + 1, format == 1)?
+        if a == b {
+            continue
+        }
+        let outline = glyf.slice(a, b - a)?
+        // The glyf header stores yMin at byte 4 and yMax at byte 8.
+        ascent = core.max(ascent, f64(outline.i16(8)? + glyph.y_offset) * scale)
+        descent = core.max(descent, -f64(outline.i16(4)? + glyph.y_offset) * scale)
+    }
+    return .ok(())
+}
+func expand_line(_ mode: WritingMode, _ fonts: ReadSpan<FontFace>, _ u: Unit, _ shaped: borrowing ShapedRun?,
+    _ ascent: inout f64, _ descent: inout f64) -> Result<f64, ShapeError> {
+    if let box = u.object {
+        if mode == .horizontal_tb {
+            ascent = core.max(ascent, box.height - box.descent)
+            descent = core.max(descent, box.descent)
+        } else {
+            ascent = core.max(ascent, box.width * 0.5)
+            descent = ascent
+        }
+        return .ok(0.0)
+    }
+    let hhea = fonts[u.face].table(tag("hhea"))?
+    let scale = u.size / f64(fonts[u.face].units_per_em())
+    let asc = f64(hhea.i16(4)? + fonts[u.face].line_delta(tag("hasc"))?) * scale
+    let desc = -f64(hhea.i16(6)? + fonts[u.face].line_delta(tag("hdsc"))?) * scale
+    var shift = 0.0
+    if mode == .horizontal_tb {
+        ascent = core.max(ascent, asc)
+        descent = core.max(descent, desc)
+        if let run = shaped { expand_vertical_ink(run, scale, &ascent, &descent)? }
+    } else {
+        var half = core.max(u.size, u.combined) * 0.5
+        if !u.upright && !u.skip {
+            shift = (desc - asc) * 0.5
+            var high = asc
+            var low = desc
+            if let run = shaped { expand_vertical_ink(run, scale, &high, &low)? }
+            half = core.max(half, core.max(high + shift, low - shift))
+        } else if fonts[u.face].has_table(tag("vhea")) {
+            let vhea = fonts[u.face].table(tag("vhea"))?
+            let right = vhea.i16(4)? + fonts[u.face].line_delta(tag("vasc"))?
+            let left = vhea.i16(6)? + fonts[u.face].line_delta(tag("vdsc"))?
+            half = core.max(half, f64(core.max(right, -left)) * scale)
+        }
+        ascent = core.max(ascent, half)
+        descent = ascent
+    }
+    return .ok(shift)
+}
+func emit_line(
+    _ work: inout LayoutWork,
+    _ input: text.View,
+    _ fonts: ReadSpan<FontFace>,
+    _ a: Int,
+    _ b: Int,
+    _ size: f64,
+    _ offset: Int,
+    _ tail: borrowing Tail? = .none
+) -> Result<(), ShapeError> {
+    var pieces = allocate<Piece>(8, work.units.allocator())?
+    begin_line(&work, a)
+    work.line_start = a
+    work.line_end = content_end(work.units.span(), a, b)
+    var trailing = b
+    // A soft hyphen keeps its word's level, so the visible hyphen stays beside that word.
+    while trailing > a && work.units[trailing - 1].code != soft_hyphen && (
+        reset_at_line_end(work.units[trailing - 1].bidi) || work.units[trailing - 1].hard
+    ) {
+        trailing -= 1
+        work.units[trailing].level = work.units[trailing].base
+    }
+    var levels = allocate<Int>(8, work.units.allocator())?
+    var i = a
+    var ascent = 0.0
+    var descent = 0.0
+    while i < b {
+        let u = work.units[i]
+        var end = i + 1
+        while end < b && same_run(u, work.units[end]) {
+            end += 1
+        }
+        var shaped: Optional<ShapedRun> = .none
+        if !u.skip {
+            shaped = .some(measure_segment(&work, input, fonts, i, end)?)
+        }
+        let shift = expand_unit(work.mode, fonts, u, shaped, &ascent, &descent)?
+        append(&pieces, Piece(a: i, b: end, level: u.level, baseline_shift: shift, shaped: consume shaped))?
+        append(&levels, u.level)?
+        i = end
+    }
+    place_tabs(&work, a, b)
+    var elided = false
+    var tail_width = 0.0
+    if let t = tail {
+        elided = !t.hyphen
+        tail_width = t.width
+        let shift = expand_unit(work.mode, fonts, t.unit, .some(t.shape), &ascent, &descent)?
+        append(&pieces, Piece(a: b, b: b, level: t.unit.level, generated: true, baseline_shift: shift, shaped: .some(t.shape)))?
+        append(&levels, t.unit.level)?
+    }
+    var inset = 0.0
+    let full = work.justification == .full
+    if !elided && (full || (work.justification == .arabic && work.mode == .horizontal_tb)) &&
+        b < work.units.count() && a < b && !work.units[b - 1].hard {
+        inset = justify_line(&work, input, fonts, a, b, tail_width, &pieces)?
+        for piece in pieces.span() {
+            if let _ = piece.tatweels, let run = piece.shaped {
+                let u = work.units[piece.a]
+                var above = 0.0
+                var below = 0.0
+                expand_vertical_ink(run, u.size / f64(run.face.units_per_em()), &above, &below)?
+                ascent = core.max(ascent, above + u.raise)
+                descent = core.max(descent, below - u.raise)
+            }
+        }
+    } else if full && a < b && work.units[a].base % 2 == 1 {
+        inset = tail_width
+        for j in a..<b { inset += work.units[j].width }
+        inset = core.max(0.0, work.extent - inset)
+    }
+    if work.alignment != .natural {
+        var width = tail_width
+        for j in a..<b { width += work.units[j].width }
+        let slack = core.max(0.0, work.extent - width)
+        inset = if work.alignment == .center { slack * 0.5 } else if work.alignment == .right { slack } else { 0.0 }
+    }
+    inset += line_offset(work, a)
+    let on = line_readings(work.readings.span(), a, b)
+    let band = ruby_band(work, fonts, on, false)?
+    let under = ruby_band(work, fonts, on, true)?
+    descent = core.max(descent, under.edge)
+    // Readings go on the right of a column, which is the far side when columns run left to right.
+    if work.mode == .vertical_lr { descent = core.max(descent, band.edge) } else { ascent = core.max(ascent, band.edge) }
+    let first_cell = work.cells.count()
+    let order = reorder_levels(levels.span(), work.units.allocator())?
+    let line = work.lines.count()
+    if ascent + descent <= 0.0 {
+        descent = if work.mode == .horizontal_tb { 0.0 } else { size * 0.5 }
+        ascent = size - descent
+    }
+    let top = line_top(work, a, ascent + descent)
+    let end = if a == b { offset } else { work.units[b - 1].end }
+    let start_run = work.runs.count()
+    var x = inset
+    for n in order.span() {
+        let piece = pieces[n]
+        if piece.generated {
+            if let t = tail {
+                append(&work.runs, VisualRun(shift: piece.baseline_shift, script: t.unit.script,
+                    language_tag: t.unit.language, raise: t.unit.raise, line_size: t.unit.line_size, size: t.unit.size, shape: t.shape,
+                    source: text.ByteRange(start: end, end: end), level: piece.level, face_index: t.unit.face,
+                    x: x, y: piece.baseline_shift, sideways: work.mode != .horizontal_tb,
+                    ellipsis: !t.hyphen, hyphen: t.hyphen, paint_at: t.paint_at))?
+                x += t.width
+            }
+            continue
+        }
+        let u = work.units[piece.a]
+        let rtl = piece.level % 2 == 1
+        if let shape = piece.shaped {
+            append(
+                &work.runs,
+                VisualRun(
+                    shift: piece.baseline_shift, tatweels: piece.tatweels, script: u.script, language_tag: u.language,
+                    raise: u.raise, line_size: u.line_size, size: u.size, shape: shape,
+                    source: text.ByteRange(start: u.start, end: work.units[piece.b -
+                            1].end),
+                    level: piece.level,
+                    face_index: u.face,
+                    x: x, y: piece.baseline_shift, sideways: work.mode != .horizontal_tb && !u.upright, object: u.object
+                )
+            )?
+        }
+        for j in piece.a..<piece.b {
+            let k = if rtl { piece.b - 1 - (j - piece.a) } else { j }
+            let cell = work.units[k]
+            append(
+                &work.cells,
+                Cell(
+                    start: cell.start,
+                    end: cell.end,
+                    left: x,
+                    right: x + cell.width,
+                    line: line,
+                    rtl: rtl
+                )
+            )?
+            x += cell.width
+        }
+    }
+    emit_ruby(&work, on, band, under, first_cell)?
+    append(
+        &work.lines,
+        Line(
+            elided: elided, ascent: ascent, descent: descent, inset: inset, source: text.ByteRange(start: offset, end: end),
+            runs: text.ByteRange(start: start_run, end: work.runs.count()),
+            top: top,
+            baseline: top + ascent,
+            bottom: top + ascent + descent,
+            advance: x - inset
+        )
+    )?
+    return .ok(())
+}
+public func layout_paragraph(
+    _ input: text.View,
+    fonts: ReadSpan<FontFace>,
+    styles: ReadSpan<StyleSpan>,
+    width: f64 = 0.0,
+    inline_extent: f64 = 0.0,
+    writing_mode: WritingMode = .horizontal_tb,
+    size: f64,
+    alignment: TextAlignment = .natural, direction: BaseDirection = .auto,
+    shaping: ShapingMode = .cpu,
+    features: core.Array<FeatureSetting>? = .none, justification: Justification = .none,
+    line_spacing: f64 = 0.0, max_lines: Int = 0, overflow: TextOverflow = .ellipsis,
+    hyphenation: core.Array<Hyphenation>? = .none, punctuation: PunctuationSpacing = .full, autospace: Bool = false,
+    line_breaks: LineBreaking = .greedy, ruby: core.Array<Ruby>? = .none,
+    tab_width: f64 = 0.0, tab_stops: core.Array<f64>? = .none, indent: f64 = 0.0, paragraph_spacing: f64 = 0.0
+) -> Result<Paragraph, ShapeError> {
+    var none = paragraph_cache(max_plans: 0)?
+    return build_layout(&none, input, fonts: fonts, styles: styles, width: width, inline_extent: inline_extent,
+        writing_mode: writing_mode, size: size, alignment: alignment, direction: direction, shaping: shaping, features: features,
+        justification: justification, line_spacing: line_spacing, max_lines: max_lines, overflow: overflow,
+        hyphenation: hyphenation, punctuation: punctuation, autospace: autospace, line_breaks: line_breaks, ruby: ruby,
+        tab_width: tab_width, tab_stops: tab_stops, indent: indent, paragraph_spacing: paragraph_spacing)
+}
+func build_layout(
+    _ cache: inout ParagraphCache,
+    _ input: text.View,
+    fonts: ReadSpan<FontFace>,
+    styles: ReadSpan<StyleSpan>,
+    width: f64 = 0.0,
+    inline_extent: f64 = 0.0,
+    writing_mode: WritingMode = .horizontal_tb,
+    size: f64,
+    alignment: TextAlignment = .natural, direction: BaseDirection = .auto,
+    shaping: ShapingMode = .cpu,
+    features: core.Array<FeatureSetting>? = .none, justification: Justification = .none,
+    line_spacing: f64 = 0.0, max_lines: Int = 0, overflow: TextOverflow = .ellipsis,
+    hyphenation: core.Array<Hyphenation>? = .none, punctuation: PunctuationSpacing = .full, autospace: Bool = false,
+    line_breaks: LineBreaking = .greedy,
+    ruby: core.Array<Ruby>? = .none, tab_width: f64 = 0.0, tab_stops: core.Array<f64>? = .none,
+    indent: f64 = 0.0, paragraph_spacing: f64 = 0.0, capture: Bool = false, edit: LayoutEdit? = .none
+) -> Result<Paragraph, ShapeError> {
+    let extent = if inline_extent != 0.0 { inline_extent } else { width }
+    if fonts.count == 0 || !core.is_finite(extent) || extent <= 0.0 ||
+        ((alignment == .center || alignment == .right || justification == .full) && extent > f64(max_surface_pixels)) || !(
+        size > 0.0 && size <= f64(max_pixel_size)
+    ) || text.byte_count(input) > max_text_bytes || max_lines < 0 ||
+        !(core.abs(line_spacing) <= f64(max_surface_pixels)) {
+        return .err(failure(.limit, 0))
+    }
+    if !valid_tabs(tab_width, tab_stops) || !(core.abs(indent) < extent && core.abs(indent) <= f64(max_surface_pixels)) ||
+        !(paragraph_spacing >= 0.0 && paragraph_spacing <= f64(max_surface_pixels)) { return .err(failure(.limit, 0)) }
+    let space = space_width(fonts[0], size)?
+    let alloc = core.system_allocator()
+    validate_feature_ranges(features, input)?
+    cache.clock += 1
+    var work = LayoutWork(
+        alignment: alignment, capture: capture, edit: edit, measures: allocate<RunRecord>(0, alloc)?, fragments: allocate<RunRecord>(0, alloc)?,
+        justification: justification, breaking: line_breaks, extent: extent, full_extent: extent, indent: indent,
+        line_spacing: line_spacing, paragraph_spacing: paragraph_spacing,
+        tab_width: if tab_width > 0.0 { tab_width } else { space * default_tab_spaces }, tab_gap: space * 0.5, tab_stops: tab_stops,
+        mode: writing_mode,
+        punctuation: punctuation, autospace: autospace, features: features,
+        shaping: if writing_mode == .horizontal_tb { shaping } else { .cpu },
+        units: allocate<Unit>(text.scalar_count(input), alloc)?,
+        plans: core.replace(&cache.plans, allocate<CachedPlan>(4, alloc)?), clock: cache.clock,
+        runs: allocate<VisualRun>(8, alloc)?,
+        lines: allocate<Line>(8, alloc)?,
+        cells: allocate<Cell>(text.scalar_count(input), alloc)?,
+        readings: allocate<Reading>(0, alloc)?
+    )
+    var dirty = text.ByteRange(start: 0, end: text.byte_count(input))
+    if let change = edit {
+        dirty = itemize_edit(input, fonts, styles, direction, writing_mode, change, &work.units)?
+    } else { itemize(input, fonts, styles, direction, writing_mode, size, &work.units)? }
+    work.stats.itemized_bytes = dirty.end - dirty.start
+    if let patterns = hyphenation { mark_hyphens(&work.units, input, patterns.span(), dirty)? }
+    // Tr characters rotate only when the selected font supplies no vertical form.
+    for k in 0..<work.units.count() {
+        let u = work.units[k]
+        if !u.probe_vertical && u.combined == 0.0 { continue }
+        if let change = edit, change.reusable && (u.start < dirty.start || u.start >= dirty.end) { continue }
+        if u.combined > 0.0 { fit_combined(&work, input, fonts, k)?; continue }
+        let plan = worker_index(&work, fonts, u)?
+        let part = split_text(input, u.start, u.end)?
+        let alternate = work.plans[plan].worker.shape_with_cache(part, allow_gpu: false, source_offset: u.start)?
+        let base = work.plans[plan].worker.shape_with_cache(part, allow_gpu: false, source_offset: u.start, suppress_vert: true)?
+        var changed = base.glyphs.count() != alternate.glyphs.count()
+        if !changed {
+            for j in 0..<base.glyphs.count() {
+                if base.glyphs[j].id != alternate.glyphs[j].id { changed = true; break }
+            }
+        }
+        work.units[k].upright = changed
+    }
+    space_punctuation(&work, input, fonts, dirty)?
+    if let entries = ruby { prepare_ruby(&work, fonts, entries.span())? }
+    mark_emphasis(&work, fonts)?
+    var i = 0
+    while i < work.units.count() {
+        var end = i + 1
+        let u = work.units[i]
+        var parting = 0
+        while end < work.units.count() && same_run(u, work.units[end]) {
+            if work.units[end].end - u.start > max_run_bytes {
+                if parting > i { end = parting }
+                break
+            }
+            if work.units[end].can_break { parting = end + 1 }
+            end += 1
+        }
+        if !u.skip {
+            let _ = measure_segment(&work, input, fonts, i, end)?
+        }
+        i = end
+    }
+    widen_ruby(&work, fonts)
+    var natural: core.Array<Unit>? = .none
+    if capture { natural = .some(freeze_copy(work.units.span())?) }
+    work.measuring_lines = true
+    var stable = text.ByteRange(start: 0, end: text.byte_count(input))
+    if let change = edit { stable = stable_limits(change, work.units.span(), text.byte_count(input)) }
+    var elided: text.ByteRange? = .none
+    var hyphens = HyphenWidth()
+    var ends = allocate<LineEnd>(8, alloc)?
+    var plan = allocate<LineEnd>(0, alloc)?
+    var planned = 0
+    var steps = max_plan_steps
+    var stop = 0
+    var start = 0
+    while start < work.units.count() && (max_lines == 0 || work.lines.count() < max_lines) {
+        let last = work.lines.count() == max_lines - 1
+        if line_breaks == .greedy && !last, let change = edit {
+            let after = reuse_line(&work, start, change, stable)?
+            if after > start { start = after; continue }
+        }
+        if line_breaks != .greedy && start >= stop {
+            stop = start + 1
+            while stop < work.units.count() && !work.units[stop - 1].hard { stop += 1 }
+            planned = 0
+            plan_lines(&work, input, fonts, start, stop, &hyphens, &ends, &steps, &plan)?
+            // Text that will be cut keeps its lines full, so that more of it shows.
+            if max_lines > 0 && plan.count() > max_lines - work.lines.count() { plan.clear() }
+        }
+        var examined = 0
+        var line: LineEnd
+        if planned < plan.count() {
+            line = plan[planned]
+            planned += 1
+            let next = if line.end < work.units.count() && !work.units[line.end - 1].hard { line.end } else { line.end - 1 }
+            examined = work.units[next].end
+        } else { line = greedy_line(&work, input, fonts, start, &hyphens, &ends, &examined)? }
+        let end = line.end
+        // A break can move without any change nearby, so reuse only a line with the same end.
+        if line_breaks != .greedy && !last, let change = edit {
+            let after = reuse_line(&work, start, change, stable, until: work.units[end - 1].end)?
+            if after > start { start = after; continue }
+        }
+        let offset = work.units[start].start
+        if last && visible_after(work.units.span(), end) {
+            if overflow == .ellipsis {
+                let cut = truncated_end(&work, input, fonts, start)?
+                if let tail = ellipsis_tail(&work, fonts, start, cut)? {
+                    emit_line(&work, input, fonts, start, cut, size, offset, .some(tail))?
+                    elided = .some(text.ByteRange(start: work.lines[work.lines.count() - 1].source.end,
+                        end: text.byte_count(input)))
+                    break
+                }
+            }
+            elided = .some(text.ByteRange(start: work.units[end - 1].end, end: text.byte_count(input)))
+        }
+        var mark: Tail? = .none
+        if line.hyphen { mark = hyphen_tail(&work, fonts, start, end)? }
+        work.squeeze = line.squeezed
+        emit_line(&work, input, fonts, start, end, size, offset, mark)?
+        work.squeeze = false
+        work.lines[work.lines.count() - 1].examined = examined
+        start = end
+    }
+    if work.units.count() == 0 || (work.units[work.units.count() - 1].hard &&
+        (max_lines == 0 || work.lines.count() < max_lines)) {
+        emit_line(&work, input, fonts, start, start, size, text.byte_count(input))?
+    }
+    let cross = work.lines[work.lines.count() - 1].bottom
+    for n in 0..<work.lines.count() {
+        let line = work.lines[n]
+        let thickness = line.bottom - line.top
+        let left = if writing_mode == .vertical_rl { cross - line.bottom } else { line.top }
+        let baseline = if writing_mode == .vertical_rl { cross - line.baseline } else { line.baseline }
+        work.lines[n].bounds = if writing_mode == .horizontal_tb {
+            Rect(x: line.inset, y: line.top, width: line.advance, height: thickness)
+        } else { Rect(x: left, y: line.inset, width: thickness, height: line.advance) }
+        if writing_mode != .horizontal_tb { work.lines[n].baseline_x = baseline }
+        for r in line.runs.start..<line.runs.end {
+            if writing_mode == .horizontal_tb { work.runs[r].y += line.baseline }
+            else {
+                let inline_pos = work.runs[r].x
+                work.runs[r].x = baseline + work.runs[r].y
+                work.runs[r].y = inline_pos
+            }
+        }
+    }
+    var saved: LayoutCache? = .none
+    if let units = natural {
+        saved = .some(LayoutCache(units: units, measures: freeze(core.replace(&work.measures, allocate<RunRecord>(0, alloc)?))?,
+            fragments: freeze(core.replace(&work.fragments, allocate<RunRecord>(0, alloc)?))?, stats: work.stats,
+            plans: saved_plans(work)?,
+            readings: if work.readings.count() == 0 { .none } else { .some(freeze_copy(work.readings.span())?) }))
+    }
+    cache.keep(core.replace(&work.plans, allocate<CachedPlan>(0, alloc)?))?
+    return .ok(
+        Paragraph(
+            styles: if styles.count == 0 { .none } else { .some(freeze_copy(styles)?) },
+            cache: saved, writing_mode: writing_mode, size: size,
+            lines: freeze(core.replace(&work.lines, allocate<Line>(0, alloc)?))?,
+            runs: freeze(core.replace(&work.runs, allocate<VisualRun>(0, alloc)?))?,
+            elided: elided,
+            cells: freeze(core.replace(&work.cells, allocate<Cell>(0, alloc)?))?
+        )
+    )
+}

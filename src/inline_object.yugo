@@ -1,0 +1,69 @@
+import core
+import text
+
+public struct InlineImage {
+    public let width: Int
+    public let height: Int
+    let png: core.Array<u8>
+    let pixels: PixelImage
+}
+public func load_inline_image(_ png: core.Buffer<u8>) -> Result<InlineImage, ShapeError> {
+    let bytes = freeze(consume png)?
+    let pixels = decode_png(Reader(data: bytes.span(), memo: nil))?
+    return .ok(InlineImage(width: pixels.width, height: pixels.height, png: bytes, pixels: pixels))
+}
+// A box that takes the place of an object replacement character (U+FFFC) in a line or column.
+public struct InlineObject {
+    public var width: f64
+    public var height: f64
+    // How far the box reaches below the baseline. Columns center their boxes instead.
+    public var descent: f64 = 0.0
+    // Without an image, the caller draws the box where object_boxes() puts it.
+    public var image: InlineImage? = .none
+}
+public struct ObjectBox {
+    public let offset: Int
+    public let bounds: Rect
+}
+const object_replacement: Int = 0xfffc
+
+func valid_object(_ o: borrowing InlineObject) -> Bool {
+    return o.width > 0.0 && o.width <= f64(max_pixel_size) && o.height > 0.0 && o.height <= f64(max_pixel_size) &&
+        core.abs(o.descent) <= f64(max_pixel_size)
+}
+struct ObjectSize {
+    let width: f64
+    let height: f64
+    let descent: f64
+}
+func same_object(_ a: ObjectSize?, _ b: ObjectSize?) -> Bool {
+    if let x = a, let y = b { return x.width == y.width && x.height == y.height && x.descent == y.descent }
+    if let _ = a { return false }
+    if let _ = b { return false }
+    return true
+}
+func object_shape(_ face: borrowing FontFace, _ u: Unit, _ o: ObjectSize) -> Result<ShapedRun, ShapeError> {
+    let scale = u.size / f64(face.units_per_em())
+    let advance = core.max(1, Int(core.floor((if u.upright { o.height } else { o.width }) / scale + 0.5)))
+    var glyphs = allocate<Glyph>(1, core.system_allocator())?
+    append(&glyphs, Glyph(id: 0, cluster: text.ByteRange(start: 0, end: u.end - u.start), x_advance: if u.upright { 0 } else { advance },
+        y_advance: if u.upright { -advance } else { 0 }, x_offset: 0, y_offset: 0, missing: false))?
+    return .ok(ShapedRun(face: face, glyphs: freeze(consume glyphs)?, advance: advance))
+}
+func object_bounds(_ run: borrowing VisualRun, _ o: ObjectSize, _ vertical: Bool) -> Rect {
+    let g = run.shape.glyphs[0]
+    let scale = run.size / f64(run.shape.face.units_per_em())
+    if vertical { return Rect(x: run.x - o.width * 0.5, y: run.y - f64(g.y_offset) * scale, width: o.width, height: o.height) }
+    return Rect(x: run.x + f64(g.x_offset) * scale, y: run.y + o.descent - o.height, width: o.width, height: o.height)
+}
+extension Paragraph {
+    public func object_boxes() -> Result<core.Array<ObjectBox>, ShapeError> {
+        var out = allocate<ObjectBox>(1, core.system_allocator())?
+        for run in self.runs.span() {
+            if let size = run.object {
+                append(&out, ObjectBox(offset: run.source.start, bounds: object_bounds(run, size, self.writing_mode != .horizontal_tb)))?
+            }
+        }
+        return freeze(consume out)
+    }
+}

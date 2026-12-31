@@ -1,0 +1,207 @@
+import core
+import ottotext
+import text
+
+struct ContextRule {
+    let lookup: Int
+    let back: core.Array<core.Array<Int>>
+    let input: core.Array<core.Array<Int>>
+    let ahead: core.Array<core.Array<Int>>
+    let actions: core.Array<(Int, Int)>
+    let swaps: core.Array<(Int, Int)>
+}
+struct Pattern {
+    let back: core.Array<core.Array<Int>>
+    let input: core.Array<core.Array<Int>>
+    let ahead: core.Array<core.Array<Int>>
+    let actions: core.Array<(Int, Int)>
+    let marked: Bool
+    // For rules that move glyphs: the value after each glyph of the rule, from the first neighbor on.
+    let values: core.Array<Move?>
+    let names: Bool
+}
+const max_rule_glyphs: Int = 64
+const max_rule_bytes: Int = 50000
+
+func put_offsets_of(_ sets: ReadSpan<core.Array<Int>>, _ backwards: Bool, _ place: inout Int, _ known: inout core.Buffer<(core.Array<Int>, Int)>,
+    _ bytes: inout ottotext.TableWriter, _ w: inout ottotext.TableWriter) -> Result<(), Problem> {
+    w.half(sets.count)
+    for i in 0..<sets.count {
+        let set = sets[if backwards { sets.count - 1 - i } else { i }]
+        var found = -1
+        for k in known.span() { if k.0 == set { found = k.1; break } }
+        if found < 0 {
+            var one = writer()?
+            put_coverage(&one, set.span())
+            let made = finished(&one)?
+            found = place
+            known.append((set, place))
+            place += made.count()
+            bytes.bytes(made.span())
+        }
+        if found > 65535 { return .err(too_large_rules()) }
+        w.half(found)
+    }
+    return .ok(())
+}
+func set_of_one_kind(_ map: inout core.HashMap<Int, Int>, _ sizes: inout core.Buffer<Int>, _ glyphs: inout core.Buffer<Int>, _ set: core.Array<Int>) -> Int {
+    // The class that equals the set, a new class if all its glyphs are free, or -1.
+    var kind = 0
+    for i in 0..<set.count() {
+        let here = if let k = map.get(set[i]) { k.pointee } else { 0 }
+        if i > 0 && here != kind { return -1 }
+        kind = here
+    }
+    if kind > 0 { return if sizes[kind] == set.count() { kind } else { -1 } }
+    kind = sizes.count()
+    sizes.append(set.count())
+    for g in set.span() { _ = map.insert(g, kind); glyphs.append(g) }
+    return kind
+}
+struct ClassSection {
+    var map: core.HashMap<Int, Int>
+    var sizes: core.Buffer<Int>
+    var glyphs: core.Buffer<Int>
+    // Take in all sets, or say no. Sets that came before a refused one stay, which only costs space.
+    mutating func takes(_ sets: ReadSpan<core.Array<Int>>) -> Bool {
+        for s in sets { if set_of_one_kind(&self.map, &self.sizes, &self.glyphs, s) < 0 { return false } }
+        return true
+    }
+    func number(_ set: core.Array<Int>) -> Int { return if let k = self.map.get(set[0]) { k.pointee } else { 0 } }
+    func table() -> Result<core.Array<u8>, Problem> {
+        var list = core.buffer<(Int, Int)>(capacity: self.map.count())
+        for g in glyph_set(self.glyphs.span()).span() { if let k = self.map.get(g) { list.append((g, k.pointee)) } }
+        var w = writer()?
+        put_classes(&w, list.span())
+        return finished(&w)
+    }
+}
+func class_section() -> ClassSection {
+    var sizes = core.buffer<Int>(capacity: 16)
+    // Class 0 is every other glyph.
+    sizes.append(0)
+    return ClassSection(map: core.hash_map<Int, Int>(capacity: 64), sizes: consume sizes, glyphs: core.buffer<Int>(capacity: 64))
+}
+func total_glyphs(_ sets: ReadSpan<core.Array<Int>>) -> Int {
+    var n = 0
+    for s in sets { n += s.count() }
+    return n
+}
+
+// Neighboring rules share a table while their sets of glyphs are equal or apart. The first rule that fits still wins.
+func context_tables(_ rules: ReadSpan<ContextRule>) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: 4)
+    var at = 0
+    while at < rules.count {
+        var back = class_section()
+        var input = class_section()
+        var ahead = class_section()
+        var end = at
+        var size = 64
+        while end < rules.count {
+            let r = rules[end]
+            size += 16 + 2 * (r.back.count() + r.input.count() + r.ahead.count()) + 4 * r.actions.count()
+            let before = back.map.count() + 2 * input.map.count() + ahead.map.count()
+            if !input.takes(r.input.span()) || !back.takes(r.back.span()) || !ahead.takes(r.ahead.span()) { break }
+            size += 6 * (back.map.count() + 2 * input.map.count() + ahead.map.count() - before)
+            if end > at && size > max_rule_bytes { break }
+            end += 1
+        }
+        if end - at < 2 {
+            out.append(single_context(rules[at])?)
+            at += 1
+        } else {
+            out.append(class_context(rules[at..<end], back, input, ahead)?)
+            at = end
+        }
+    }
+    return .ok(core.freeze(consume out))
+}
+func put_actions(_ w: inout ottotext.TableWriter, _ r: ContextRule) {
+    w.half(r.actions.count())
+    for a in r.actions.span() { w.half(a.0); w.half(a.1) }
+}
+func single_context(_ r: ContextRule) -> Result<core.Array<u8>, Problem> {
+    var w = writer()?
+    var sets = writer()?
+    var known = core.buffer<(core.Array<Int>, Int)>(capacity: 8)
+    var place = 10 + 2 * (r.back.count() + r.input.count() + r.ahead.count()) + 4 * r.actions.count()
+    w.half(3)
+    put_offsets_of(r.back.span(), true, &place, &known, &sets, &w)?
+    put_offsets_of(r.input.span(), false, &place, &known, &sets, &w)?
+    put_offsets_of(r.ahead.span(), false, &place, &known, &sets, &w)?
+    put_actions(&w, r)
+    w.bytes(finished(&sets)?.span())
+    return finished(&w)
+}
+func class_context(_ rules: ReadSpan<ContextRule>, _ back: borrowing ClassSection, _ input: borrowing ClassSection, _ ahead: borrowing ClassSection) -> Result<core.Array<u8>, Problem> {
+    let kinds = input.sizes.count()
+    var groups = core.buffer<core.Buffer<Int>>(capacity: kinds)
+    for _ in 0..<kinds { groups.append(core.buffer<Int>(capacity: 2)) }
+    var firsts = core.buffer<Int>(capacity: 64)
+    for i in 0..<rules.count {
+        groups[input.number(rules[i].input[0])].append(i)
+        for g in rules[i].input[0].span() { firsts.append(g) }
+    }
+    var cover = writer()?
+    put_coverage(&cover, glyph_set(firsts.span()).span())
+    let parts = [finished(&cover)?, back.table()?, input.table()?, ahead.table()?]
+    var w = writer()?
+    w.half(2)
+    var place = 12 + 2 * kinds
+    for p in parts { if place > 65535 { return .err(too_large_rules()) }; w.half(place); place += p.count() }
+    w.half(kinds)
+    var sets = writer()?
+    for k in 0..<kinds {
+        let n = groups[k].count()
+        if n == 0 { w.half(0); continue }
+        if place + sets.count() > 65535 { return .err(too_large_rules()) }
+        w.half(place + sets.count())
+        sets.half(n)
+        var offset = 2 + 2 * n
+        for i in groups[k].span() {
+            let r = rules[i]
+            if offset > 65535 { return .err(too_large_rules()) }
+            sets.half(offset)
+            offset += 6 + 2 * (r.back.count() + r.input.count() + r.ahead.count()) + 4 * r.actions.count()
+        }
+        for i in groups[k].span() {
+            let r = rules[i]
+            sets.half(r.back.count())
+            for j in 0..<r.back.count() { sets.half(back.number(r.back[r.back.count() - 1 - j])) }
+            sets.half(r.input.count())
+            for j in 1..<core.max(1, r.input.count()) { sets.half(input.number(r.input[j])) }
+            sets.half(r.ahead.count())
+            for s in r.ahead.span() { sets.half(ahead.number(s)) }
+            put_actions(&sets, r)
+        }
+    }
+    for p in parts { w.bytes(p.span()) }
+    w.bytes(finished(&sets)?.span())
+    return finished(&w)
+}
+func reverse_tables(_ rules: ReadSpan<ContextRule>) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: rules.count)
+    for r in rules {
+        var w = writer()?
+        var sets = writer()?
+        var known = core.buffer<(core.Array<Int>, Int)>(capacity: 8)
+        var place = 10 + 2 * (r.back.count() + r.ahead.count() + r.swaps.count())
+        var cover = writer()?
+        put_coverage(&cover, r.input[0].span())
+        let first = finished(&cover)?
+        if place > 65535 { return .err(too_large_rules()) }
+        w.half(1)
+        w.half(place)
+        known.append((r.input[0], place))
+        place += first.count()
+        sets.bytes(first.span())
+        put_offsets_of(r.back.span(), true, &place, &known, &sets, &w)?
+        put_offsets_of(r.ahead.span(), false, &place, &known, &sets, &w)?
+        w.half(r.swaps.count())
+        for s in r.swaps.span() { w.half(s.1) }
+        w.bytes(finished(&sets)?.span())
+        out.append(finished(&w)?)
+    }
+    return .ok(core.freeze(consume out))
+}

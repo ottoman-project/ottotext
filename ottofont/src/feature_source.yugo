@@ -1,0 +1,150 @@
+import core
+import io
+import system
+import text
+
+enum TokenKind: core.Equatable {
+    case name
+    // A name after an at sign. The text leaves the sign out.
+    case group
+    case number
+    case cid
+    case string
+    case symbol
+    case end
+}
+struct Token {
+    let kind: TokenKind
+    let file: Int
+    let first: Int
+    let end: Int
+    let line: Int
+}
+struct FeatureFile {
+    let name: text.String
+    let source: text.String
+}
+public struct FeatureSource {
+    let files: core.Array<FeatureFile>
+    let tokens: core.Array<Token>
+    var fault: Problem?
+    // The word after each comment that starts with "# Automatic Code".
+    let automatic: core.Array<Int>
+    public let digest: u64
+}
+const max_feature_bytes: Int = 16 * 1024 * 1024
+const max_include_depth: Int = 16
+const max_feature_files: Int = 1000
+
+func is_digit(_ b: u8) -> Bool { return b >= 48 && b <= 57 }
+func is_letter(_ b: u8) -> Bool { return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+func includes_byte(_ list: StaticString, _ b: u8) -> Bool {
+    for c in core.string_bytes(list) { if c == b { return true } }
+    return false
+}
+func starts_name(_ b: u8) -> Bool { return is_letter(b) || includes_byte("_+*:.^~!\\", b) }
+func continues_name(_ b: u8) -> Bool { return is_letter(b) || is_digit(b) || includes_byte("_.+*:^~!/-", b) }
+
+func starts_like(_ b: ReadSpan<u8>, _ at: Int, _ start: StaticString) -> Bool {
+    let s = core.string_bytes(start)
+    return at + s.count <= b.count && core.bytes_equal(b[at..<(at + s.count)], s)
+}
+// The folder that holds a UFO. Included files are found from there.
+func parent_folder(_ path: text.View) -> text.String {
+    let b = text.bytes(path)
+    var end = b.count
+    while end > 1 && b[end - 1] == b'/' { end -= 1 }
+    while end > 0 && b[end - 1] != b'/' { end -= 1 }
+    if end == 0 { return named(".") }
+    guard case .ok(let front) = text.slice(path, range: text.ByteRange(start: 0, end: end)) else { return named(".") }
+    return own(front)
+}
+struct FeatureReader {
+    let folder: text.String
+    var files: core.Buffer<FeatureFile>
+    var tokens: core.Buffer<Token>
+    var automatic: core.Buffer<Int>
+    var hash: u64 = 0
+
+    mutating func read(_ name: text.String, _ source: text.String, _ depth: Int) -> Result<(), Problem> uses system.Files {
+        let file = self.files.count()
+        self.files.append(FeatureFile(name: name, source: source))
+        let b = text.bytes(source.view())
+        self.hash = (self.hash &* 31) ^ digest(b)
+        if file >= max_feature_files || depth > max_include_depth { return .err(Problem(kind: .limit, detail: "Too many files include each other", file: .some(name))) }
+        var line = 1
+        var at = 0
+        while at < b.count {
+            let c = b[at]
+            if c == 10 { line += 1; at += 1; continue }
+            if c == 13 { if at + 1 >= b.count || b[at + 1] != 10 { line += 1 }; at += 1; continue }
+            if c == 32 || c == 9 { at += 1; continue }
+            if c == b'#' && starts_like(b, at, "# Automatic Code") { self.automatic.append(self.tokens.count()) }
+            if c == b'#' { while at < b.count && b[at] != 10 && b[at] != 13 { at += 1 }; continue }
+            let first = at
+            let start_line = line
+            var kind = TokenKind.symbol
+            var from = first
+            if c == b'\\' && at + 1 < b.count && is_digit(b[at + 1]) {
+                kind = .cid
+                from += 1
+                at += 1
+                while at < b.count && is_digit(b[at]) { at += 1 }
+            } else if c == b'@' {
+                kind = .group
+                from += 1
+                at += 1
+                while at < b.count && continues_name(b[at]) { at += 1 }
+            } else if starts_name(c) {
+                kind = .name
+                // A backslash keeps a glyph name from being read as a keyword.
+                if c == b'\\' { from += 1 }
+                at += 1
+                while at < b.count && continues_name(b[at]) { at += 1 }
+            } else if is_digit(c) || (c == b'-' && at + 1 < b.count && is_digit(b[at + 1])) {
+                kind = .number
+                at += 1
+                while at < b.count && (is_digit(b[at]) || is_letter(b[at]) || b[at] == b'.') { at += 1 }
+            } else if c == b'"' {
+                kind = .string
+                from += 1
+                at += 1
+                while at < b.count && b[at] != b'"' { if b[at] == 10 { line += 1 }; at += 1 }
+                if at >= b.count { return .err(Problem(kind: .malformed, detail: "This text has no closing quote", file: .some(name), line: start_line)) }
+                self.tokens.append(Token(kind: kind, file: file, first: from, end: at, line: start_line))
+                at += 1
+                continue
+            } else { at += 1 }
+            if kind == .name && c != b'\\' && core.bytes_equal(b[from..<at], core.string_bytes("include")) {
+                while at < b.count && (b[at] == 32 || b[at] == 9) { at += 1 }
+                if at >= b.count || b[at] != b'(' { return .err(Problem(kind: .malformed, detail: "An include needs a file name in parentheses", file: .some(name), line: line)) }
+                var end = at + 1
+                while end < b.count && b[end] != b')' && b[end] != 10 { end += 1 }
+                if end >= b.count || b[end] != b')' { return .err(Problem(kind: .malformed, detail: "An include needs a file name in parentheses", file: .some(name), line: line)) }
+                guard case .ok(let place) = text.slice(source.view(), range: text.ByteRange(start: at + 1, end: end)) else { return .err(Problem(kind: .malformed, detail: "This file name is not valid", file: .some(name), line: line)) }
+                at = end + 1
+                // The semicolon after an include is not a statement of its own.
+                while at < b.count && (b[at] == 32 || b[at] == 9) { at += 1 }
+                if at < b.count && b[at] == b';' { at += 1 }
+                let trimmed = text.bytes(place)
+                let path = if trimmed.count > 0 && trimmed[0] == b'/' { own(place) } else { joined(self.folder.view(), place) }
+                guard case .ok(let inner) = io.read_text_file(path.view(), max_bytes: max_feature_bytes, allocator: core.system_allocator()) else {
+                    return .err(Problem(kind: .missing, detail: "The included file could not be read", file: .some(name), line: line, item: .some(own(place))))
+                }
+                self.read(own(place), own(inner.view()), depth + 1)?
+                continue
+            }
+            self.tokens.append(Token(kind: kind, file: file, first: from, end: at, line: start_line))
+        }
+        return .ok(())
+    }
+}
+public func read_features(_ source: text.String, folder: text.String) -> FeatureSource uses system.Files {
+    var r = FeatureReader(folder: folder, files: core.buffer<FeatureFile>(capacity: 1), tokens: core.buffer<Token>(capacity: 256), automatic: core.buffer<Int>(capacity: 0))
+    var fault: Problem? = .none
+    if case .err(let e) = r.read(named("features.fea"), source, 0) { fault = .some(e) }
+    let last = if r.tokens.count() > 0 { r.tokens[r.tokens.count() - 1].line } else { 1 }
+    r.tokens.append(Token(kind: .end, file: 0, first: 0, end: 0, line: last))
+    let FeatureReader(folder: _, files: files, tokens: tokens, automatic: automatic, hash: hash) = consume r
+    return FeatureSource(files: core.freeze(consume files), tokens: core.freeze(consume tokens), fault: fault, automatic: core.freeze(consume automatic), digest: hash)
+}

@@ -1,0 +1,684 @@
+import core
+import ottotext
+import text
+
+// Match feaLib's grouping because the first subtable covering a glyph can hide later rules.
+
+struct Move {
+    let values: core.Array<Int>
+    // False for <NULL>.
+    let given: Bool
+    // The values that a pair writes out, as bits. A second glyph with any of them is done, so the next pair starts after it.
+    let mask: Int
+}
+struct GlyphPair {
+    let lookup: Int
+    let first: Int
+    let second: Int
+    let values: Int
+}
+struct ClassPair {
+    let lookup: Int
+    let section: Int
+    let first: core.Array<Int>
+    let second: core.Array<Int>
+    let values: Int
+}
+struct FileJoin {
+    let lookup: Int
+    let join: Join
+}
+struct FileMark {
+    let kind: Int
+    let glyph: Int
+    let x: Int
+    let y: Int
+}
+struct Carrier {
+    let lookup: Int
+    let section: Int
+    let glyph: Int
+    // Counted from 1 for the letters of a ligature, or else 0.
+    let part: Int
+    let parts: Int
+    let kind: Int
+    let spot: (Int, Int)?
+    let token: Int
+}
+struct NamedSpot {
+    let name: text.String
+    let x: Int
+    let y: Int
+}
+struct NamedMove {
+    let name: text.String
+    let move: Move
+}
+// The file's part of GPOS. Lookups with rules in context stay empty until their final numbers are known.
+struct FilePositions {
+    let lookups: core.Array<LookupTable>
+    let contexts: core.Array<ContextRule>
+    let uses: core.Array<FeatureUse>
+    let automatic: core.Array<(Int, Int)>
+}
+func moves_glyphs(_ k: RuleKind) -> Bool {
+    return k == .single || k == .pair || k == .joins || k == .to_letter || k == .to_ligature || k == .to_mark || k == .move_context
+}
+func value_mask(_ v: core.Array<Int>) -> Int {
+    var out = 0
+    for i in 0..<v.count() { if v[i] != 0 { out |= 1 << i } }
+    return out
+}
+func value_size(_ mask: Int) -> Int {
+    var n = 0
+    for i in 0..<4 { if mask & (1 << i) != 0 { n += 2 } }
+    return n
+}
+func put_values(_ w: inout ottotext.TableWriter, _ v: core.Array<Int>, _ mask: Int) {
+    for i in 0..<4 { if mask & (1 << i) != 0 { w.half(v[i]) } }
+}
+func zeros() -> core.Buffer<Int> {
+    var out = core.buffer<Int>(capacity: 4)
+    for _ in 0..<4 { out.append(0) }
+    return consume out
+}
+func no_move() -> Move { return Move(values: core.freeze(zeros()), given: false, mask: 0) }
+
+extension FeatureCompiler {
+    mutating func integer() -> Result<Int, Problem> {
+        if self.kind() == .number {
+            if let n = core.parse_float64(text.bytes(self.word().view())), n == core.floor(n) && n >= -32768.0 && n <= 32767.0 { self.step(); return .ok(Int(n)) }
+        }
+        return .err(self.fault_here("A whole number between -32768 and 32767 was expected here"))
+    }
+    mutating func keyword(_ word: StaticString, _ detail: StaticString) -> Result<(), Problem> {
+        if !self.is_word(word) { return .err(self.fault_here(detail)) }
+        self.step()
+        return .ok(())
+    }
+    // Shifts for certain sizes in pixels. They are read, but not used.
+    mutating func device() -> Result<(), Problem> {
+        self.expect("<", "A device table was expected here")?
+        self.keyword("device", "A device table was expected here")?
+        if self.is_word("NULL") { self.step() } else {
+            while true {
+                _ = self.integer()?
+                _ = self.integer()?
+                if !self.is_symbol(",") { break }
+                self.step()
+            }
+        }
+        return self.expect(">", "A closing > was expected here")
+    }
+    func starts_value() -> Bool { return self.kind() == .number || self.is_symbol("<") }
+    mutating func move_value() -> Result<Move, Problem> {
+        var v = zeros()
+        if self.kind() == .number { v[if self.vertical { 3 } else { 2 }] = self.integer()?; return .ok(self.move_of(core.freeze(consume v))) }
+        self.expect("<", "A value was expected here")?
+        if self.is_word("NULL") { self.step(); self.expect(">", "A closing > was expected here")?; return .ok(no_move()) }
+        if self.kind() == .name {
+            let token = self.at
+            let name = self.name("A name was expected here")?
+            var i = self.value_names.count() - 1
+            while i >= 0 && self.value_names[i].name != name { i -= 1 }
+            if i < 0 { return .err(self.fault("There is no value with this name", token, .some(name))) }
+            self.expect(">", "A closing > was expected here")?
+            return .ok(if self.value_names[i].move.given { self.move_of(self.value_names[i].move.values) } else { no_move() })
+        }
+        for i in 0..<4 { v[i] = self.integer()? }
+        if self.is_symbol("<") { for _ in 0..<4 { self.device()? } }
+        self.expect(">", "A closing > was expected here")?
+        return .ok(self.move_of(core.freeze(consume v)))
+    }
+    func move_of(_ v: core.Array<Int>) -> Move {
+        let mask = value_mask(v)
+        return Move(values: v, given: true, mask: if mask != 0 { mask } else if self.vertical { 8 } else { 4 })
+    }
+    mutating func anchor_spot() -> Result<(Int, Int)?, Problem> {
+        self.expect("<", "An anchor was expected here")?
+        self.keyword("anchor", "An anchor was expected here")?
+        var out: (Int, Int)? = .none
+        if self.is_word("NULL") { self.step() } else if self.kind() == .name {
+            let token = self.at
+            let name = self.name("A name was expected here")?
+            var i = self.spot_names.count() - 1
+            while i >= 0 && self.spot_names[i].name != name { i -= 1 }
+            if i < 0 { return .err(self.fault("There is no anchor with this name", token, .some(name))) }
+            out = .some((self.spot_names[i].x, self.spot_names[i].y))
+        } else {
+            let x = self.integer()?
+            let y = self.integer()?
+            self.contour_point()?
+            if self.is_symbol("<") { self.device()?; self.device()? }
+            out = .some((x, y))
+        }
+        self.expect(">", "A closing > was expected here")?
+        return .ok(out)
+    }
+    // The point that an anchor follows when a font has hints, which exported fonts do not.
+    mutating func contour_point() -> Result<(), Problem> {
+        if self.is_word("contourpoint") { self.step(); _ = self.integer()? }
+        return .ok(())
+    }
+    mutating func anchor_definition() -> Result<(), Problem> {
+        self.step()
+        let x = self.integer()?
+        let y = self.integer()?
+        self.contour_point()?
+        let name = self.name("A name was expected here")?
+        self.spot_names.append(NamedSpot(name: name, x: x, y: y))
+        return self.end_statement()
+    }
+    mutating func value_definition() -> Result<(), Problem> {
+        self.step()
+        let move = self.move_value()?
+        let name = self.name("A name was expected here")?
+        self.value_names.append(NamedMove(name: name, move: move))
+        return self.end_statement()
+    }
+    // A mark class also works as a glyph class.
+    mutating func mark_statement() -> Result<(), Problem> {
+        self.step()
+        let token = self.at
+        let list = self.glyphs(true)?
+        if list.count() == 0 { return .err(self.fault("This rule has an empty glyph class", token)) }
+        guard let spot = self.anchor_spot()? else { return .err(self.fault("A mark needs an anchor", token)) }
+        if self.kind() != .group { return .err(self.fault_here("The name of a mark class was expected here")) }
+        let name = self.word()
+        self.step()
+        self.end_statement()?
+        var kind = 0
+        while kind < self.mark_names.count() && self.mark_names[kind] != name { kind += 1 }
+        if kind == self.mark_names.count() { self.mark_names.append(name) }
+        for g in list.span() {
+            let key = kind * 65536 + g
+            if core.is_some(self.marked.get(key)) { return .err(self.fault("A glyph is in this mark class twice", token, .some(name))) }
+            _ = self.marked.insert(key, 1)
+            self.file_marks.append(FileMark(kind: kind, glyph: g, x: spot.0, y: spot.1))
+            if !self.explicit_classes { self.glyph_classes[g] = mark_class }
+        }
+        let c = self.class_named(name)
+        if c < 0 { self.classes.append(NamedClass(name: name, glyphs: list)); return .ok(()) }
+        var all = core.copy_to_buffer(self.classes[c].glyphs)
+        for g in list.span() { all.append(g) }
+        self.classes[c].glyphs = core.freeze(consume all)
+        return .ok(())
+    }
+    mutating func break_statement() -> Result<(), Problem> {
+        self.step()
+        self.section += 1
+        for i in 0..<self.helpers.count() { if self.helpers[i].0 == self.current { self.helpers[i] = (-1, self.helpers[i].1) } }
+        return self.end_statement()
+    }
+    func varies() -> Bool {
+        var i = self.at
+        while i < self.source.tokens.count() {
+            let t = self.source.tokens[i]
+            if t.kind == .end { return false }
+            if t.kind == .symbol { if self.matches(i, "(") { return true }; if self.matches(i, ";") { return false } }
+            i += 1
+        }
+        return false
+    }
+    mutating func position_statement() -> Result<(), Problem> {
+        if self.varies() { if self.block < 0 { self.current = -1 }; return self.leave_out() }
+        let token = self.at
+        let listed = self.is_word("enum") || self.is_word("enumerate")
+        if listed {
+            self.step()
+            if !self.is_word("pos") && !self.is_word("position") { return .err(self.fault_here("A pair to position was expected here")) }
+        }
+        self.step()
+        let special = self.is_word("cursive") || self.is_word("base") || self.is_word("ligature") || self.is_word("mark")
+        if special && listed { return .err(self.fault("Only pairs can be listed with enum", token)) }
+        if self.is_word("cursive") { return self.join_statement(token) }
+        if special { return self.carrier_statement(token) }
+        self.idle_actions = false
+        let p = self.pattern(moves: true)?
+        self.end_statement()?
+        var any = false
+        for v in p.values.span() { if let m = v, m.given { any = true } }
+        if p.actions.count() > 0 || self.idle_actions {
+            if any { return .err(self.fault("A rule can name lookups or values, not both", token)) }
+            let l = self.lookup(.move_context, false, false, token)?
+            return self.add_context(l, p, p.input, p.actions, token)
+        }
+        if p.marked {
+            if listed { return .err(self.fault("Only pairs can be listed with enum", token)) }
+            return self.move_in_context(p, token)
+        }
+        if p.input.count() == 2 { return self.add_pairs(p, listed, token) }
+        if listed { return .err(self.fault("Only pairs can be listed with enum", token)) }
+        if p.input.count() > 2 { return .err(self.fault("Mark the glyphs that move with '", token)) }
+        guard let move = p.values[0] else { return .err(self.fault("This rule needs a value", token)) }
+        let l = self.lookup(.single, false, false, token)?
+        for g in p.input[0].span() { self.add_rule(l, one(g), move.values, token)? }
+        return .ok(())
+    }
+    mutating func add_pairs(_ p: Pattern, _ listed: Bool, _ token: Int) -> Result<(), Problem> {
+        if core.is_none(p.values[0]) && core.is_none(p.values[1]) { return .err(self.fault("This rule needs a value", token)) }
+        // A single value belongs to the first glyph, also when it stands at the end.
+        let turned = core.is_none(p.values[0])
+        let first = p.values[if turned { 1 } else { 0 }] ?? no_move()
+        let second = if turned { no_move() } else { p.values[1] ?? no_move() }
+        let l = self.lookup(.pair, false, false, token)?
+        self.pair_values.append((first, second))
+        let values = self.pair_values.count() - 1
+        if !listed && !p.names {
+            self.class_pairs.append(ClassPair(lookup: l, section: self.section, first: glyph_set(p.input[0].span()), second: glyph_set(p.input[1].span()), values: values))
+            return .ok(())
+        }
+        if self.glyph_pairs.count() + p.input[0].count() * p.input[1].count() > max_glyph_rules { return .err(self.fault("The font has too many layout rules", token)) }
+        for a in p.input[0].span() { for b in p.input[1].span() { self.glyph_pairs.append(GlyphPair(lookup: l, first: a, second: b, values: values)) } }
+        return .ok(())
+    }
+    mutating func move_in_context(_ p: Pattern, _ token: Int) -> Result<(), Problem> {
+        let misplaced = "Values follow marked glyphs, or the last glyph if only one is marked"
+        let from = p.back.count()
+        let n = p.input.count()
+        var inside = 0
+        var outside = 0
+        for i in 0..<p.values.count() { if let m = p.values[i], m.given { if i >= from && i < from + n { inside += 1 } else { outside += 1 } } }
+        var moves = core.buffer<Move?>(capacity: n)
+        if outside > 0 {
+            let last = p.values[p.values.count() - 1]
+            guard let m = last, m.given && outside == 1 && inside == 0 && n == 1 && p.ahead.count() > 0 else { return .err(self.fault(misplaced, token)) }
+            moves.append(last)
+        } else { for i in 0..<n { moves.append(p.values[from + i]) } }
+        let l = self.lookup(.move_context, false, false, token)?
+        var actions = core.buffer<(Int, Int)>(capacity: n)
+        for i in 0..<n {
+            guard let m = moves[i], m.given else { continue }
+            var list = core.buffer<(core.Array<Int>, core.Array<Int>)>(capacity: p.input[i].count())
+            for g in p.input[i].span() { list.append((one(g), m.values)) }
+            actions.append((i, self.helper(l, .single, false, false, list.span(), token)?))
+        }
+        return self.add_context(l, p, p.input, core.freeze(consume actions), token)
+    }
+    mutating func join_statement(_ token: Int) -> Result<(), Problem> {
+        self.step()
+        let list = self.glyphs(true)?
+        if list.count() == 0 { return .err(self.fault("This rule has an empty glyph class", token)) }
+        let entry = self.anchor_spot()?
+        let exit = self.anchor_spot()?
+        self.end_statement()?
+        let l = self.lookup(.joins, false, false, token)?
+        for g in list.span() { self.file_joins.append(FileJoin(lookup: l, join: Join(glyph: g, entry: entry, exit: exit))) }
+        return .ok(())
+    }
+    mutating func carrier_statement(_ token: Int) -> Result<(), Problem> {
+        let ligature = self.is_word("ligature")
+        let kind: RuleKind = if ligature { .to_ligature } else if self.is_word("mark") { .to_mark } else { .to_letter }
+        self.step()
+        let list = self.glyphs(true)?
+        if list.count() == 0 { return .err(self.fault("This rule has an empty glyph class", token)) }
+        var found = core.buffer<(Int, Int, (Int, Int)?)>(capacity: 4)
+        var part = 1
+        while true {
+            while self.is_symbol("<") {
+                let spot = self.anchor_spot()?
+                if core.is_none(spot) && !self.is_word("mark") { continue }
+                self.keyword("mark", "The word \"mark\" and a mark class were expected here")?
+                if self.kind() != .group { return .err(self.fault_here("The name of a mark class was expected here")) }
+                let name = self.word()
+                var k = 0
+                while k < self.mark_names.count() && self.mark_names[k] != name { k += 1 }
+                if k == self.mark_names.count() { return .err(self.fault("There is no mark class with this name", self.at, .some(name))) }
+                self.step()
+                found.append((part, k, spot))
+            }
+            if !ligature || !self.is_word("ligComponent") { break }
+            self.step()
+            part += 1
+        }
+        self.end_statement()?
+        if found.count() == 0 { return .err(self.fault("This rule needs an anchor and a mark class", token)) }
+        let l = self.lookup(kind, false, false, token)?
+        for g in list.span() {
+            if !self.explicit_classes && self.glyph_classes[g] == 0 && kind != .to_mark { self.glyph_classes[g] = if ligature { 2 } else { 1 } }
+            for f in found.span() {
+                if self.carriers.count() >= max_glyph_rules { return .err(self.fault("The font has too many layout rules", token)) }
+                self.carriers.append(Carrier(lookup: l, section: self.section, glyph: g, part: if ligature { f.0 } else { 0 }, parts: part, kind: f.1, spot: f.2, token: token))
+            }
+        }
+        return .ok(())
+    }
+
+    func single_tables(_ rules: ReadSpan<Int>) -> Result<core.Array<core.Array<u8>>, Problem> {
+        var out = core.buffer<core.Array<u8>>(capacity: 1)
+        var mask = 0
+        for r in rules { mask |= value_mask(self.rules[r].to) }
+        let most = core.min(16000, 60000 / (2 + value_size(mask)))
+        var at = 0
+        while at < rules.count {
+            let end = core.min(rules.count, at + most)
+            var glyphs = core.buffer<Int>(capacity: end - at)
+            var same = true
+            for r in rules[at..<end] { glyphs.append(self.rules[r].from[0]); if self.rules[r].to != self.rules[rules[at]].to { same = false } }
+            var w = writer()?
+            w.half(if same { 1 } else { 2 })
+            w.half(if same { 6 + value_size(mask) } else { 8 + value_size(mask) * (end - at) })
+            w.half(mask)
+            if same { put_values(&w, self.rules[rules[at]].to, mask) } else {
+                w.half(end - at)
+                for r in rules[at..<end] { put_values(&w, self.rules[r].to, mask) }
+            }
+            put_coverage(&w, glyphs.span())
+            out.append(finished(&w)?)
+            at = end
+        }
+        return .ok(core.freeze(consume out))
+    }
+    // Pairs of single glyphs come first. All of a table's values have the same form, so each form has its own tables.
+    func pair_tables_of(_ singles: ReadSpan<GlyphPair>, _ groups: ReadSpan<ClassPair>) -> Result<core.Array<core.Array<u8>>, Problem> {
+        var out = core.buffer<core.Array<u8>>(capacity: 2)
+        var forms = core.buffer<core.Buffer<Int>>(capacity: 256)
+        for _ in 0..<256 { forms.append(core.buffer<Int>(capacity: 0)) }
+        for i in 0..<singles.count {
+            // The first of several rules for one pair counts.
+            if i > 0 && singles[i].first == singles[i - 1].first && singles[i].second == singles[i - 1].second { continue }
+            let v = self.pair_values[singles[i].values]
+            forms[v.0.mask * 16 + v.1.mask].append(i)
+        }
+        for f in 0..<256 {
+            let size = 2 + value_size(f >> 4) + value_size(f & 15)
+            var at = 0
+            while at < forms[f].count() {
+                var starts = core.buffer<Int>(capacity: 64)
+                var end = at
+                while end < forms[f].count() {
+                    if 14 + 4 * (starts.count() + 1) + 2 * starts.count() + size * (end - at) > 65535 { break }
+                    starts.append(end)
+                    let glyph = singles[forms[f][end]].first
+                    while end < forms[f].count() && singles[forms[f][end]].first == glyph { end += 1 }
+                }
+                let n = starts.count()
+                var w = writer()?
+                for v in [1, 10 + 2 * n, f >> 4, f & 15, n] { w.half(v) }
+                for i in 0..<n { w.half(14 + 4 * n + 2 * i + size * (starts[i] - at)) }
+                w.half(1)
+                w.half(n)
+                for s in starts.span() { w.half(singles[forms[f][s]].first) }
+                for i in 0..<n {
+                    let last = if i + 1 < n { starts[i + 1] } else { end }
+                    w.half(last - starts[i])
+                    for k in starts[i]..<last {
+                        let pair = singles[forms[f][k]]
+                        w.half(pair.second)
+                        put_values(&w, self.pair_values[pair.values].0.values, f >> 4)
+                        put_values(&w, self.pair_values[pair.values].1.values, f & 15)
+                    }
+                }
+                out.append(finished(&w)?)
+                at = end
+            }
+        }
+        // Neighboring rules share a table while their classes are equal or apart.
+        var at = 0
+        while at < groups.count {
+            var rows = class_section()
+            var columns = class_section()
+            var end = at
+            while end < groups.count && groups[end].section == groups[at].section {
+                if !rows.takes(core.read_span([groups[end].first])) || !columns.takes(core.read_span([groups[end].second])) { break }
+                end += 1
+            }
+            self.class_pair_tables(groups[at..<end], rows, columns, &out)?
+            at = end
+        }
+        return .ok(core.freeze(consume out))
+    }
+    func class_pair_tables(_ rules: ReadSpan<ClassPair>, _ rows: borrowing ClassSection, _ columns: borrowing ClassSection, _ out: inout core.Buffer<core.Array<u8>>) -> Result<(), Problem> {
+        let wide = columns.sizes.count()
+        // The last of several rules for the same two classes counts.
+        var cells = core.hash_map<Int, Int>(capacity: rules.count + 16)
+        var members = core.buffer<core.Array<Int>>(capacity: rows.sizes.count())
+        for _ in 0..<rows.sizes.count() { members.append(empty_array<Int>()) }
+        for r in rules {
+            let row = rows.number(r.first)
+            members[row] = r.first
+            _ = cells.insert(row * 65536 + columns.number(r.second), r.values)
+        }
+        var first = 0
+        var second = 0
+        for r in rules {
+            guard let last = cells.get(rows.number(r.first) * 65536 + columns.number(r.second)) else { continue }
+            first |= self.pair_values[last.pointee].0.mask
+            second |= self.pair_values[last.pointee].1.mask
+        }
+        let row_size = wide * (value_size(first) + value_size(second))
+        let other = columns.table()?
+        let empty = no_move()
+        var at = 1
+        while at < members.count() {
+            var end = at
+            var size = 32 + other.count()
+            while end < members.count() && (end == at || size + row_size + 8 * members[end].count() <= 65535) { size += row_size + 8 * members[end].count(); end += 1 }
+            var own = core.buffer<(Int, Int)>(capacity: 64)
+            for r in at..<end { for g in members[r].span() { own.append((g, r - at)) } }
+            var by_glyph = { [] (a: borrowing (Int, Int), b: borrowing (Int, Int)) -> Bool in return a.0 < b.0 }
+            core.sort(own.mutable_span(), &by_glyph)
+            var w = writer()?
+            for v in [2, 0, first, second, 0, 0, end - at, wide] { w.half(v) }
+            for r in at..<end {
+                for c in 0..<wide {
+                    if let v = cells.get(r * 65536 + c) {
+                        put_values(&w, self.pair_values[v.pointee].0.values, first)
+                        put_values(&w, self.pair_values[v.pointee].1.values, second)
+                    } else { put_values(&w, empty.values, first); put_values(&w, empty.values, second) }
+                }
+            }
+            var glyphs = core.buffer<Int>(capacity: own.count())
+            for o in own.span() { glyphs.append(o.0) }
+            for place in [2, 8, 10] {
+                if w.count() > 65535 { return .err(too_large_rules()) }
+                w.set_half(place, w.count())
+                if place == 2 { put_coverage(&w, glyphs.span()) } else if place == 8 { put_classes(&w, own.span()) } else { w.bytes(other.span()) }
+            }
+            out.append(finished(&w)?)
+            at = end
+        }
+        return .ok(())
+    }
+    func join_tables_of(_ list: ReadSpan<FileJoin>) -> Result<core.Array<core.Array<u8>>, Problem> {
+        var last = core.hash_map<Int, Int>(capacity: list.count + 16)
+        var glyphs = core.buffer<Int>(capacity: list.count)
+        for i in 0..<list.count { _ = last.insert(list[i].join.glyph, i); glyphs.append(list[i].join.glyph) }
+        var joins = core.buffer<Join>(capacity: list.count)
+        for g in glyph_set(glyphs.span()).span() {
+            guard let i = last.get(g) else { continue }
+            let j = list[i.pointee].join
+            if core.is_some(j.entry) || core.is_some(j.exit) { joins.append(j) }
+        }
+        return if joins.count() == 0 { .ok(empty_array<core.Array<u8>>()) } else { cursive_tables(joins.span()) }
+    }
+    // One table for each mark class. A mark is in only one of them, so their order does not matter.
+    func mark_tables_of(_ list: ReadSpan<Carrier>, _ ligature: Bool) -> Result<core.Array<core.Array<u8>>, Problem> {
+        var out = core.buffer<core.Array<u8>>(capacity: 2)
+        var at = 0
+        while at < list.count {
+            var end = at
+            while end < list.count && list[end].section == list[at].section { end += 1 }
+            var used = core.buffer<Int>(capacity: 4)
+            for c in list[at..<end] { if !includes(used.span(), c.kind) { used.append(c.kind) } }
+            // The last statement for a ligature replaces earlier ones. For other glyphs, it does so class by class.
+            var last = core.hash_map<Int, Int>(capacity: end - at + 16)
+            for c in list[at..<end] { _ = last.insert(if ligature { c.glyph } else { c.kind * 65536 + c.glyph }, c.token) }
+            var owner = core.hash_map<Int, Int>(capacity: 64)
+            for kind in used.span() {
+                var marks = core.buffer<NamedAnchor>(capacity: 16)
+                for m in self.file_marks.span() {
+                    if m.kind != kind { continue }
+                    if core.is_some(owner.get(m.glyph)) { return .err(self.fault("A mark is in two mark classes of one lookup", list[at].token, .some(self.mark_names[kind]))) }
+                    _ = owner.insert(m.glyph, 1)
+                    marks.append(NamedAnchor(glyph: m.glyph, kind: kind, mark: true, part: 0, parts: 0, x: m.x, y: m.y))
+                }
+                var keys = core.hash_map<Int, Int>(capacity: end - at + 16)
+                var order = core.buffer<Int>(capacity: end - at)
+                for i in at..<end {
+                    let c = list[i]
+                    if c.kind != kind { continue }
+                    guard let newest = last.get(if ligature { c.glyph } else { c.kind * 65536 + c.glyph }), newest.pointee == c.token else { continue }
+                    let key = c.glyph * 65536 + c.part
+                    _ = keys.insert(key, i)
+                    order.append(key)
+                }
+                var carriers = core.buffer<NamedAnchor>(capacity: order.count())
+                for key in glyph_set(order.span()).span() {
+                    guard let i = keys.get(key), let spot = list[i.pointee].spot else { continue }
+                    let c = list[i.pointee]
+                    carriers.append(NamedAnchor(glyph: c.glyph, kind: kind, mark: false, part: c.part, parts: c.parts, x: spot.0, y: spot.1))
+                }
+                var by_glyph = { [] (a: borrowing NamedAnchor, b: borrowing NamedAnchor) -> Bool in return a.glyph < b.glyph }
+                core.sort(marks.mutable_span(), &by_glyph)
+                if carriers.count() > 0 { for t in mark_tables(marks.span(), carriers.span(), ligature)?.span() { out.append(t) } }
+            }
+            at = end
+        }
+        return .ok(core.freeze(consume out))
+    }
+}
+
+struct MadeFeature {
+    let tag: Int
+    let from_left: core.Array<Int>
+    let from_right: core.Array<Int>
+}
+struct PlacedPositions {
+    let lookups: core.Array<LookupTable>
+    let uses: core.Array<FeatureUse>
+    let replaced: core.Array<Int>
+}
+func sorted_union(_ a: core.Array<Int>, _ b: core.Array<Int>) -> core.Array<Int> {
+    var all = core.copy_to_buffer(a)
+    for x in b.span() { all.append(x) }
+    return glyph_set(all.span())
+}
+func add_use(_ uses: inout core.Buffer<FeatureUse>, _ script: Int, _ language: Int, _ tag: Int, _ lookups: core.Array<Int>, _ required: Bool) {
+    if lookups.count() == 0 { return }
+    for i in 0..<uses.count() {
+        let u = uses[i]
+        if u.script != script || u.language != language || u.tag != tag { continue }
+        uses[i] = FeatureUse(script: script, language: language, tag: tag, lookups: sorted_union(u.lookups, lookups), required: u.required || required)
+        return
+    }
+    uses.append(FeatureUse(script: script, language: language, tag: tag, lookups: lookups, required: required))
+}
+func place_positions(_ made: ReadSpan<LookupTable>, _ features: ReadSpan<MadeFeature>, _ rights: ReadSpan<Int>, _ kept: inout PreparedFeatures?) -> Result<PlacedPositions, Problem> {
+    var file = FilePositions(lookups: empty_array<LookupTable>(), contexts: empty_array<ContextRule>(), uses: empty_array<FeatureUse>(), automatic: empty_array<(Int, Int)>())
+    if let k = kept { file = k.made.positions }
+    let n = file.lookups.count()
+    var places = core.buffer<Int>(capacity: features.count)
+    var replaced = core.buffer<Int>(capacity: 0)
+    var some = false
+    for f in features {
+        var place = 0
+        if f.from_left.count() + f.from_right.count() == 0 { places.append(-1); continue }
+        var marked = false
+        for a in file.automatic.span() { if a.0 == f.tag && !marked { place = a.1; marked = true } }
+        if !marked {
+            // Kerning adds to the space that joins set, and a mark that can sit on another mark or a letter goes by the last rule.
+            // The rest comes first, so that rules in the file can move marks once they are attached.
+            let after = if f.tag == ottotext.font_tag("kern") { ottotext.font_tag("curs") } else if f.tag == ottotext.font_tag("mkmk") { ottotext.font_tag("mark") } else { 0 }
+            var own = false
+            for u in file.uses.span() {
+                if u.tag == f.tag { own = true }
+                if u.tag == after { for l in u.lookups.span() { place = core.max(place, l + 1) } }
+            }
+            if own { replaced.append(f.tag); places.append(-1); continue }
+        }
+        places.append(place)
+        some = true
+    }
+    var file_map = core.buffer<Int>(capacity: n)
+    var made_map = core.buffer<Int>(capacity: made.count)
+    for _ in 0..<made.count { made_map.append(-1) }
+    var order = core.buffer<(Bool, Int)>(capacity: n + made.count)
+    for p in 0..<(n + 1) {
+        for i in 0..<features.count {
+            if places[i] != p { continue }
+            for l in sorted_union(features[i].from_left, features[i].from_right).span() { made_map[l] = order.count(); order.append((false, l)) }
+        }
+        if p < n { file_map.append(order.count()); order.append((true, p)) }
+    }
+    let map = core.freeze(consume file_map)
+    var ready = empty_array<LookupTable>()
+    if let k = kept, k.map == map { ready = k.placed } else if n > 0 {
+        ready = place_contexts(file, map)?
+        if let k = kept { kept = .some(PreparedFeatures(digest: k.digest, names: k.names, made: k.made, map: map, placed: ready)) }
+    }
+    var lookups = core.buffer<LookupTable>(capacity: order.count())
+    for o in order.span() { lookups.append(if o.0 { ready[o.1] } else { made[o.1] }) }
+
+    var uses = core.buffer<FeatureUse>(capacity: file.uses.count() + 16)
+    for u in file.uses.span() { add_use(&uses, u.script, u.language, u.tag, mapped(u.lookups, map.span()), u.required) }
+    if some {
+        let default_script = ottotext.font_tag("DFLT")
+        let usual = ottotext.font_tag("dflt")
+        // A script with an entry of its own does not see the default one, so each lists everything.
+        var systems = core.buffer<(Int, Int)>(capacity: 8)
+        systems.append((default_script, usual))
+        for tag in rights {
+            systems.append((tag, usual))
+            var known = false
+            for u in file.uses.span() { if u.script == tag { known = true } }
+            if known { continue }
+            for u in file.uses.span() { if u.script == default_script { add_use(&uses, tag, u.language, u.tag, mapped(u.lookups, map.span()), u.required); add_system(&systems, tag, u.language) } }
+        }
+        for u in file.uses.span() { add_system(&systems, u.script, usual); add_system(&systems, u.script, u.language) }
+        for s in systems.span() {
+            for i in 0..<features.count {
+                if places[i] < 0 { continue }
+                add_use(&uses, s.0, s.1, features[i].tag, mapped(if includes(rights, s.0) { features[i].from_right } else { features[i].from_left }, made_map.span()), false)
+            }
+        }
+    }
+    return .ok(PlacedPositions(lookups: core.freeze(consume lookups), uses: core.freeze(consume uses), replaced: core.freeze(consume replaced)))
+}
+func add_system(_ list: inout core.Buffer<(Int, Int)>, _ script: Int, _ language: Int) {
+    for s in list.span() { if s.0 == script && s.1 == language { return } }
+    list.append((script, language))
+}
+func mapped(_ list: core.Array<Int>, _ map: ReadSpan<Int>) -> core.Array<Int> {
+    var out = core.buffer<Int>(capacity: list.count())
+    for x in list.span() { out.append(map[x]) }
+    return core.freeze(consume out)
+}
+func numbered(_ rules: ReadSpan<ContextRule>, _ map: ReadSpan<Int>) -> core.Buffer<ContextRule> {
+    var out = core.buffer<ContextRule>(capacity: rules.count)
+    for r in rules {
+        var actions = core.buffer<(Int, Int)>(capacity: r.actions.count())
+        for a in r.actions.span() { actions.append((a.0, map[a.1])) }
+        out.append(ContextRule(lookup: r.lookup, back: r.back, input: r.input, ahead: r.ahead, actions: core.freeze(consume actions), swaps: r.swaps))
+    }
+    return consume out
+}
+func place_contexts(_ file: FilePositions, _ map: core.Array<Int>) -> Result<core.Array<LookupTable>, Problem> {
+    let rules = numbered(file.contexts.span(), map.span())
+    var out = core.buffer<LookupTable>(capacity: file.lookups.count())
+    var at = 0
+    for i in 0..<file.lookups.count() {
+        let l = file.lookups[i]
+        let start = at
+        while at < rules.count() && rules[at].lookup == i { at += 1 }
+        if at == start { out.append(l); continue }
+        let all = rules.span()
+        out.append(LookupTable(kind: l.kind, flags: l.flags, marks: l.marks, subtables: context_tables(all[start..<at])?))
+    }
+    return .ok(core.freeze(consume out))
+}
+func replaced_note(_ tags: core.Array<Int>) -> text.String? {
+    if tags.count() == 0 { return .none }
+    var out = make_text()
+    put_literal(&out, "features.fea has its own rules for ")
+    for i in 0..<tags.count() {
+        if i > 0 { put_literal(&out, if i + 1 == tags.count() { " and " } else { ", " }) }
+        put_literal(&out, if tags[i] == ottotext.font_tag("kern") { "kern" } else if tags[i] == ottotext.font_tag("curs") { "curs" } else if tags[i] == ottotext.font_tag("mark") { "mark" } else { "mkmk" })
+    }
+    put_literal(&out, ", which replace the font’s ")
+    var kerning = false
+    var anchors = false
+    for t in tags.span() { if t == ottotext.font_tag("kern") { kerning = true } else { anchors = true } }
+    put_literal(&out, if kerning && anchors { "kerning and anchors" } else if kerning { "kerning" } else { "anchors" })
+    return .some(finish_text(consume out))
+}

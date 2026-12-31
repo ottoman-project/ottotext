@@ -1,0 +1,133 @@
+import core
+import text
+
+// Marks above the letter that a nikhahit split from sara am moves in front of.
+func thai_above(_ scalar: Int) -> Bool {
+    // Lao letters sit 128 places after their Thai counterparts.
+    let code = if scalar >= 0xe80 && scalar < 0xf00 { scalar - 0x80 } else { scalar }
+    return code == 0xe31 || (code >= 0xe34 && code <= 0xe37) || code == 0xe3b || (code >= 0xe47 && code <= 0xe4e)
+}
+
+func arrange_thai(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    split_sara_am(face, &buffer)?
+    if buffer.script_tag == tag("lao ") { return .ok(()) }
+    if !face.has_table(tag("GSUB")) || script_offset(face.table(tag("GSUB"))?, tag("thai"), false)? == 0 {
+        shift_thai_marks(face, &buffer)?
+    }
+    // Unicode sorts the dot below before the vowels below. Fonts expect it after them.
+    for i in 1..<buffer.slots.count() {
+        var p = i
+        while p > 0 && (buffer.slots[p].scalar == 0xe38 || buffer.slots[p].scalar == 0xe39) && buffer.slots[p - 1].scalar == 0xe3a {
+            spend(&buffer, 1)?
+            let saved = buffer.slots[p]
+            buffer.slots[p] = buffer.slots[p - 1]
+            buffer.slots[p - 1] = saved
+            p -= 1
+        }
+    }
+    return .ok(())
+}
+
+// The ring of sara am sits under any tone mark.
+func split_sara_am(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    var count = 0
+    for slot in buffer.slots.span() { if slot.scalar == 0xe33 || slot.scalar == 0xeb3 { count += 1 } }
+    if count > 0 {
+        var source = allocate<Slot>(buffer.slots.count() + count, buffer.slots.allocator())?
+        core.swap(&source, &buffer.slots)
+        var joins = allocate<Int>(count, buffer.slots.allocator())?
+        for i in 0..<source.count() {
+            var slot = source[i]
+            if slot.scalar != 0xe33 && slot.scalar != 0xeb3 { append(&buffer.slots, slot)?; continue }
+            let at = buffer.slots.count()
+            var first = at
+            while first > 0 && thai_above(buffer.slots[first - 1].scalar) { first -= 1 }
+            spend(&buffer, at - first + 1)?
+            let lao = slot.scalar - 0xe33
+            slot.scalar = 0xe4d + lao
+            slot.glyph = glyph_for(face, slot.scalar)?
+            slot.missing = slot.glyph == 0
+            append(&buffer.slots, slot)?
+            var p = at
+            while p > first {
+                let saved = buffer.slots[p]
+                buffer.slots[p] = buffer.slots[p - 1]
+                buffer.slots[p - 1] = saved
+                p -= 1
+            }
+            slot.scalar = 0xe32 + lao
+            slot.glyph = glyph_for(face, slot.scalar)?
+            slot.missing = slot.glyph == 0
+            append(&buffer.slots, slot)?
+            append(&joins, core.max(0, first - 1))?
+            append(&joins, at + 2)?
+        }
+        // Later marks in the same cluster follow their letter, so merge once all are in place.
+        for i in 0..<(joins.count() / 2) { merge_sources(&buffer, joins[i * 2], joins[i * 2 + 1])? }
+    }
+    return .ok(())
+}
+
+// Fonts without Thai rules may hold shifted marks at private codes from Windows or Mac OS.
+func shift_thai_marks(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    var above = 3
+    var below = 2
+    var base = 0
+    for i in 0..<buffer.slots.count() {
+        let code = buffer.slots[i].scalar
+        let upper = code == 0xe31 || (code >= 0xe34 && code <= 0xe37) || code == 0xe47 || code == 0xe4d || code == 0xe4e
+        let lower = code >= 0xe38 && code <= 0xe3a
+        let tone = code >= 0xe48 && code <= 0xe4c
+        if !upper && !lower && !tone {
+            let letter = code >= 0xe01 && code <= 0xe2e
+            above = if code == 0xe1b || code == 0xe1d || code == 0xe1f { 1 } else if letter { 0 } else { 3 }
+            below = if code == 0xe0d || code == 0xe10 { 1 } else if code == 0xe0e || code == 0xe0f || !letter { 2 } else { 0 }
+            base = i
+            continue
+        }
+        var target = i
+        var forms = [0, 0]
+        if lower {
+            if below == 1 { target = base; forms = thai_plain_letter(buffer.slots[base].scalar) }
+            else if below == 2 { forms = thai_lowered(code) }
+            below = 2
+        } else if above == 0 {
+            if tone { forms = thai_lowered(code) }
+            above = 3
+        } else if above == 1 {
+            forms = if tone { thai_lowered_left(code) } else { thai_left(code) }
+            above = 2
+        } else {
+            if above == 2 && tone { forms = thai_left(code) }
+            above = 3
+        }
+        for form in forms {
+            if form == 0 { continue }
+            let glyph = glyph_for(face, form)?
+            if glyph != 0 { buffer.slots[target].glyph = glyph; buffer.slots[target].missing = false; break }
+        }
+    }
+    return .ok(())
+}
+
+// Each pair gives the Windows code, then the Mac one.
+func thai_plain_letter(_ code: Int) -> [Int; 2] {
+    return if code == 0xe0d { [0xf70f, 0xf89a] } else if code == 0xe10 { [0xf700, 0xf89e] } else { [0, 0] }
+}
+func thai_lowered(_ code: Int) -> [Int; 2] {
+    if code >= 0xe48 && code <= 0xe4c { return [0xf70a + code - 0xe48, 0xf88b + (code - 0xe48) * 3] }
+    return if code >= 0xe38 && code <= 0xe3a { [0xf718 + code - 0xe38, 0xf89b + code - 0xe38] } else { [0, 0] }
+}
+func thai_lowered_left(_ code: Int) -> [Int; 2] {
+    return if code >= 0xe48 && code <= 0xe4c { [0xf705 + code - 0xe48, 0xf88c + (code - 0xe48) * 3] } else { [0, 0] }
+}
+func thai_left(_ code: Int) -> [Int; 2] {
+    if code >= 0xe48 && code <= 0xe4c { return [0xf713 + code - 0xe48, 0xf88a + (code - 0xe48) * 3] }
+    if code >= 0xe34 && code <= 0xe37 { return [0xf701 + code - 0xe34, 0xf885 + code - 0xe34] }
+    switch code {
+        case 0xe31: return [0xf710, 0xf884]
+        case 0xe47: return [0xf712, 0xf889]
+        case 0xe4d: return [0xf711, 0xf899]
+        default: return [0, 0]
+    }
+}

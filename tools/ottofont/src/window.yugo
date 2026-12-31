@@ -1,0 +1,485 @@
+import core
+import font_window as host
+import system
+import text
+import ottofont
+
+struct MenuItem {
+    let menu: StaticString
+    let title: StaticString
+    let key: StaticString = ""
+    let shift: Bool = false
+    let option: Bool = false
+    // Without Command, the key works only while the picture has the keyboard.
+    let command: Bool = true
+    let run: ottofont.Command = .none
+}
+func menu_items() -> core.Array<MenuItem> {
+    let list = [
+        MenuItem(menu: "File", title: "New", key: "n", run: .new_font),
+        MenuItem(menu: "File", title: "Open…", key: "o", run: .open_font),
+        MenuItem(menu: "File", title: ""),
+        MenuItem(menu: "File", title: "Close", key: "w", run: .close),
+        MenuItem(menu: "File", title: "Save", key: "s", run: .save),
+        MenuItem(menu: "File", title: "Save As…", key: "s", shift: true, run: .save_as),
+        MenuItem(menu: "File", title: "Save As UFO…", run: .save_as_ufo),
+        MenuItem(menu: "File", title: ""),
+        MenuItem(menu: "File", title: "Export TrueType…", key: "e", run: .export),
+        MenuItem(menu: "File", title: "Export OpenType…", key: "e", shift: true, run: .export_cubic),
+        MenuItem(menu: "File", title: "Export Variable Font…", key: "e", option: true, run: .export_variable),
+        MenuItem(menu: "File", title: ""),
+        MenuItem(menu: "File", title: "Import SVG…", run: .import_svg),
+        MenuItem(menu: "File", title: "Place Image…", run: .place_image),
+        MenuItem(menu: "File", title: "Trace Image…", run: .trace_image),
+        MenuItem(menu: "File", title: "Export Glyph as SVG…", run: .export_svg),
+        MenuItem(menu: "Edit", title: "Undo", key: "z", run: .undo),
+        MenuItem(menu: "Edit", title: "Redo", key: "z", shift: true, run: .redo),
+        MenuItem(menu: "Edit", title: ""),
+        MenuItem(menu: "Edit", title: "Cut", key: "x", run: .cut),
+        MenuItem(menu: "Edit", title: "Copy", key: "c", run: .copy),
+        MenuItem(menu: "Edit", title: "Paste", key: "v", run: .paste),
+        MenuItem(menu: "Edit", title: "Duplicate", key: "d", run: .duplicate),
+        MenuItem(menu: "Edit", title: "Duplicate Again", key: "d", shift: true, run: .duplicate_again),
+        MenuItem(menu: "Edit", title: "Delete", key: "\u{8}", command: false, run: .delete),
+        MenuItem(menu: "Edit", title: "Select All", key: "a", run: .select_all),
+        MenuItem(menu: "Edit", title: "Select Nothing", key: "\u{1B}", command: false, run: .escape),
+        MenuItem(menu: "Edit", title: "Invert Selection", key: "i", shift: true, option: true, run: .invert_selection),
+        MenuItem(menu: "Edit", title: "Next Point", key: ".", command: false, run: .next_point),
+        MenuItem(menu: "Edit", title: "Previous Point", key: ",", command: false, run: .previous_point),
+        MenuItem(menu: "Font", title: "Font Info…", key: "i", run: .edit_info),
+        MenuItem(menu: "Font", title: "Feature Code…", key: "f", option: true, run: .edit_features),
+        MenuItem(menu: "Font", title: "Kerning…", key: "k", shift: true, run: .edit_kerning),
+        MenuItem(menu: "Font", title: "Kerning Groups…", run: .edit_groups),
+        MenuItem(menu: "Glyph", title: "New Glyph", key: "n", shift: true, run: .add_glyph),
+        MenuItem(menu: "Glyph", title: "Previous Glyph", key: "[", run: .previous_glyph),
+        MenuItem(menu: "Glyph", title: "Next Glyph", key: "]", run: .next_glyph),
+        MenuItem(menu: "Glyph", title: ""),
+        MenuItem(menu: "Glyph", title: "Add Component", run: .add_component),
+        MenuItem(menu: "Glyph", title: "Open Component’s Glyph", key: "o", option: true, run: .open_base),
+        MenuItem(menu: "Glyph", title: "Build Accented Letters", key: "b", shift: true, run: .build_accents),
+        MenuItem(menu: "Glyph", title: "Decompose", run: .decompose),
+        MenuItem(menu: "Glyph", title: "Reinterpolate", run: .reinterpolate),
+        MenuItem(menu: "Glyph", title: ""),
+        MenuItem(menu: "Glyph", title: "Select Image", run: .select_image),
+        MenuItem(menu: "Glyph", title: "Remove Image", run: .remove_image),
+        MenuItem(menu: "Glyph", title: ""),
+        MenuItem(menu: "Glyph", title: "Add Anchor", key: "a", option: true, run: .add_anchor),
+        MenuItem(menu: "Glyph", title: "Add Guide", key: "g", option: true, run: .add_guide),
+        MenuItem(menu: "Glyph", title: "Add Guide to All Glyphs", key: "g", shift: true, option: true, run: .add_font_guide),
+        MenuItem(menu: "Glyph", title: ""),
+        MenuItem(menu: "Glyph", title: "Kern Only This Pair", key: "k", option: true, run: .kern_exception),
+        MenuItem(menu: "Outline", title: "Smooth or Corner", key: "\t", command: false, run: .toggle_smooth),
+        MenuItem(menu: "Outline", title: "Reverse Direction", key: "r", option: true, run: .reverse),
+        MenuItem(menu: "Outline", title: "Start Here", run: .set_start),
+        MenuItem(menu: "Outline", title: ""),
+        MenuItem(menu: "Outline", title: "Flip Horizontally", run: .flip_horizontal),
+        MenuItem(menu: "Outline", title: "Flip Vertically", run: .flip_vertical),
+        MenuItem(menu: "Outline", title: "Rotate Left", run: .turn_left),
+        MenuItem(menu: "Outline", title: "Rotate Right", run: .turn_right),
+        MenuItem(menu: "Outline", title: "Rotate by 180°", run: .half_turn),
+        MenuItem(menu: "Outline", title: "Enlarge by 10%", run: .grow),
+        MenuItem(menu: "Outline", title: "Reduce by 10%", run: .shrink),
+        MenuItem(menu: "Outline", title: ""),
+        MenuItem(menu: "Outline", title: "Remove Overlap", key: "o", shift: true, run: .remove_overlap),
+        MenuItem(menu: "Outline", title: "Subtract", run: .subtract),
+        MenuItem(menu: "Outline", title: "Intersect", run: .intersect),
+        MenuItem(menu: "Outline", title: "Exclude", run: .exclude),
+        MenuItem(menu: "Outline", title: ""),
+        MenuItem(menu: "Outline", title: "Tidy Up", key: "t", shift: true, run: .tidy),
+        MenuItem(menu: "Outline", title: "Correct Directions", key: "r", shift: true, run: .correct_directions),
+        MenuItem(menu: "Outline", title: "Add Points at Extremes", run: .add_extremes),
+        MenuItem(menu: "Outline", title: "Round Coordinates", run: .round_places),
+        MenuItem(menu: "Outline", title: "Harmonize", run: .harmonize),
+        MenuItem(menu: "Outline", title: "Balance Handles", run: .balance),
+        MenuItem(menu: "Layer", title: "Copy to Layer", key: "j", run: .copy_to_layer),
+        MenuItem(menu: "Layer", title: "Swap with Layer", key: "j", shift: true, run: .swap_layer),
+        MenuItem(menu: "Layer", title: "Clear Layer", run: .clear_layer),
+        MenuItem(menu: "Layer", title: ""),
+        MenuItem(menu: "Layer", title: "Show or Hide Layer", key: "j", option: true, run: .show_layer),
+        MenuItem(menu: "Layer", title: "Next Layer", run: .next_layer),
+        MenuItem(menu: "Color", title: "No Color", run: .mark_none),
+        MenuItem(menu: "Color", title: "Red", run: .mark_red),
+        MenuItem(menu: "Color", title: "Orange", run: .mark_orange),
+        MenuItem(menu: "Color", title: "Yellow", run: .mark_yellow),
+        MenuItem(menu: "Color", title: "Green", run: .mark_green),
+        MenuItem(menu: "Color", title: "Blue", run: .mark_blue),
+        MenuItem(menu: "Color", title: "Purple", run: .mark_purple),
+        MenuItem(menu: "Color", title: "Gray", run: .mark_gray),
+        MenuItem(menu: "Filter", title: "All Glyphs", run: .filter_all),
+        MenuItem(menu: "Filter", title: ""),
+        MenuItem(menu: "Filter", title: "Same Color", run: .filter_color),
+        MenuItem(menu: "Filter", title: "Without Color", run: .filter_uncolored),
+        MenuItem(menu: "Filter", title: ""),
+        MenuItem(menu: "Filter", title: "With Components", run: .filter_composite),
+        MenuItem(menu: "Filter", title: "Without Unicode", run: .filter_unencoded),
+        MenuItem(menu: "Filter", title: "Empty Glyphs", run: .filter_empty),
+        MenuItem(menu: "Filter", title: ""),
+        MenuItem(menu: "Filter", title: "Latin", run: .filter_latin),
+        MenuItem(menu: "Filter", title: "Greek", run: .filter_greek),
+        MenuItem(menu: "Filter", title: "Cyrillic", run: .filter_cyrillic),
+        MenuItem(menu: "Filter", title: "Hebrew", run: .filter_hebrew),
+        MenuItem(menu: "Filter", title: "Arabic", run: .filter_arabic),
+        MenuItem(menu: "View", title: "Glyphs", key: "\r", command: false, run: .grid),
+        MenuItem(menu: "View", title: ""),
+        MenuItem(menu: "View", title: "Next Master", key: "]", option: true, run: .next_master),
+        MenuItem(menu: "View", title: "Previous Master", key: "[", option: true, run: .previous_master),
+        MenuItem(menu: "View", title: "Show All Masters", key: "m", option: true, run: .show_masters),
+        MenuItem(menu: "View", title: "Check Masters", run: .check_masters),
+        MenuItem(menu: "View", title: ""),
+        MenuItem(menu: "View", title: "Show Curvature", key: "u", option: true, run: .show_curvature),
+        MenuItem(menu: "View", title: "Zoom In", key: "=", run: .zoom_in),
+        MenuItem(menu: "View", title: "Zoom Out", key: "-", run: .zoom_out),
+        MenuItem(menu: "View", title: "Fit in Window", key: "0", run: .zoom_fit),
+        MenuItem(menu: "Tools", title: "Select", key: "v", command: false, run: .tool_select),
+        MenuItem(menu: "Tools", title: "Lasso", key: "l", command: false, run: .tool_lasso),
+        MenuItem(menu: "Tools", title: "Pen", key: "p", command: false, run: .tool_pen),
+        MenuItem(menu: "Tools", title: "Knife", key: "e", command: false, run: .tool_knife),
+        MenuItem(menu: "Tools", title: "Rectangle", key: "r", command: false, run: .tool_rectangle),
+        MenuItem(menu: "Tools", title: "Ellipse", key: "o", command: false, run: .tool_ellipse),
+        MenuItem(menu: "Tools", title: "Measure", key: "m", command: false, run: .tool_measure),
+    ]
+    var out = core.buffer<MenuItem>(capacity: 128)
+    for item in list { out.append(item) }
+    return core.freeze(consume out)
+}
+typealias Handle = *mut host.OFWindow
+
+// The host never reads through the pointer of an empty text.
+func start_of(_ b: ReadSpan<u8>) -> *u8 {
+    if b.count == 0 { return nil }
+    unsafe { return &b[0] }
+}
+func text_bytes(_ value: borrowing text.String) -> ReadSpan<u8> from value { return text.bytes(value.view()) }
+
+func paint(_ window: Handle, _ scene: borrowing ottofont.Scene) {
+    unsafe {
+        host.of_begin(window)
+        for s in scene.steps.span() {
+            host.of_step(window, s.kind.raw_value(), s.x, s.y, s.a, s.b, s.c, s.d, s.tint.raw_value())
+            if let label = s.label { let b = text_bytes(label); host.of_label(window, start_of(b), i32(b.count)) }
+        }
+        host.of_end(window)
+    }
+}
+func find_image(_ session: inout Session) {
+    guard case .ufo(let s) = borrow session.source, let id = session.editor.glyph, let g = session.editor.document.glyph(id), let image = g.image else { return }
+    let path = s.pointee.image_path(image.file.view())
+    if let known = session.editor.image, known.path == path { return }
+    session.editor.image = .some(image_file(image.file, path))
+}
+func image_file(_ name: text.String, _ path: text.String) -> ottofont.ImageFile {
+    let b = text_bytes(path)
+    var width: i32 = 0
+    var height: i32 = 0
+    unsafe { if host.of_image_size(start_of(b), i32(b.count), &width, &height) != 0 { width = 0; height = 0 } }
+    return ottofont.ImageFile(file: name, path: path, width: f64(width), height: f64(height))
+}
+const max_image_side: i32 = 4096
+
+func place_image(_ session: inout Session, _ path: text.View) -> Result<(), ottofont.Problem> uses system.Files {
+    session.can_place_image()?
+    guard case .ufo(let s) = borrow session.source else { return .err(bad("First save this font as a UFO")) }
+    let name = s.pointee.new_image(base_name(path).view())?
+    let to = s.pointee.image_path(name.view())
+    let a = text.bytes(path)
+    let b = text_bytes(to)
+    unsafe { if host.of_convert_image(start_of(a), i32(a.count), start_of(b), i32(b.count), max_image_side) != 0 { return .err(bad("This picture could not be read")) } }
+    session.editor.place_image(image_file(name, to))
+    return .ok(())
+}
+func trace_placed(_ session: inout Session) -> Result<(), ottofont.Problem> {
+    find_image(&session)
+    guard let file = session.editor.image, file.width > 0.0 else { return .err(bad("The image of this glyph is missing")) }
+    return trace_file(&session, file.path.view(), true)
+}
+func trace_file(_ session: inout Session, _ path: text.View, _ placed: Bool = false) -> Result<(), ottofont.Problem> {
+    let b = text.bytes(path)
+    let most = i32(ottofont.max_picture_side)
+    var width: i32 = 0
+    var height: i32 = 0
+    unsafe { if host.of_read_picture(start_of(b), i32(b.count), most, &width, &height, nil, 0) != 0 { return .err(bad("This picture could not be read")) } }
+    let size = Int(width) * Int(height)
+    var gray = core.buffer_repeating<u8>(255, count: size)
+    unsafe { if host.of_read_picture(start_of(b), i32(b.count), most, &width, &height, &gray[0], i32(size)) != 0 { return .err(bad("This picture could not be read")) } }
+    return session.editor.trace(ottofont.Picture(width: Int(width), height: Int(height), gray: core.freeze(consume gray)), placed: placed)
+}
+func write_snapshot(_ scene: borrowing ottofont.Scene, _ path: text.View, _ width: f64, _ height: f64, _ dark: Bool) -> Result<(), ottofont.Problem> {
+    let b = text.bytes(path)
+    var done: i32 = -1
+    unsafe {
+        let shown = host.of_open(0)
+        if shown == nil { return .err(bad("The picture could not be drawn")) }
+        paint(shown, scene)
+        done = host.of_snapshot(shown, start_of(b), i32(b.count), width, height, if dark { 1 } else { 0 })
+        host.of_close(shown)
+    }
+    return if done == 0 { .ok(()) } else { .err(bad("The picture could not be written")) }
+}
+
+func set_text(_ window: Handle, _ field: ottofont.Field, _ value: text.String, _ enabled: Bool) {
+    let b = text_bytes(value)
+    unsafe { host.of_set_field(window, field.raw_value(), start_of(b), i32(b.count), if enabled { 1 } else { 0 }) }
+}
+func ask(_ window: Handle, _ title: text.String, _ detail: StaticString, _ first: StaticString, _ second: StaticString = "", _ third: StaticString = "") -> Int {
+    let t = text_bytes(title)
+    let d = core.string_bytes(detail)
+    let a = core.string_bytes(first)
+    let b = core.string_bytes(second)
+    let c = core.string_bytes(third)
+    unsafe {
+        return Int(host.of_ask(window, start_of(t), i32(t.count), start_of(d), i32(d.count), start_of(a), i32(a.count),
+            start_of(b), i32(b.count), start_of(c), i32(c.count)))
+    }
+}
+func ask_file(_ window: Handle, _ kind: Int, _ name: text.String) -> text.String? {
+    var raw = [u8(0); 4096]
+    let n = text_bytes(name)
+    var length: i32 = -1
+    unsafe { length = host.of_ask_file(window, i32(kind), start_of(n), i32(n.count), &raw[0], 4096) }
+    if length <= 0 { return .none }
+    let bytes = core.read_span(raw)
+    guard case .ok(let path) = text.validate(bytes[0..<Int(length)]) else { return .none }
+    return .some(ottofont.own(path))
+}
+func base_name(_ path: text.View, _ keep_extension: Bool = false) -> text.String {
+    let b = text.bytes(path)
+    var end = b.count
+    while end > 1 && b[end - 1] == b'/' { end -= 1 }
+    var start = end
+    while start > 0 && b[start - 1] != b'/' { start -= 1 }
+    if !keep_extension {
+        var dot = end - 1
+        while dot > start && b[dot] != b'.' { dot -= 1 }
+        if dot > start { end = dot }
+    }
+    guard case .ok(let part) = text.slice(path, range: text.ByteRange(start: start, end: end)) else { return ottofont.named("Untitled") }
+    return ottofont.own(part)
+}
+
+struct Application {
+    let window: Handle
+    var session: Session
+    var finished: Bool = false
+    var changed: Bool = false
+    // A slider that moved, and its value. Only the last place of a drag counts.
+    var slid: (Int, f64)? = nil
+    var agreed: Bool = false
+
+    func name() -> text.String {
+        return if let path = self.session.path() { base_name(path.view()) } else { ottofont.named("Untitled") }
+    }
+    mutating func report(_ p: ottofont.Problem) { self.session.editor.message = p.describe() }
+    mutating func save() -> Bool uses system.Files, system.Entropy {
+        if !self.session.can_save() { return self.save_as() }
+        if self.session.is_font() && !self.agreed && self.session.editor.document.dirty() {
+            let answer = ask(self.window, ottofont.named("Save the changes in this font file?"),
+                "Glyphs that you edited lose their hinting, and a digital signature is removed. Everything else stays as it is. Save As keeps the original file.", "Save", "Save As…", "Cancel")
+            if answer == 1 { return self.save_as() }
+            if answer != 0 { return false }
+            self.agreed = true
+        }
+        guard case .err(let e) = self.session.save(false) else { self.session.editor.message = ottofont.named("Saved"); return true }
+        if e.kind != .conflict { self.report(e); return false }
+        let answer = ask(self.window, ottofont.named("Another program changed this font"),
+            "Saving replaces the other changes to the glyphs that you edited here. Save As keeps both versions.", "Save As…", "Replace", "Cancel")
+        if answer == 0 { return self.save_as() }
+        if answer != 1 { return false }
+        if case .err(let again) = self.session.save(true) { self.report(again); return false }
+        self.session.editor.message = ottofont.named("Saved")
+        return true
+    }
+    mutating func save_as(_ as_ufo: Bool = false) -> Bool uses system.Files, system.Entropy {
+        let cubic = switch borrow self.session.source { case .font(let s): s.pointee.cubic; default: false }
+        // A variable font would lose its styles, so it can only become a UFO.
+        let ufo = as_ufo || !self.session.is_font() || core.is_some(self.session.editor.locked)
+        guard let path = ask_file(self.window, if ufo { 1 } else if cubic { 3 } else { 2 }, self.name()) else { return false }
+        self.session.editor.message = ottofont.named("Saved")
+        if case .err(let e) = self.session.save_as(path.view()) { self.report(e); return false }
+        self.agreed = true
+        return true
+    }
+    mutating func may_leave() -> Bool uses system.Files, system.Entropy {
+        if !self.session.dirty() { return true }
+        let answer = ask(self.window, ottofont.named("Save the changes to this font?"), "Changes are lost if you don’t save them.", "Save", "Cancel", "Don’t Save")
+        if answer == 0 { return self.save() }
+        return answer == 2
+    }
+    mutating func replace_session(_ next: Session) {
+        self.session = consume next
+        self.agreed = false
+        unsafe { self.session.editor.resize(host.of_width(self.window), host.of_height(self.window)) }
+    }
+    mutating func open(_ path: text.View) uses system.Files, system.Entropy {
+        // Copies for files of other editors are only made once this font may go.
+        let foreign = is_foreign(path)
+        if foreign && !self.may_leave() { return }
+        switch open_session(path) {
+            case .err(let e): self.report(e)
+            case .ok(let next): if foreign || self.may_leave() { self.replace_session(consume next) }
+        }
+    }
+    // Edit a part of the font as text. The window comes back with the text if something in it is wrong.
+    mutating func edit(_ p: Panel, _ title: StaticString, _ usual: StaticString) uses system.Files, system.Entropy {
+        var before = ottofont.named("")
+        switch self.session.panel_text(p) { case .ok(let t): before = t; case .err(let e): self.report(e); return }
+        var shown = before
+        var note = ottofont.named(usual)
+        while true {
+            let t = core.string_bytes(title)
+            let d = text_bytes(note)
+            let b = text_bytes(shown)
+            var length = 0
+            unsafe {
+                if host.of_edit_text(self.window, start_of(t), i32(t.count), start_of(d), i32(d.count), start_of(b), i32(b.count)) == 0 { return }
+                length = Int(host.of_edited_length(self.window))
+            }
+            var raw = core.buffer_repeating<u8>(0, count: core.max(1, length))
+            unsafe { _ = host.of_edited(self.window, &raw[0], i32(length)) }
+            let all = core.freeze(consume raw)
+            let bytes = all.span()
+            guard case .ok(let value) = text.validate(bytes[0..<length]) else { return }
+            shown = ottofont.own(value)
+            guard case .err(let e) = self.session.apply_panel(p, shown.view(), before.view()) else { self.session.editor.message = ottofont.named("Applied"); return }
+            note = e.describe()
+            // Feature code with a mistake is saved. What follows is compared with it.
+            if p == .features, case .ok(let now) = self.session.panel_text(p) { before = now }
+        }
+    }
+    mutating func command(_ c: ottofont.Command) uses system.Files, system.Entropy {
+        switch c {
+            case .new_font: if self.may_leave() { self.replace_session(new_session()) }
+            case .open_font: if let path = ask_file(self.window, 0, ottofont.named("")) { self.open(path.view()) }
+            case .save: _ = self.save()
+            case .save_as: _ = self.save_as()
+            case .save_as_ufo: _ = self.save_as(true)
+            case .close: if self.may_leave() { self.finished = true }
+            case .export, .export_cubic:
+                if self.session.is_font() { self.session.editor.message = ottofont.named("This is a finished font already. To export another format, first save it as a UFO"); return }
+                guard let path = ask_file(self.window, if c == .export { 2 } else { 3 }, self.name()) else { return }
+                switch self.session.export(path.view()) { case .ok(let note): self.session.editor.message = note; case .err(let e): self.report(e) }
+            case .export_variable:
+                if !self.session.is_family() { self.session.editor.message = ottofont.named("This font has only one master. Open a Designspace file to export a variable font"); return }
+                guard let path = ask_file(self.window, 2, self.name()) else { return }
+                switch self.session.export_variable(path.view()) { case .ok(let note): self.session.editor.message = note; case .err(let e): self.report(e) }
+            case .place_image:
+                if case .err(let e) = self.session.can_place_image() { self.report(e); return }
+                guard let path = ask_file(self.window, 6, ottofont.named("")) else { return }
+                if case .err(let e) = place_image(&self.session, path.view()) { self.report(e) }
+            case .trace_image:
+                if let e = self.session.editor.image_problem() { self.report(e); return }
+                if self.session.has_image() { if case .err(let e) = trace_placed(&self.session) { self.report(e) }; return }
+                guard let path = ask_file(self.window, 6, ottofont.named("")) else { return }
+                if case .err(let e) = trace_file(&self.session, path.view()) { self.report(e) }
+            case .import_svg:
+                if core.is_none(self.session.editor.glyph) { self.session.editor.message = ottofont.named("First open the glyph that the drawing is for"); return }
+                guard let path = ask_file(self.window, 5, ottofont.named("")) else { return }
+                if case .err(let e) = self.session.import_svg(path.view()) { self.report(e) }
+            case .export_svg:
+                if case .err(let e) = self.session.editor.export_svg() { self.report(e); return }
+                guard let path = ask_file(self.window, 4, self.session.editor.field(.name)) else { return }
+                if case .err(let e) = self.session.export_svg(path.view()) { self.report(e) } else { self.session.editor.message = ottofont.named("Exported") }
+            case .edit_features: self.edit(.features, "Feature Code", "The rules of features.fea. Apply saves the file at once.")
+            case .edit_kerning: self.edit(.kerning, "Kerning", "One pair on each line: the first glyph, the second glyph, and the space added between them. Groups start with @.")
+            case .edit_groups: self.edit(.groups, "Kerning Groups", "One group on each line, as in “first O: O C G”. The word first or second says which side of a pair the group is for.")
+            case .edit_info: self.edit(.info, "Font Info", "Changing the units per em does not resize the glyphs.")
+            default: self.session.run_command(c)
+        }
+    }
+    func show() {
+        paint(self.window, self.session.editor.scene())
+        let glyph = core.is_some(self.session.editor.glyph)
+        let one = glyph || self.session.editor.cells.count() == 1
+        let picked = glyph && self.session.editor.selection.count() == 1
+        for i in 0..<ottofont.field_count {
+            guard let f = ottofont.Field.from_raw_value(i32(i)) else { continue }
+            let enabled = switch f { case .search, .sample: true; case .layer: !self.session.editor.outlines_only; case .kern: core.is_some(self.session.editor.pair); case .first_group, .second_group: one && !self.session.editor.outlines_only; case .x, .y: picked; case .part, .stroke, .offset, .corners, .slant: glyph; default: one }
+            set_text(self.window, f, self.session.editor.field(f), enabled)
+        }
+        let m = text_bytes(self.session.editor.message)
+        let title = if let path = self.session.path() { base_name(path.view(), true) } else { ottofont.named("Untitled") }
+        let t = text_bytes(title)
+        unsafe {
+            host.of_message(self.window, start_of(m), i32(m.count))
+            host.of_title(self.window, start_of(t), i32(t.count), if self.session.dirty() { 1 } else { 0 })
+            host.of_select_tool(self.window, self.session.editor.tool.raw_value())
+        }
+        var count = 0
+        if case .some(let f) = borrow self.session.family {
+            count = f.pointee.space.axes.count()
+            unsafe { host.of_axis_count(self.window, i32(count)) }
+            for i in 0..<count {
+                let a = f.pointee.space.axes[i]
+                let label = text_bytes(a.name)
+                unsafe { host.of_axis(self.window, i32(i), start_of(label), i32(label.count), a.minimum, a.user(f.pointee.place[i]), a.maximum) }
+            }
+        } else { unsafe { host.of_axis_count(self.window, 0) } }
+    }
+    mutating func next() -> Bool uses system.Files, system.Entropy {
+        var kind: i32 = 0
+        var code: i32 = 0
+        var clicks: i32 = 0
+        var flags: i32 = 0
+        var x = 0.0
+        var y = 0.0
+        var dx = 0.0
+        var dy = 0.0
+        var raw = [u8(0); 8192]
+        var length: i32 = 0
+        unsafe {
+            if host.of_next(self.window, &kind, &code, &clicks, &flags, &x, &y, &dx, &dy) == 0 { return false }
+            length = host.of_event_text(self.window, &raw[0], 8192)
+        }
+        var value = ottofont.named("")
+        let bytes = core.read_span(raw)
+        if length > 0, case .ok(let view) = text.validate(bytes[0..<Int(length)]) { value = ottofont.own(view) }
+        if length < 0 { self.session.editor.message = ottofont.named("This text is too long"); return true }
+        if kind != i32(host.OF_HOVER) { self.changed = true }
+        if kind == i32(host.OF_RESIZE) { unsafe { self.session.editor.resize(host.of_width(self.window), host.of_height(self.window)) }; return true }
+        if kind == i32(host.OF_FILE) { self.open(value.view()); return true }
+        if kind == i32(host.OF_AXIS) { self.slid = .some((Int(code), x)); return true }
+        if kind == i32(host.OF_CLOSE) { self.command(.close); return true }
+        if kind == i32(host.OF_COMMAND) { self.command(ottofont.Command.from_raw_value(code) ?? .none); return true }
+        self.session.editor.handle(ottofont.Event(kind: ottofont.EventKind.from_raw_value(kind) ?? .none, x: x, y: y, dx: dx, dy: dy,
+            shift: flags & 1 != 0, option: flags & 2 != 0, command: flags & 8 != 0, clicks: Int(clicks), code: Int(code), value: .some(value)))
+        return true
+    }
+}
+func run_window(_ first: Session) -> Int uses system.Files, system.Entropy {
+    var window: Handle = nil
+    unsafe { window = host.of_open(1) }
+    if window == nil { return 1 }
+    defer { unsafe { host.of_close(window) } }
+    for item in menu_items().span() {
+        let m = core.string_bytes(item.menu)
+        let t = core.string_bytes(item.title)
+        let k = core.string_bytes(item.key)
+        let flags = (if item.shift { 1 } else { 0 }) + (if item.option { 2 } else { 0 }) + (if item.command { 8 } else { 0 })
+        unsafe { host.of_menu(window, start_of(m), i32(m.count), start_of(t), i32(t.count), if k.count > 0 { u32(k[0]) } else { 0 }, i32(flags), item.run.raw_value()) }
+    }
+    let tools: [(StaticString, StaticString, ottofont.Command); 7] = [("cursorarrow", "Select (V)", .tool_select), ("pencil.tip", "Pen (P)", .tool_pen), ("scissors", "Knife (E)", .tool_knife),
+        ("rectangle", "Rectangle (R)", .tool_rectangle), ("circle", "Ellipse (O)", .tool_ellipse), ("ruler", "Measure (M)", .tool_measure), ("lasso", "Lasso (L)", .tool_lasso)]
+    for t in tools {
+        let s = core.string_bytes(t.0)
+        let n = core.string_bytes(t.1)
+        unsafe { host.of_tool(window, start_of(s), i32(s.count), start_of(n), i32(n.count), t.2.raw_value()) }
+    }
+    var app = Application(window: window, session: consume first)
+    unsafe {
+        host.of_show(window)
+        app.session.editor.resize(host.of_width(window), host.of_height(window))
+    }
+    var stale = true
+    find_image(&app.session)
+    app.show()
+    while !app.finished {
+        // Defer shaping the sample text until the drag pauses to keep the canvas responsive.
+        unsafe { host.of_wait(window, if stale { 0.12 } else { 1.0 }) }
+        app.changed = false
+        while !app.finished && app.next() {}
+        if let s = app.slid { app.slid = .none; app.session.slide(s.0, s.1) }
+        if !app.changed && !stale && app.session.reload() { stale = true }
+        if !app.changed && stale { app.changed = app.session.refresh(); stale = false } else if app.changed { stale = true }
+        if app.changed && !app.finished { find_image(&app.session); app.session.update_others(); app.show() }
+    }
+    return 0
+}

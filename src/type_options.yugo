@@ -1,0 +1,163 @@
+import core
+import text
+
+func number_at(_ bytes: ReadSpan<u8>, _ cursor: inout Int) -> Result<Int, ShapeError> {
+    let first = cursor
+    var n = 0
+    while cursor < bytes.count && bytes[cursor] >= 48 && bytes[cursor] <= 57 {
+        n = n * 10 + Int(bytes[cursor]) - 48
+        if n > 0xffffffff {
+            return .err(failure(.unsupported_run, cursor))
+        }
+        cursor += 1
+    }
+    if cursor == first {
+        return .err(failure(.unsupported_run, cursor))
+    }
+    return .ok(n)
+}
+
+func option_tag(_ bytes: ReadSpan<u8>, _ cursor: inout Int) -> Result<Int, ShapeError> {
+    if bytes.count - cursor < 4 {
+        return .err(failure(.unsupported_run, cursor))
+    }
+    var name = 0
+    for _ in 0..<4 {
+        let byte = bytes[cursor]
+        if byte < 32 || byte > 126 {
+            return .err(failure(.unsupported_run, cursor))
+        }
+        name = (name << 8) | Int(byte)
+        cursor += 1
+    }
+    return .ok(name)
+}
+public func opentype_tag(_ name: text.View) -> Result<Int, ShapeError> {
+    if text.byte_count(name) != 4 { return .err(failure(.unsupported_run, 0)) }
+    var cursor = 0
+    return option_tag(text.bytes(name), &cursor)
+}
+
+public func parse_features(_ input: text.View) -> Result<core.Array<FeatureSetting>, ShapeError> {
+    let bytes = text.bytes(input)
+    var out = allocate<FeatureSetting>(4, core.system_allocator())?
+    var at = 0
+    while true {
+        let name = option_tag(bytes, &at)?
+        var range: text.ByteRange? = .none
+        if at < bytes.count && bytes[at] == 91 {
+            at += 1
+            let first = number_at(bytes, &at)?
+            if at == bytes.count || bytes[at] != 58 {
+                return .err(failure(.unsupported_run, at))
+            }
+            at += 1
+            let end = number_at(bytes, &at)?
+            if at == bytes.count || bytes[at] != 93 || end < first {
+                return .err(failure(.unsupported_run, at))
+            }
+            at += 1
+            range = .some(text.ByteRange(start: first, end: end))
+        }
+        var value = 1
+        if at < bytes.count && bytes[at] == 61 {
+            at += 1
+            value = number_at(bytes, &at)?
+        }
+        append(&out, FeatureSetting(tag: name, value: u32(value), range: range))?
+        if at == bytes.count {
+            break
+        }
+        if bytes[at] != 44 {
+            return .err(failure(.unsupported_run, at))
+        }
+        at += 1
+    }
+    return freeze(consume out)
+}
+public func parse_variations(_ input: text.View) -> Result<core.Array<AxisValue>, ShapeError> {
+    let bytes = text.bytes(input)
+    var out = allocate<AxisValue>(4, core.system_allocator())?
+    var at = 0
+    while true {
+        let name = option_tag(bytes, &at)?
+        if at == bytes.count || bytes[at] != 61 {
+            return .err(failure(.unsupported_run, at))
+        }
+        at += 1
+        let first = at
+        while at < bytes.count && bytes[at] != 44 {
+            at += 1
+        }
+        guard let v = core.parse_float64(bytes[first..<at]), core.is_finite(v) else {
+            return .err(failure(.unsupported_run, first))
+        }
+        append(&out, AxisValue(tag: name, value: v))?
+        if at == bytes.count {
+            break
+        }
+        at += 1
+    }
+    return freeze(consume out)
+}
+
+// Accumulate repeatable CLI arguments. Axis settings apply to one face; feature settings apply to the text.
+public struct TypographyOptions {
+    var named: Int = -1
+    var axes: core.Buffer<AxisValue>
+    var features: core.Buffer<FeatureSetting>
+
+    public func pending_face() -> Bool {
+        return self.named >= 0 || self.axes.count() > 0
+    }
+    public mutating func set(_ flag: text.View, _ value: text.View) -> Result<(), ShapeError> {
+        if text.equal(flag, text.literal("--instance")) {
+            var at = 0
+            self.named = number_at(text.bytes(value), &at)?
+            if at != text.byte_count(value) {
+                return .err(failure(.unsupported_run, at))
+            }
+        } else if text.equal(flag, text.literal("--variations")) {
+            let parsed = parse_variations(value)?
+            for axis in parsed.span() {
+                append(&self.axes, axis)?
+            }
+        } else {
+            let parsed = parse_features(value)?
+            for setting in parsed.span() {
+                append(&self.features, setting)?
+            }
+        }
+        return .ok(())
+    }
+    public mutating func select(_ face: borrowing FontFace) -> Result<FontFace, ShapeError> {
+        if !self.pending_face() {
+            return .ok(face)
+        }
+        let result = face.instance(self.axes.span(), named: self.named)?
+        self.axes.clear()
+        self.named = -1
+        return .ok(result)
+    }
+    public mutating func take_features() -> core.Array<FeatureSetting>? {
+        if self.features.count() == 0 {
+            return .none
+        }
+        return .some(
+            core.freeze(
+                core.replace(&self.features, core.buffer<FeatureSetting>(capacity: 0))
+            )
+        )
+    }
+}
+public func typography_options() -> TypographyOptions {
+    return TypographyOptions(
+        axes: core.buffer<AxisValue>(capacity: 0),
+        features: core.buffer<FeatureSetting>(capacity: 0)
+    )
+}
+public func typography_flag(_ flag: text.View) -> Bool {
+    return text.equal(flag, text.literal("--instance")) ||
+        text.equal(flag, text.literal("--variations")) ||
+        text.equal(flag, text.literal("--features"))
+}

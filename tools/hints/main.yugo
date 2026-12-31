@@ -1,0 +1,44 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+func number(_ bytes: ReadSpan<u8>) -> Int? {
+    guard case .ok(let view) = text.validate(bytes), case .ok(let n) = text.parse_integer<Int>(view) else { return .none }
+    return .some(n)
+}
+func main() -> Int {
+    let a = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: a) else { return 2 }
+    if args.count() != 6 && args.count() != 7 { return 2 }
+    guard case .ok(let font) = text.validate(args[1].span()), let index = number(args[2].span()),
+        let size = core.parse_float64(args[3].span()), case .ok(let mode) = text.validate(args[4].span()),
+        let step = number(args[5].span()), step > 0,
+        case .ok(let bytes) = io.read_file(font, max_bytes: ottotext.max_font_bytes, allocator: a),
+        case .ok(let loaded) = ottotext.load_face(consume bytes, index: index) else { return 1 }
+    var face = loaded
+    if args.count() == 7 {
+        guard case .ok(let v) = text.validate(args[6].span()), case .ok(let axes) = ottotext.parse_variations(v),
+            case .ok(let instance) = loaded.instance(axes.span()) else { return 1 }
+        face = instance
+    }
+    let hinting = if text.equal(mode, text.literal("full")) { ottotext.Hinting.full } else { ottotext.Hinting.vertical }
+    guard case .ok(let prepared) = ottotext.hinted_font(face, size: size, hinting: hinting) else { return 1 }
+    guard var fitted = consume prepared else { io.print_line("unhinted"); return 0 }
+    var id = 0
+    while id < face.glyph_count() {
+        switch fitted.outline(face, id) {
+            case .err(_): io.print_line("\(id) error")
+            case .ok(let points):
+                guard case .ok(var line) = text.mutable_string(capacity: 64), case .ok(_) = line.append_format("\(id)") else { return 1 }
+                for p in points.span() {
+                    let kind = (if p.on_curve { 1 } else { 0 }) + (if p.last { 2 } else { 0 })
+                    guard case .ok(_) = line.append_format(" \(p.x) \(p.y) \(kind)") else { return 1 }
+                }
+                io.print_line(line.view())
+        }
+        id += step
+    }
+    return 0
+}

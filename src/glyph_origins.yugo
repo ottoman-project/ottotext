@@ -1,0 +1,33 @@
+import core
+import text
+
+public struct GlyphOrigin {
+    public let glyph: Int
+    public let face_index: Int
+    // The source bytes that the glyph stands for. A generated glyph stands for none.
+    public let source: text.ByteRange
+    public let x: f64
+    public let y: f64
+}
+extension Paragraph {
+    public func glyph_origins() -> Result<core.Array<GlyphOrigin>, ShapeError> {
+        var out = allocate<GlyphOrigin>(self.cells.count(), core.system_allocator())?
+        for run in self.runs.span() {
+            let scale = run.size / f64(run.shape.face.units_per_em())
+            var pen_x = 0
+            var pen_y = 0
+            for g in run.shape.glyphs.span() {
+                let dx = f64(pen_x + g.x_offset) * scale
+                let dy = f64(pen_y + g.y_offset) * scale
+                let source = if run.generated() { run.source } else {
+                    text.ByteRange(start: run.source.start + g.cluster.start, end: run.source.start + g.cluster.end)
+                }
+                append(&out, GlyphOrigin(glyph: g.id, face_index: run.face_index, source: source,
+                    x: run.x + (if run.sideways { dy } else { dx }), y: run.y + (if run.sideways { dx } else { -dy })))?
+                pen_x += g.x_advance
+                pen_y += g.y_advance
+            }
+        }
+        return freeze(consume out)
+    }
+}

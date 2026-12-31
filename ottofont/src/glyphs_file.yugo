@@ -1,0 +1,743 @@
+import core
+import ottotext
+import system
+import text
+
+struct GlyphEntry { let tree: Tree; let node: Int }
+struct GlyphsFont {
+    let tree: Tree
+    let version: Int
+    let glyphs: core.Array<GlyphEntry>
+}
+public func import_glyphs(_ path: text.View) -> Result<Converted, Problem> uses system.Files, system.Entropy {
+    let font = switch read_glyphs(path) { case .ok(let f): f; case .err(let e): return .err(if core.is_some(e.file) { e } else { about(e, path) }) }
+    var made = switch convert_glyphs(font) { case .ok(let m): m; case .err(let e): return .err(if core.is_some(e.file) { e } else { about(e, path) }) }
+    made.settle()?
+    return write_imported(made, path)
+}
+func whole_file(_ path: text.View) -> Result<core.Array<u8>, Problem> uses system.Files {
+    let here = open_folder(text.literal("."))?
+    guard let bytes = read_entry(here, path)? else { return .err(Problem(kind: .missing, detail: "This file could not be read", file: .some(own(path)))) }
+    return .ok(bytes)
+}
+func files_with(_ folder: borrowing system.Directory, _ ending: StaticString) -> Result<core.Array<text.String>, Problem> {
+    let allocator = core.system_allocator()
+    var out = core.buffer<text.String>(capacity: 64)
+    let e = core.string_bytes(ending)
+    guard case .ok(let listing) = folder.entries() else { return .err(problem(.missing, "The font folder could not be read")) }
+    var entries = consume listing
+    while true {
+        guard case .ok(let next) = entries.next(allocator: allocator) else { return .err(problem(.missing, "The font folder could not be read")) }
+        guard let entry = next else { return .ok(core.freeze(consume out)) }
+        let b = entry.name.span()
+        if b.count <= e.count || b[0] == b'.' || !core.bytes_equal(b[(b.count - e.count)..<b.count], e) { continue }
+        if case .ok(let name) = text.validate(b) { out.append(own(name)) }
+    }
+}
+func read_glyphs(_ path: text.View) -> Result<GlyphsFont, Problem> uses system.Files {
+    var list = core.buffer<GlyphEntry>(capacity: 256)
+    let b = text.bytes(path)
+    let ending = core.string_bytes(".glyphspackage")
+    if b.count < ending.count || !core.bytes_equal(b[(b.count - ending.count)..<b.count], ending) {
+        let tree = parse_tree(whole_file(path)?, json: false)?
+        var at = tree.first(tree.get(0, "glyphs"))
+        while at >= 0 { list.append(GlyphEntry(tree: tree, node: at)); at = tree.after(at) }
+        return .ok(GlyphsFont(tree: tree, version: Int(tree.amount(0, ".formatVersion", 2.0)), glyphs: core.freeze(consume list)))
+    }
+    let folder = open_folder(path)?
+    guard let main = read_entry(folder, text.literal("fontinfo.plist"))? else { return .err(problem(.missing, "This Glyphs package has no fontinfo.plist")) }
+    let tree = switch parse_tree(main, json: false) { case .ok(let t): t; case .err(let e): return .err(about(e, text.literal("fontinfo.plist"))) }
+    let inside = joined(path, text.literal("glyphs"))
+    let glyphs = open_folder(inside.view())?
+    var places = core.hash_map<text.String, Int>(capacity: 256)
+    for file in files_with(glyphs, ".glyph")?.span() {
+        guard let bytes = read_entry(glyphs, file.view())? else { continue }
+        let one_glyph = switch parse_tree(bytes, json: false) { case .ok(let t): t; case .err(let e): return .err(about(e, file.view())) }
+        if let name = one_glyph.words(0, "glyphname") { _ = places.insert(name, list.count()) }
+        list.append(GlyphEntry(tree: one_glyph, node: 0))
+    }
+    // The order is a list of its own. Glyphs that it lacks come last.
+    var ordered = core.buffer<GlyphEntry>(capacity: list.count())
+    var used = core.buffer_repeating<Bool>(false, count: list.count())
+    if let bytes = read_entry(folder, text.literal("order.plist"))? {
+        let order = switch parse_tree(bytes, json: false) { case .ok(let t): t; case .err(let e): return .err(about(e, text.literal("order.plist"))) }
+        var at = order.first(0)
+        while at >= 0 {
+            if let name = order.value(at), let k = places.get(name) { let i = k.pointee; if !used[i] { used[i] = true; ordered.append(list[i]) } }
+            at = order.after(at)
+        }
+    }
+    var rest = core.buffer<Int>(capacity: 8)
+    for i in 0..<list.count() { if !used[i] { rest.append(i) } }
+    for i in rest.span() { ordered.append(list[i]) }
+    return .ok(GlyphsFont(tree: tree, version: Int(tree.amount(0, ".formatVersion", 2.0)), glyphs: core.freeze(consume ordered)))
+}
+func parameter(_ t: borrowing Tree, _ node: Int, _ name: StaticString) -> Int {
+    var at = t.first(t.get(node, "customParameters"))
+    while at >= 0 {
+        if t.is_word(t.get(at, "name"), name) && !t.yes(at, "disabled") { return t.get(at, "value") }
+        at = t.after(at)
+    }
+    return -1
+}
+func axis_location(_ t: borrowing Tree, _ node: Int, _ axis: text.String) -> f64? {
+    var at = t.first(parameter(t, node, "Axis Location"))
+    while at >= 0 {
+        if let name = t.words(at, "Axis"), name == axis { return t.number(t.get(at, "Location")) }
+        at = t.after(at)
+    }
+    return .none
+}
+struct GlyphsAxis { let name: text.String; let tag: text.String }
+
+func glyphs_axes(_ f: borrowing GlyphsFont) -> core.Array<GlyphsAxis> {
+    let t = f.tree
+    var out = core.buffer<GlyphsAxis>(capacity: 3)
+    var at = t.first(if f.version >= 3 { t.get(0, "axes") } else { parameter(t, 0, "Axes") })
+    let any = at >= 0 || f.version >= 3
+    while at >= 0 {
+        let name = t.words(at, if f.version >= 3 { "name" } else { "Name" }) ?? named("Axis")
+        var tag = t.words(at, if f.version >= 3 { "tag" } else { "Tag" }) ?? named("")
+        if tag.byte_count() != 4 { var own_tag = make_text(); put_format(&own_tag, "AX\(out.count() / 10)\(out.count() % 10)"); tag = finish_text(consume own_tag) }
+        out.append(GlyphsAxis(name: name, tag: tag))
+        at = t.after(at)
+    }
+    if !any {
+        out.append(GlyphsAxis(name: named("Weight"), tag: named("wght")))
+        out.append(GlyphsAxis(name: named("Width"), tag: named("wdth")))
+        out.append(GlyphsAxis(name: named("Custom"), tag: named("XXXX")))
+    }
+    return core.freeze(consume out)
+}
+func design_values(_ f: borrowing GlyphsFont, _ node: Int, _ count: Int, _ style: Bool) -> core.Array<f64> {
+    let t = f.tree
+    var out = core.buffer<f64>(capacity: count)
+    let usual: [f64; 3] = [100.0, 100.0, 0.0]
+    if f.version >= 3 {
+        let list = t.get(node, "axesValues")
+        for i in 0..<count { out.append(t.number(t.item(list, i)) ?? (if i < 3 { usual[i] } else { 0.0 })) }
+        return core.freeze(consume out)
+    }
+    let names: [StaticString; 6] = ["weightValue", "widthValue", "customValue", "customValue1", "customValue2", "customValue3"]
+    let styles: [StaticString; 6] = ["interpolationWeight", "interpolationWidth", "interpolationCustom", "interpolationCustom1", "interpolationCustom2", "interpolationCustom3"]
+    for i in 0..<count { out.append(if i < 6 { t.amount(node, if style { styles[i] } else { names[i] }, if i < 3 { usual[i] } else { 0.0 }) } else { 0.0 }) }
+    return core.freeze(consume out)
+}
+func style_class(_ word: text.String, _ width: Bool) -> f64? {
+    var plain = core.buffer<u8>(capacity: word.byte_count())
+    for b in text.bytes(word.view()) { if b != 32 { plain.append(b) } }
+    let weights: [(StaticString, f64); 17] = [("Thin", 100.0), ("ExtraLight", 200.0), ("UltraLight", 200.0), ("Light", 300.0), ("Normal", 400.0), ("Regular", 400.0), ("Medium", 500.0), ("DemiBold", 600.0), ("SemiBold", 600.0), ("Bold", 700.0),
+        ("UltraBold", 800.0), ("ExtraBold", 800.0), ("Black", 900.0), ("Heavy", 900.0), ("", 400.0), ("Hairline", 100.0), ("Book", 400.0)]
+    let widths: [(StaticString, f64); 12] = [("UltraCondensed", 50.0), ("ExtraCondensed", 62.5), ("Condensed", 75.0), ("SemiCondensed", 87.5), ("Medium(normal)", 100.0), ("SemiExpanded", 112.5), ("Expanded", 125.0), ("ExtraExpanded", 150.0), ("UltraExpanded", 200.0), ("", 100.0), ("Normal", 100.0), ("Medium", 100.0)]
+    if width { for w in widths { if core.bytes_equal(plain.span(), core.string_bytes(w.0)) { return .some(w.1) } } } else { for w in weights { if core.bytes_equal(plain.span(), core.string_bytes(w.0)) { return .some(w.1) } } }
+    return .none
+}
+func class_value(_ n: f64, _ width: Bool) -> f64 {
+    let widths: [f64; 9] = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0]
+    return if width && n >= 1.0 && n <= 9.0 { widths[Int(n) - 1] } else { n }
+}
+func style_value(_ f: borrowing GlyphsFont, _ node: Int, _ width: Bool) -> f64 {
+    let t = f.tree
+    if let n = t.number(parameter(t, node, if width { "widthClass" } else { "weightClass" })) { return class_value(n, width) }
+    let at = t.get(node, if width { "widthClass" } else { "weightClass" })
+    if let n = t.number(at) { return class_value(n, width) }
+    if let word = t.value(at), let n = style_class(word, width) { return n }
+    return if width { 100.0 } else { 400.0 }
+}
+func rounded16(_ v: f64) -> f64 { return core.floor(v * 65536.0 + 0.5) / 65536.0 }
+
+// Pairs of user and design values that rise together, cut or extended to the masters. None if that is not possible.
+func fitted_map(_ given: core.Buffer<(f64, f64)>, _ low: f64, _ high: f64, _ main: f64, _ extend: Bool) -> core.Array<(f64, f64)>? {
+    var points = consume given
+    var earlier = { [] (a: borrowing (f64, f64), b: borrowing (f64, f64)) -> Bool in return a.1 < b.1 || (a.1 == b.1 && a.0 < b.0) }
+    core.sort(points.mutable_span(), &earlier)
+    var clean = core.buffer<(f64, f64)>(capacity: points.count())
+    for p in points.span() {
+        let n = clean.count()
+        if n > 0 && clean[n - 1].0 == p.0 && clean[n - 1].1 == p.1 { continue }
+        if n > 0 && (p.0 <= clean[n - 1].0 || p.1 <= clean[n - 1].1) { return .none }
+        clean.append(p)
+    }
+    if clean.count() < 2 { return .none }
+    let list = core.freeze(consume clean)
+    let n = list.count()
+    var some = false
+    for p in list.span() { if p.1 >= low && p.1 <= high { some = true } }
+    if !some { return .none }
+    if !extend && (list[0].1 > low || list[n - 1].1 < high) { return .none }
+    let user = { [list, n] (design: f64) -> f64 in
+        var k = 1
+        while k < n - 1 && list[k].1 < design { k += 1 }
+        return rounded16(list[k - 1].0 + (design - list[k - 1].1) * (list[k].0 - list[k - 1].0) / (list[k].1 - list[k - 1].1))
+    }
+    var out = core.buffer<(f64, f64)>(capacity: n + 3)
+    for p in list.span() { if p.1 >= low && p.1 <= high { out.append(p) } }
+    for wanted in [low, high, main] {
+        var known = false
+        for p in out.span() { if p.1 == wanted { known = true } }
+        if !known { out.append((user(wanted), wanted)) }
+    }
+    core.sort(out.mutable_span(), &earlier)
+    return .some(core.freeze(consume out))
+}
+func is_same(_ map: ReadSpan<(f64, f64)>) -> Bool { for m in map { if m.0 != m.1 { return false } }; return true }
+
+func glyphs_axis(_ f: borrowing GlyphsFont, _ a: GlyphsAxis, _ index: Int, _ masters: ReadSpan<Int>, _ styles: ReadSpan<Int>, _ count: Int, _ main: Int) -> Axis {
+    let t = f.tree
+    var low = 1.0e9
+    var high = -1.0e9
+    var middle = 0.0
+    var located = true
+    var points = core.buffer<(f64, f64)>(capacity: 8)
+    for i in 0..<masters.count {
+        let d = design_values(f, masters[i], count, false)[index]
+        low = core.min(low, d)
+        high = core.max(high, d)
+        if i == main { middle = d }
+        if let user = axis_location(t, masters[i], a.name) { points.append((user, d)) } else { located = false }
+    }
+    // Font-wide maps win. Then come the places that all masters give, and then the weights and widths of the styles.
+    let maps = parameter(t, 0, "Axis Mappings")
+    var map: core.Array<(f64, f64)>? = .none
+    let tag = text.bytes(a.tag.view())
+    if maps >= 0 {
+        var at = t.first(maps)
+        while at >= 0 {
+            if t.key(at) == a.tag {
+                var pairs = core.buffer<(f64, f64)>(capacity: 8)
+                var m = t.first(at)
+                while m >= 0 { let k = t.key(m); if let from = core.parse_float64(text.bytes(k.view())), let to = t.number(m) { pairs.append((from, to)) }; m = t.after(m) }
+                map = fitted_map(consume pairs, low, high, middle, true)
+            }
+            at = t.after(at)
+        }
+    } else if located {
+        var all = copied(points.span())
+        for s in styles { if let user = axis_location(t, s, a.name) { all.append((user, design_values(f, s, count, true)[index])) } }
+        map = fitted_map(consume all, low, high, middle, true)
+        // Styles that contradict the masters do not count.
+        if !core.is_some(map) { map = fitted_map(consume points, low, high, middle, true) }
+    } else if core.bytes_equal(tag, core.string_bytes("wght")) || core.bytes_equal(tag, core.string_bytes("wdth")) {
+        let width = core.bytes_equal(tag, core.string_bytes("wdth"))
+        var pairs = core.buffer<(f64, f64)>(capacity: styles.count)
+        for s in styles { pairs.append((axis_location(t, s, a.name) ?? style_value(f, s, width), design_values(f, s, count, true)[index])) }
+        if !is_same(pairs.span()) {
+            map = fitted_map(consume pairs, low, high, middle, true)
+            if let m = map, m[0].0 < 1.0 || (!width && m[m.count() - 1].0 > 1000.0) { map = .none }
+        }
+    }
+    guard let m = map, !is_same(m.span()) else { return Axis(name: a.name, tag: a.tag, minimum: low, usual: middle, maximum: high, map: empty_array<(f64, f64)>()) }
+    var usual = m[0].0
+    for p in m.span() { if p.1 == middle { usual = p.0 } }
+    return Axis(name: a.name, tag: a.tag, minimum: m[0].0, usual: usual, maximum: m[m.count() - 1].0, map: m)
+}
+func split_words(_ value: text.View) -> core.Array<text.String> {
+    var out = core.buffer<text.String>(capacity: 4)
+    let b = text.bytes(value)
+    var p = 0
+    while p < b.count {
+        while p < b.count && b[p] <= 32 { p += 1 }
+        let start = p
+        while p < b.count && b[p] > 32 { p += 1 }
+        if p > start, case .ok(let word) = text.slice(value, range: text.ByteRange(start: start, end: p)) { out.append(own(word)) }
+    }
+    return core.freeze(consume out)
+}
+func joined_words(_ list: ReadSpan<text.String>) -> text.String {
+    var out = make_text()
+    for i in 0..<list.count { if i > 0 { put_literal(&out, " ") }; put_view(&out, list[i].view()) }
+    return finish_text(consume out)
+}
+func has_word(_ list: ReadSpan<text.String>, _ word: text.String) -> Bool { for w in list { if w == word { return true } }; return false }
+
+func master_name(_ f: borrowing GlyphsFont, _ node: Int) -> text.String {
+    let t = f.tree
+    if let name = t.value(parameter(t, node, "Master Name")), name.byte_count() > 0 { return name }
+    if let name = t.words(node, "name"), name.byte_count() > 0 { return name }
+    var parts = core.buffer<text.String>(capacity: 4)
+    for key in ["width", "weight", "custom"] { if let w = t.words(node, key), w.byte_count() > 0, !same(w.view(), "Regular") { parts.append(w) } }
+    let slanted = t.amount(node, "italicAngle", 0.0) != 0.0
+    if slanted {
+        var said = false
+        for p in parts.span() { for w in split_words(p.view()).span() { if same(w.view(), "Italic") || same(w.view(), "Oblique") { said = true } } }
+        if !said { parts.append(named("Italic")) }
+    }
+    return if parts.count() == 0 { named("Regular") } else { joined_words(parts.span()) }
+}
+func main_master(_ f: borrowing GlyphsFont, _ nodes: ReadSpan<Int>, _ names: ReadSpan<text.String>) -> Int {
+    let t = f.tree
+    if let id = t.value(parameter(t, 0, "Variable Font Origin")) { for i in 0..<nodes.count { if let own_id = t.words(nodes[i], "id"), own_id == id { return i } } }
+    if let name = t.value(parameter(t, 0, "Variation Font Origin")) { for i in 0..<names.count { if names[i] == name { return i } } }
+    var shared = core.buffer<text.String>(capacity: 4)
+    for w in split_words(names[0].view()).span() { shared.append(w) }
+    for n in names {
+        var next = core.buffer<text.String>(capacity: 4)
+        for w in split_words(n.view()).span() { if has_word(shared.span(), w) { next.append(w) } }
+        shared = consume next
+    }
+    let base = if shared.count() == 0 { named("Regular") } else { joined_words(shared.span()) }
+    for i in 0..<names.count { if names[i] == base { return i } }
+    for i in 0..<names.count {
+        var rest = core.buffer<text.String>(capacity: 4)
+        for w in split_words(names[i].view()).span() { if !same(w.view(), "Regular") { rest.append(w) } }
+        if joined_words(rest.span()) == base { return i }
+    }
+    return 0
+}
+func glyphs_spot(_ t: borrowing Tree, _ node: Int, _ usual: Spot) -> Spot {
+    if t.is_kind(node, .list) { return Spot(x: t.number(t.item(node, 0)) ?? usual.x, y: t.number(t.item(node, 1)) ?? usual.y) }
+    if let value = t.value(node) { let n = numbers_in(value); if n.count() >= 2 { return Spot(x: n[0], y: n[1]) }; if n.count() == 1 { return Spot(x: n[0], y: n[0]) } }
+    return usual
+}
+func numbers_in(_ value: text.String) -> core.Array<f64> {
+    var out = core.buffer<f64>(capacity: 6)
+    let b = text.bytes(value.view())
+    var p = 0
+    while p < b.count {
+        while p < b.count && (b[p] <= 32 || b[p] == b',' || b[p] == b'{' || b[p] == b'}') { p += 1 }
+        let start = p
+        while p < b.count && b[p] > 32 && b[p] != b',' && b[p] != b'{' && b[p] != b'}' { p += 1 }
+        if p > start { out.append(core.parse_float64(b[start..<p]) ?? 0.0) }
+    }
+    return core.freeze(consume out)
+}
+func glyphs_node(_ t: borrowing Tree, _ node: Int) -> Node? {
+    var x = 0.0
+    var y = 0.0
+    var kind: PointKind = .line
+    var smooth = false
+    if t.is_kind(node, .list) {
+        guard let px = t.number(t.item(node, 0)), let py = t.number(t.item(node, 1)), let word = t.value(t.item(node, 2)) else { return .none }
+        x = px
+        y = py
+        let b = text.bytes(word.view())
+        if b.count == 0 { return .none }
+        kind = if b[0] == b'o' { .control } else if b[0] == b'c' { .curve } else if b[0] == b'q' { .quadratic } else { .line }
+        smooth = b.count > 1 && b[1] == b's'
+    } else {
+        guard let value = t.value(node) else { return .none }
+        let w = split_words(value.view())
+        if w.count() < 3 { return .none }
+        guard let px = core.parse_float64(text.bytes(w[0].view())), let py = core.parse_float64(text.bytes(w[1].view())) else { return .none }
+        x = px
+        y = py
+        kind = if same(w[2].view(), "OFFCURVE") { .control } else if same(w[2].view(), "CURVE") { .curve } else if same(w[2].view(), "QCURVE") { .quadratic } else { .line }
+        smooth = w.count() > 3 && same(w[3].view(), "SMOOTH")
+    }
+    if core.abs(x) > 1.0e6 || core.abs(y) > 1.0e6 { return .none }
+    return .some(Node(x: x, y: y, kind: kind, smooth: smooth && kind != .control))
+}
+func glyphs_guides(_ t: borrowing Tree, _ node: Int) -> core.Array<Guide> {
+    var out = core.buffer<Guide>(capacity: 0)
+    var at = t.first(if t.get(node, "guides") >= 0 { t.get(node, "guides") } else { t.get(node, "guideLines") })
+    while at >= 0 {
+        let p = glyphs_spot(t, if t.get(at, "pos") >= 0 { t.get(at, "pos") } else { t.get(at, "position") }, Spot())
+        var angle = t.amount(at, "angle", 0.0)
+        // UFO counts from 0 to 360.
+        while angle < 0.0 { angle += 360.0 }
+        while angle > 360.0 { angle -= 360.0 }
+        out.append(Guide(x: .some(p.x), y: .some(p.y), angle: .some(angle), name: t.words(at, "name")))
+        at = t.after(at)
+    }
+    return core.freeze(consume out)
+}
+func glyphs_layer(_ t: borrowing Tree, _ layer: Int, _ name: text.String, _ smart: borrowing core.HashSet<text.String>, _ left_out: inout LeftOut) -> Glyph {
+    var g = blank_glyph(name, width: core.min(1.0e6, core.max(0.0, t.amount(layer, "width", 600.0))))
+    var contours = core.buffer<Contour>(capacity: 4)
+    var parts = core.buffer<Component>(capacity: 0)
+    for key in ["shapes", "paths", "components"] {
+        var at = t.first(t.get(layer, key))
+        while at >= 0 {
+            let shape = at
+            at = t.after(at)
+            if let base = t.value(if t.get(shape, "ref") >= 0 { t.get(shape, "ref") } else { t.get(shape, "name") }), t.get(shape, "nodes") < 0 {
+                var place = placed_by(glyphs_spot(t, t.get(shape, "scale"), Spot(x: 1.0, y: 1.0)), t.amount(shape, "angle", 0.0), glyphs_slant(t, t.get(shape, "slant")), glyphs_spot(t, t.get(shape, "pos"), Spot()))
+                if let m = t.words(shape, "transform") { let n = numbers_in(m); if n.count() == 6 { place = Placement(xx: n[0], xy: n[1], yx: n[2], yy: n[3], dx: n[4], dy: n[5]) } }
+                if smart.contains(base) && t.first(t.get(shape, "piece")) >= 0 { left_out.smart += 1 }
+                parts.append(Component(base: base, place: place))
+                continue
+            }
+            let nodes = t.get(shape, "nodes")
+            if nodes < 0 { continue }
+            var points = core.buffer<Node>(capacity: 16)
+            var good = true
+            var n = t.first(nodes)
+            while n >= 0 { if let p = glyphs_node(t, n) { points.append(p) } else { good = false }; n = t.after(n) }
+            if points.count() == 0 && good { continue }
+            let closed = t.yes(shape, "closed")
+            if closed && points.count() > 1 {
+                // The first point is the last in the file.
+                var turned = core.buffer<Node>(capacity: points.count())
+                turned.append(points[points.count() - 1])
+                for i in 0..<(points.count() - 1) { turned.append(points[i]) }
+                points = consume turned
+            }
+            if good, let c = imported_contour(points.span(), closed) { contours.append(c) } else { left_out.contours += 1 }
+        }
+    }
+    var anchors = core.buffer<Anchor>(capacity: 2)
+    var at = t.first(t.get(layer, "anchors"))
+    while at >= 0 {
+        let p = glyphs_spot(t, if t.get(at, "pos") >= 0 { t.get(at, "pos") } else { t.get(at, "position") }, Spot())
+        anchors.append(Anchor(x: p.x, y: p.y, name: t.words(at, "name")))
+        at = t.after(at)
+    }
+    g.contours = core.freeze(consume contours)
+    g.components = core.freeze(consume parts)
+    g.anchors = core.freeze(consume anchors)
+    g.guides = glyphs_guides(t, layer)
+    // This anchor says where the drawing begins. Glyphs moves the drawing there when it exports.
+    for a in g.anchors.span() { if let name = a.name, same(name.view(), "*origin") { return moved_to_origin(g, a.x, a.y) } }
+    return g
+}
+func moved_to_origin(_ glyph: Glyph, _ x: f64, _ y: f64) -> Glyph {
+    var g = glyph
+    var contours = core.buffer<Contour>(capacity: g.contours.count())
+    for c in g.contours.span() {
+        var points = core.buffer<Node>(capacity: c.nodes.count())
+        for p in c.nodes.span() { var q = p; q.x -= x; q.y -= y; points.append(q) }
+        contours.append(Contour(nodes: core.freeze(consume points)))
+    }
+    var parts = core.buffer<Component>(capacity: g.components.count())
+    for c in g.components.span() { var moved = c; moved.place = c.place.then(Placement(dx: -x, dy: -y)); parts.append(moved) }
+    var anchors = core.buffer<Anchor>(capacity: g.anchors.count())
+    for a in g.anchors.span() {
+        if let name = a.name, same(name.view(), "*origin") { continue }
+        var moved = a
+        moved.x -= x
+        moved.y -= y
+        anchors.append(moved)
+    }
+    g.contours = core.freeze(consume contours)
+    g.components = core.freeze(consume parts)
+    g.anchors = core.freeze(consume anchors)
+    return g
+}
+func glyphs_slant(_ t: borrowing Tree, _ node: Int) -> Spot {
+    if let n = t.number(node) { return Spot(x: n) }
+    return glyphs_spot(t, node, Spot())
+}
+func glyphs_codes(_ t: borrowing Tree, _ node: Int, _ base: Int) -> core.Array<Int> {
+    var out = core.buffer<Int>(capacity: 1)
+    let at = t.get(node, "unicode")
+    if t.is_kind(at, .list) {
+        var i = t.first(at)
+        while i >= 0 { if let v = t.value(i), let c = whole_number(text.bytes(v.view()), base) { add_code(&out, c) }; i = t.after(i) }
+    } else if let v = t.value(at) {
+        let b = text.bytes(v.view())
+        var start = 0
+        for i in 0...b.count {
+            if i < b.count && b[i] != b',' { continue }
+            var from = start
+            while from < i && b[from] <= 32 { from += 1 }
+            if from < i, let c = whole_number(b[from..<i], base) { add_code(&out, c) }
+            start = i + 1
+        }
+    }
+    return core.freeze(consume out)
+}
+func add_code(_ out: inout core.Buffer<Int>, _ code: Int) {
+    if code < 0 || code > 0x10FFFF { return }
+    for c in out.span() { if c == code { return } }
+    out.append(code)
+}
+func glyphs_info(_ f: borrowing GlyphsFont, _ node: Int, _ family: text.String, _ name: text.String) -> FontInfo {
+    let t = f.tree
+    var out = FontInfo(family: family, style: name, units: core.max(16.0, core.min(16384.0, t.amount(0, "unitsPerEm", 1000.0))))
+    out.guides = .some(glyphs_guides(t, node))
+    if f.version < 3 {
+        out.ascender = t.amount(node, "ascender", 800.0)
+        out.descender = t.amount(node, "descender", -200.0)
+        out.x_height = t.amount(node, "xHeight", 500.0)
+        out.cap_height = t.amount(node, "capHeight", 700.0)
+        return out
+    }
+    let values = t.get(node, "metricValues")
+    var seen = [false, false, false, false]
+    var any = [false, false, false, false]
+    let kinds: [StaticString; 4] = ["ascender", "descender", "x-height", "cap height"]
+    var at = t.first(t.get(0, "metrics"))
+    var i = 0
+    while at >= 0 {
+        // Metrics with a filter are for some glyphs only, and used where there is no other.
+        let general = t.get(at, "filter") < 0
+        for k in 0..<4 {
+            if seen[k] || (!general && any[k]) || !t.is_word(t.get(at, "type"), kinds[k]) { continue }
+            if general { seen[k] = true }
+            any[k] = true
+            let v = t.amount(t.item(values, i), "pos", 0.0)
+            if k == 0 { out.ascender = v } else if k == 1 { out.descender = v } else if k == 2 { out.x_height = v } else { out.cap_height = v }
+        }
+        i += 1
+        at = t.after(at)
+    }
+    return out
+}
+func glyphs_slope(_ f: borrowing GlyphsFont, _ node: Int) -> f64 {
+    let t = f.tree
+    if f.version < 3 { return t.amount(node, "italicAngle", 0.0) }
+    var at = t.first(t.get(0, "metrics"))
+    var i = 0
+    while at >= 0 {
+        if t.is_word(t.get(at, "type"), "italic angle") && t.get(at, "filter") < 0 { return t.amount(t.item(t.get(node, "metricValues"), i), "pos", 0.0) }
+        i += 1
+        at = t.after(at)
+    }
+    return 0.0
+}
+func after_start(_ value: text.String, _ start: StaticString) -> text.String? {
+    if !starts_with(value.view(), start) { return .none }
+    guard case .ok(let rest) = text.slice(value.view(), range: text.ByteRange(start: core.string_bytes(start).count, end: value.byte_count())) else { return .none }
+    return .some(own(rest))
+}
+func at_name(_ value: text.String) -> text.String { var out = make_text(); put_literal(&out, "@"); put_view(&out, value.view()); return finish_text(consume out) }
+
+struct GlyphsKerning {
+    var pairs: core.Buffer<(text.String, text.String, f64)>
+    // Glyphs and groups that are kerned from right to left, where the groups of a glyph change sides.
+    var turned: core.HashSet<text.String>
+    var turned_first: core.HashSet<text.String>
+    var turned_second: core.HashSet<text.String>
+}
+extension GlyphsKerning {
+    mutating func read(_ t: borrowing Tree, _ list: Int, _ id: text.String, _ backward: Bool) {
+        var m = t.first(list)
+        while m >= 0 {
+            let master = m
+            m = t.after(m)
+            if t.key(master) != id { continue }
+            var a = t.first(master)
+            while a >= 0 {
+                let first = t.key(a)
+                let one_side = after_start(first, if backward { "@MMK_R_" } else { "@MMK_L_" })
+                if backward { if let g = one_side { _ = self.turned_first.insert(g) } else { _ = self.turned.insert(first) } }
+                var b = t.first(a)
+                while b >= 0 {
+                    let second = t.key(b)
+                    let other = after_start(second, if backward { "@MMK_L_" } else { "@MMK_R_" })
+                    if backward { if let g = other { _ = self.turned_second.insert(g) } else { _ = self.turned.insert(second) } }
+                    if let v = t.number(b) { self.pairs.append((if let g = one_side { at_name(g) } else { first }, if let g = other { at_name(g) } else { second }, v)) }
+                    b = t.after(b)
+                }
+                a = t.after(a)
+            }
+        }
+    }
+}
+struct NameLists {
+    var names: core.HashMap<text.String, Int>
+    var lists: core.Buffer<core.Buffer<text.String>>
+    var labels: core.Buffer<text.String>
+    mutating func add(_ group: text.String, _ glyph: text.String) {
+        var i = self.lists.count()
+        if let k = self.names.get(group) { i = k.pointee } else { _ = self.names.insert(group, i); self.labels.append(group); self.lists.append(core.buffer<text.String>(capacity: 4)) }
+        self.lists[i].append(glyph)
+    }
+    func finished() -> core.Array<(text.String, core.Array<text.String>)> {
+        var out = core.buffer<(text.String, core.Array<text.String>)>(capacity: self.lists.count())
+        for i in 0..<self.lists.count() { out.append((self.labels[i], core.freeze(copied(self.lists[i].span())))) }
+        return core.freeze(consume out)
+    }
+}
+func name_lists() -> NameLists { return NameLists(names: core.hash_map<text.String, Int>(capacity: 64), lists: core.buffer<core.Buffer<text.String>>(capacity: 64), labels: core.buffer<text.String>(capacity: 64)) }
+
+func glyphs_features(_ t: borrowing Tree) -> text.String {
+    var out = make_text()
+    for key in ["classes", "featurePrefixes", "features"] {
+        var at = t.first(t.get(0, key))
+        while at >= 0 {
+            let part = at
+            at = t.after(at)
+            if t.yes(part, "disabled") { continue }
+            guard let code = t.words(part, "code"), let name = t.value(if t.get(part, "tag") >= 0 { t.get(part, "tag") } else { t.get(part, "name") }) else { continue }
+            if same(text.literal(key), "featurePrefixes") { put_view(&out, code.view()); put_literal(&out, "\n\n"); continue }
+            if same(text.literal(key), "classes") {
+                if !starts_with(name.view(), "@") { put_literal(&out, "@") }
+                put_view(&out, name.view())
+                put_literal(&out, " = [ ")
+                put_view(&out, code.view())
+                put_literal(&out, "\n];\n\n")
+                continue
+            }
+            put_literal(&out, "feature ")
+            put_view(&out, name.view())
+            put_literal(&out, " {\n")
+            put_view(&out, code.view())
+            // Glyphs adds the font's kerning after rules of its own.
+            if same(name.view(), "kern") && !t.yes(part, "automatic") && !contains_text(text.bytes(code.view()), core.string_bytes("# Automatic Code")) { put_literal(&out, "\n# Automatic Code") }
+            put_literal(&out, "\n} ")
+            put_view(&out, name.view())
+            put_literal(&out, ";\n\n")
+        }
+    }
+    return finish_text(consume out)
+}
+func glyphs_property(_ f: borrowing GlyphsFont, _ old: StaticString, _ new: StaticString) -> text.String? {
+    let t = f.tree
+    if f.version < 3 { return t.words(0, old) }
+    var at = t.first(t.get(0, "properties"))
+    while at >= 0 {
+        if t.is_word(t.get(at, "key"), new) || t.is_word(t.get(at, "key"), old) {
+            if let v = t.words(at, "value") { return .some(v) }
+            return t.words(t.first(t.get(at, "values")), "value")
+        }
+        at = t.after(at)
+    }
+    return .none
+}
+func nonspacing(_ f: borrowing GlyphsFont) -> core.HashSet<text.String> {
+    var out = core.hash_set<text.String>(capacity: 64)
+    // Variants come second, when the glyphs that they vary are known.
+    for _ in 0..<2 {
+        for e in f.glyphs.span() {
+            guard let name = e.tree.words(e.node, "glyphname") else { continue }
+            let kind = e.tree.words(e.node, "category")
+            if let k = kind, !same(k.view(), "Mark") { continue }
+            if let finer = e.tree.words(e.node, "subCategory") {
+                if same(finer.view(), "Nonspacing") { _ = out.insert(name) }
+                continue
+            }
+            // A mark of no further kind keeps its width, unless its name says more.
+            if core.is_some(kind) { if sounds_like_mark(name.view(), false) { _ = out.insert(name) }; continue }
+            let codes = glyphs_codes(e.tree, e.node, if f.version >= 3 { 10 } else { 16 })
+            let mark = if codes.count() > 0 { ottotext.is_combining_mark(codes[0]) && !ottotext.is_spacing_mark(codes[0]) || codes[0] == 0xF6C3 }
+                else { named_mark(name.view(), out) || sounds_like_mark(name.view(), has_mark_anchor(e.tree, e.node)) }
+            if mark { _ = out.insert(name) }
+        }
+    }
+    return consume out
+}
+// "acutecomb.case" and "brevecomb-cy" are marks if "acutecomb" and "brevecomb" are.
+func named_mark(_ name: text.View, _ marks: borrowing core.HashSet<text.String>) -> Bool {
+    let b = text.bytes(name)
+    for i in 1..<core.max(1, b.count) {
+        if b[i] != b'.' && b[i] != b'-' && b[i] != b'_' { continue }
+        if case .ok(let base) = text.slice(name, range: text.ByteRange(start: 0, end: i)), marks.contains(own(base)) { return true }
+    }
+    return false
+}
+// Names of accents without a character, such as "dotabove-ar". Capital letters start the names of letters.
+func sounds_like_mark(_ name: text.View, _ anchored: Bool) -> Bool {
+    let b = text.bytes(name)
+    var end = 0
+    while end < b.count && (end == 0 || (b[end] != b'.' && b[end] != b'-')) { end += 1 }
+    if end == 0 || (b[0] >= b'A' && b[0] <= b'Z') { return false }
+    let ends = { [name, end] (word: StaticString) -> Bool in
+        let b = text.bytes(name)
+        let w = core.string_bytes(word)
+        return end > w.count && core.bytes_equal(b[(end - w.count)..<end], w)
+    }
+    if anchored && ends("comb") { return true }
+    if end + 3 <= b.count && core.bytes_equal(b[end..<(end + 3)], core.string_bytes("-ar")) {
+        for start in ["dot", "twodots", "threedots", "fourdots", "hamzaabove", "hamzabelow", "hamzacenter", "shadda", "wasla"] { if starts_with(name, start) { return true } }
+    }
+    // Without a script, such a name can be a sign of its own.
+    if end == b.count || b[end] != b'-' || !(ends("above") || ends("below")) { return false }
+    return anchored
+}
+func has_mark_anchor(_ t: borrowing Tree, _ node: Int) -> Bool {
+    let anchors = t.get(t.first(t.get(node, "layers")), "anchors")
+    var at = t.first(anchors)
+    while at >= 0 { if let name = t.words(at, "name"), starts_with(name.view(), "_") { return true }; at = t.after(at) }
+    return false
+}
+func convert_glyphs(_ f: borrowing GlyphsFont) -> Result<Imported, Problem> {
+    let t = f.tree
+    if !t.is_kind(0, .dictionary) || t.get(0, "fontMaster") < 0 { return .err(problem(.malformed, "This is not a Glyphs file")) }
+    if f.version > 3 { return .err(problem(.unsupported, "This version of the Glyphs format is not supported")) }
+    let family = t.words(0, "familyName") ?? named("Unnamed")
+    let axes = glyphs_axes(f)
+    var nodes = core.buffer<Int>(capacity: 4)
+    var names = core.buffer<text.String>(capacity: 4)
+    var ids = core.buffer<text.String>(capacity: 4)
+    var at = t.first(t.get(0, "fontMaster"))
+    while at >= 0 {
+        nodes.append(at)
+        names.append(master_name(f, at))
+        // Files with one master from old versions do not name it.
+        ids.append(t.words(at, "id") ?? named("UUID0"))
+        at = t.after(at)
+    }
+    if nodes.count() == 0 { return .err(problem(.unsupported, "This font has no masters")) }
+    let main = main_master(f, nodes.span(), names.span())
+    var styles = core.buffer<Int>(capacity: 8)
+    var instances = core.buffer<Instance>(capacity: 8)
+    at = t.first(t.get(0, "instances"))
+    while at >= 0 {
+        let off = t.is_word(t.get(at, "exports"), "0") || t.is_word(t.get(at, "active"), "0") || t.is_word(t.get(at, "type"), "variable")
+        if !off { styles.append(at); instances.append(Instance(name: t.words(at, "name") ?? named("Regular"), place: design_values(f, at, axes.count(), true))) }
+        at = t.after(at)
+    }
+    var used = core.buffer<Axis>(capacity: axes.count())
+    for i in 0..<axes.count() { used.append(glyphs_axis(f, axes[i], i, nodes.span(), styles.span(), axes.count(), main)) }
+    var left_out = LeftOut()
+    var smart = core.hash_set<text.String>(capacity: 16)
+    for e in f.glyphs.span() { if e.tree.first(e.tree.get(e.node, "partsSettings")) >= 0, let name = e.tree.words(e.node, "glyphname") { _ = smart.insert(name) } }
+    // Kerning first, since it decides which side a group is for.
+    var tables = core.buffer<GlyphsKerning>(capacity: nodes.count())
+    var turned = GlyphsKerning(pairs: core.buffer<(text.String, text.String, f64)>(capacity: 0), turned: core.hash_set<text.String>(capacity: 16), turned_first: core.hash_set<text.String>(capacity: 16), turned_second: core.hash_set<text.String>(capacity: 16))
+    for i in 0..<nodes.count() {
+        // A master can take its kerning from another one.
+        var id = ids[i]
+        if t.is_word(parameter(t, nodes[i], "Link Metrics With First Master"), "1") { id = ids[0] } else if let from = t.value(parameter(t, nodes[i], "Link Metrics With Master")) {
+            for k in 0..<ids.count() { if ids[k] == from || names[k] == from { id = ids[k]; break } }
+        }
+        turned.pairs.clear()
+        turned.read(t, if f.version >= 3 { t.get(0, "kerningLTR") } else { t.get(0, "kerning") }, id, false)
+        turned.read(t, t.get(0, "kerningRTL"), id, true)
+        tables.append(GlyphsKerning(pairs: core.replace(&turned.pairs, core.buffer<(text.String, text.String, f64)>(capacity: 64)), turned: core.hash_set<text.String>(capacity: 1), turned_first: core.hash_set<text.String>(capacity: 1), turned_second: core.hash_set<text.String>(capacity: 1)))
+    }
+    let marks = nonspacing(f)
+    var firsts = name_lists()
+    var seconds = name_lists()
+    var hidden = core.buffer<text.String>(capacity: 0)
+    var lists = core.buffer<core.Buffer<Glyph>>(capacity: nodes.count())
+    for _ in 0..<nodes.count() { lists.append(core.buffer<Glyph>(capacity: f.glyphs.count())) }
+    var known = core.hash_set<text.String>(capacity: f.glyphs.count() + 16)
+    for e in f.glyphs.span() {
+        let u = e.tree
+        guard let name = u.words(e.node, "glyphname"), valid_name(name.view()) else { return .err(u.fail(e.node, "A glyph has no usable name")) }
+        if known.contains(name) { return .err(Problem(kind: .malformed, detail: "Two glyphs have the same name", item: .some(name))) }
+        _ = known.insert(name)
+        if u.is_word(u.get(e.node, "export"), "0") { hidden.append(name) }
+        let left = u.value(if u.get(e.node, "kernLeft") >= 0 { u.get(e.node, "kernLeft") } else { u.get(e.node, "leftKerningGroup") })
+        let right = u.value(if u.get(e.node, "kernRight") >= 0 { u.get(e.node, "kernRight") } else { u.get(e.node, "rightKerningGroup") })
+        var backward = turned.turned.contains(name)
+        if let g = left, turned.turned_first.contains(g) { backward = true }
+        if let g = right, turned.turned_second.contains(g) { backward = true }
+        if let g = right { if backward { seconds.add(g, name) } else { firsts.add(g, name) } }
+        if let g = left { if backward { firsts.add(g, name) } else { seconds.add(g, name) } }
+        let codes = glyphs_codes(u, e.node, if f.version >= 3 { 10 } else { 16 })
+        var layer = u.first(u.get(e.node, "layers"))
+        while layer >= 0 {
+            let id = u.words(layer, "layerId") ?? named("UUID0")
+            var master = -1
+            for i in 0..<ids.count() { if ids[i] == id { master = i } }
+            if master < 0 { left_out.layers += 1 } else if !(lists[master].count() > 0 && lists[master][lists[master].count() - 1].name == name) {
+                var g = glyphs_layer(u, layer, name, smart, &left_out)
+                g.codes = codes
+                // Glyphs exports these without a width, so that accents do not push letters apart.
+                if marks.contains(name) { g.width = 0.0 }
+                let behind = u.get(layer, "background")
+                if behind >= 0 && u.first(behind) >= 0 {
+                    var b = glyphs_layer(u, behind, name, smart, &left_out)
+                    b.width = g.width
+                    if b.contours.count() + b.components.count() + b.anchors.count() > 0 { g.layers = one(LayerDrawing(layer: named(background_layer), glyph: b)) }
+                }
+                lists[master].append(g)
+            }
+            layer = u.after(layer)
+        }
+    }
+    let first_groups = firsts.finished()
+    let second_groups = seconds.finished()
+    var masters = core.buffer<ImportedMaster>(capacity: nodes.count())
+    for i in 0..<nodes.count() {
+        let glyphs = core.freeze(core.replace(&lists[i], core.buffer<Glyph>(capacity: 0)))
+        var info = glyphs_info(f, nodes[i], family, names[i])
+        info.kerning = imported_kerning(core.freeze(copied(tables[i].pairs.span())), first_groups, second_groups, glyphs.span())
+        masters.append(ImportedMaster(name: names[i], place: design_values(f, nodes[i], axes.count(), false), info: info, glyphs: glyphs, slant: -glyphs_slope(f, nodes[i])))
+    }
+    return .ok(Imported(family: family, axes: core.freeze(consume used), masters: core.freeze(consume masters), main: main, instances: core.freeze(consume instances), features: glyphs_features(t),
+        copyright: glyphs_property(f, "copyright", "copyrights"), designer: glyphs_property(f, "designer", "designers"), hidden: core.freeze(consume hidden), left_out: left_out))
+}

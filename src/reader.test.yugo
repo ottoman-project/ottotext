@@ -1,0 +1,24 @@
+import core
+import test
+
+@test
+func edirne_big_endian_reader() {
+    let bytes = b"\x00\x43\xff\xfe\x80\x00\xff\xff"
+    let reader = Reader(data: core.static_bytes(bytes), memo: nil)
+    test.expect_equal(reader.u16(0), .ok(67))
+    test.expect_equal(reader.i16(2), .ok(-2))
+    test.expect_equal(reader.u32(4), .ok(2147549183))
+    test.expect_equal(reader.i16(4), .ok(-32768))
+}
+
+@test
+func sarajevo_reader_rejects_ranges() {
+    let bytes = b"\x00\x43"
+    let reader = Reader(data: core.static_bytes(bytes), memo: nil)
+    test.expect_equal(reader.u16(1), .err(failure(.invalid_font, 1)))
+    test.expect_equal(reader.u32(0), .err(failure(.invalid_font, 0)))
+    test.expect_equal(reader.u16(-1), .err(failure(.invalid_font, -1)))
+    assert(!reader.contains(Int.max_value, 2))
+    assert(!reader.contains(0, Int.max_value))
+    assert(reader.contains(2, 0))
+}

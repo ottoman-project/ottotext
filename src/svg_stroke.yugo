@@ -1,0 +1,134 @@
+import core
+import math
+
+// A stroke as pieces that overlap: one box for each line, and a join or cap where lines meet or end.
+// Every piece turns the same way, so nonzero winding fills them as one shape.
+struct StrokeStyle {
+    let half: f64
+    let cap: Int = 0
+    let join: Int = 0
+    let miter: f64 = 4.0
+}
+const cap_round: Int = 1
+const cap_square: Int = 2
+const join_round: Int = 1
+const join_bevel: Int = 2
+const max_dashes: Int = 16384
+
+func stroke_piece(_ out: inout Outline, _ points: ReadSpan<Point>) -> Result<(), ShapeError> {
+    var area = 0.0
+    for i in 0..<points.count {
+        let a = points[i]
+        let b = points[(i + 1) % points.count]
+        area += a[0] * b[1] - a[1] * b[0]
+    }
+    if out.edges.count() + points.count > max_outline_elements { return .err(failure(.limit, 0)) }
+    for i in 0..<points.count {
+        let a = points[i]
+        let b = points[(i + 1) % points.count]
+        append(&out.edges, if area >= 0.0 { Edge(a: a, b: b) } else { Edge(a: b, b: a) })?
+    }
+    return .ok(())
+}
+func stroke_circle(_ out: inout Outline, _ center: Point, _ radius: f64) -> Result<(), ShapeError> {
+    let steps = core.max(8, core.min(128, Int(core.ceil(3.2 * core.sqrt(radius / core.max(out.tolerance, 1.0e-9))))))
+    var points = allocate<Point>(steps, core.system_allocator())?
+    for i in 0..<steps {
+        let angle = 6.283185307179586 * f64(i) / f64(steps)
+        append(&points, [center[0] + radius * math.cos(angle), center[1] + radius * math.sin(angle)])?
+    }
+    return stroke_piece(&out, points.span())
+}
+func stroke_line(_ out: inout Outline, _ line: ReadSpan<Point>, _ closed: Bool, _ style: StrokeStyle) -> Result<(), ShapeError> {
+    var points = allocate<Point>(line.count, core.system_allocator())?
+    for p in line {
+        if points.count() > 0 && path_distance(points[points.count() - 1], p) < 1.0e-9 { continue }
+        append(&points, p)?
+    }
+    if closed && points.count() > 1 && path_distance(points[0], points[points.count() - 1]) < 1.0e-9 {
+        points.truncate(count: points.count() - 1)
+    }
+    let n = points.count()
+    let half = style.half
+    if n == 0 { return .ok(()) }
+    if n == 1 {
+        // A line without length still has caps.
+        let p = points[0]
+        if style.cap == cap_round { return stroke_circle(&out, p, half) }
+        if style.cap != cap_square { return .ok(()) }
+        let square: [Point; 4] = [p + [-half, -half], p + [half, -half], p + [half, half], p + [-half, half]]
+        return stroke_piece(&out, core.read_span(square))
+    }
+    let lines = if closed && n > 2 { n } else { n - 1 }
+    var before: Point = [0.0, 0.0]
+    for i in 0..<(if lines == n { n + 1 } else { lines }) {
+        var a = points[i % n]
+        var b = points[(i + 1) % n]
+        let along = (b - a) * (1.0 / path_distance(a, b))
+        let side: Point = [-along[1] * half, along[0] * half]
+        if i > 0 {
+            let cross = before[0] * along[1] - before[1] * along[0]
+            let dot = before[0] * along[0] + before[1] * along[1]
+            let last: Point = [-before[1] * half, before[0] * half]
+            if style.join == join_round && dot < 0.99 { stroke_circle(&out, a, half)? }
+            else if core.abs(cross) > 1.0e-9 || dot < 0.0 {
+                let turn = if cross > 0.0 { -1.0 } else { 1.0 }
+                let p = a + last * turn
+                let q = a + side * turn
+                if style.join != join_bevel && dot > -0.999999 && core.sqrt(2.0 / (1.0 + dot)) <= style.miter {
+                    let corner: [Point; 4] = [a, p, a + (last + side) * (turn / (1.0 + dot)), q]
+                    stroke_piece(&out, core.read_span(corner))?
+                } else {
+                    let corner: [Point; 3] = [a, p, q]
+                    stroke_piece(&out, core.read_span(corner))?
+                }
+            }
+        }
+        before = along
+        if i == lines { break }
+        if lines != n {
+            if i == 0 { if style.cap == cap_round { stroke_circle(&out, a, half)? } else if style.cap == cap_square { a = a - along * half } }
+            if i + 1 == lines {
+                if style.cap == cap_round { stroke_circle(&out, b, half)? } else if style.cap == cap_square { b = b + along * half }
+            }
+        }
+        let bar: [Point; 4] = [a + side, a - side, b - side, b + side]
+        stroke_piece(&out, core.read_span(bar))?
+    }
+    return .ok(())
+}
+func stroke_dashes(_ out: inout Outline, _ line: ReadSpan<Point>, _ closed: Bool, _ style: StrokeStyle, _ lengths: ReadSpan<f64>,
+    _ offset: f64) -> Result<(), ShapeError> {
+    var total = 0.0
+    for n in lengths { total += n }
+    var reach = 0.0
+    let count = if closed { line.count + 1 } else { line.count }
+    for i in 1..<count { reach += path_distance(line[i - 1], line[i % line.count]) }
+    if !(total > 0.0) || reach / total * f64(lengths.count) > f64(max_dashes) { return stroke_line(&out, line, closed, style) }
+    // An odd list repeats with dashes and gaps exchanged.
+    let cycle = if lengths.count % 2 == 1 { total * 2.0 } else { total }
+    var left = offset - core.floor(offset / cycle) * cycle
+    var at = 0
+    while left >= lengths[at % lengths.count] && at < lengths.count * 4 { left -= lengths[at % lengths.count]; at += 1 }
+    left = lengths[at % lengths.count] - left
+    var piece = allocate<Point>(16, core.system_allocator())?
+    append(&piece, line[0])?
+    for i in 1..<count {
+        var a = line[i - 1]
+        let b = line[i % line.count]
+        var rest = path_distance(a, b)
+        while rest > left {
+            a = a + (b - a) * (left / rest)
+            rest -= left
+            if at % 2 == 0 { append(&piece, a)?; stroke_line(&out, piece.span(), false, style)? }
+            piece.truncate(count: 0)
+            append(&piece, a)?
+            at += 1
+            left = lengths[at % lengths.count]
+        }
+        left -= rest
+        append(&piece, b)?
+    }
+    if at % 2 == 0 && piece.count() > 1 { stroke_line(&out, piece.span(), false, style)? }
+    return .ok(())
+}

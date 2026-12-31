@@ -1,0 +1,107 @@
+import core
+import text
+
+struct ColorGlyph {
+    let first: Int
+    let count: Int
+}
+struct ColorLayer {
+    let glyph: Int
+    // No ink means the text color.
+    let ink: Ink?
+}
+const foreground_entry: Int = 0xffff
+// Layers can multiply the number of masks far beyond the shaped glyph count.
+const max_color_stamps: Int = 1024 * 1024
+
+extension FontFace {
+    // Report version 0 layers only. A version 1 table can hold them beside its graphs.
+    public func has_color_layers() -> Bool {
+        if !self.has_table(tag("COLR")) || !self.has_table(tag("CPAL")) { return false }
+        guard case .ok(let colr) = self.table(tag("COLR")), case .ok(let version) = colr.u16(0),
+            case .ok(let count) = colr.u16(2) else { return false }
+        return version <= 1 && count > 0
+    }
+    public func palette_count() -> Result<Int, ShapeError> {
+        if !self.has_table(tag("CPAL")) { return .ok(0) }
+        return self.table(tag("CPAL"))?.u16(4)
+    }
+    func color_glyph(_ glyph: Int) -> Result<ColorGlyph?, ShapeError> {
+        let colr = self.table(tag("COLR"))?
+        let count = colr.u16(2)?
+        let base = colr.u32(4)?
+        if !colr.contains(base, count * 6) { return .err(failure(.invalid_font, 4)) }
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if colr.u16(base + mid * 6)? < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        let p = base + lo * 6
+        if lo == count || colr.u16(p)? != glyph { return .ok(.none) }
+        let first = colr.u16(p + 2)?
+        let layers = colr.u16(p + 4)?
+        if first + layers > colr.u16(12)? { return .err(failure(.invalid_font, p)) }
+        return .ok(.some(ColorGlyph(first: first, count: layers)))
+    }
+    func color_layer(_ index: Int, _ palette: Int) -> Result<ColorLayer, ShapeError> {
+        let colr = self.table(tag("COLR"))?
+        let p = colr.u32(8)? + index * 4
+        let glyph = colr.u16(p)?
+        let entry = colr.u16(p + 2)?
+        if glyph >= self.glyph_count() { return .err(failure(.invalid_font, p)) }
+        if entry == foreground_entry { return .ok(ColorLayer(glyph: glyph, ink: .none)) }
+        return .ok(ColorLayer(glyph: glyph, ink: .some(palette_color(self, entry, palette)?)))
+    }
+}
+func palette_color(_ face: borrowing FontFace, _ entry: Int, _ palette: Int) -> Result<Ink, ShapeError> {
+    let cpal = face.table(tag("CPAL"))?
+    let palettes = cpal.u16(4)?
+    if entry >= cpal.u16(2)? || palettes == 0 { return .err(failure(.invalid_font, entry)) }
+    // An unavailable palette selects the font's default.
+    let selected = if palette < palettes { palette } else { 0 }
+    let record = cpal.u16(12 + selected * 2)? + entry
+    let color = cpal.u32(8)? + record * 4
+    if record >= cpal.u16(6)? || !cpal.contains(color, 4) { return .err(failure(.invalid_font, 12)) }
+    return .ok(Ink(red: cpal.data[color + 2], green: cpal.data[color + 1], blue: cpal.data[color], alpha: cpal.data[color + 3]))
+}
+
+func emoji_presentation(_ code: Int) -> Bool {
+    if code < 0x231a { return false }
+    let ranges = core.static_bytes(#embed_bytes("assets/emoji_presentation.bin"))
+    var lo = 0
+    var hi = ranges.count / 8
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if little32(ranges, mid * 8 + 4) <= code { lo = mid + 1 } else { hi = mid }
+    }
+    return lo * 8 < ranges.count && little32(ranges, lo * 8) <= code
+}
+
+enum Presentation: core.Equatable {
+    case unspecified
+    case text
+    case emoji
+}
+func presentation(_ grapheme: text.View) -> Result<Presentation, ShapeError> {
+    var result = Presentation.unspecified
+    var p = 0
+    while p < text.byte_count(grapheme) {
+        let c = core.map_error(text.scalar_at(grapheme, at: p), text_error)?
+        let code = Int(c.value)
+        if code == 0xfe0e { return .ok(.text) }
+        if code == 0xfe0f || emoji_presentation(code) { result = .emoji }
+        p = c.next
+    }
+    return .ok(result)
+}
+
+// Emoji prefer a color face over an earlier monochrome one. U+FE0E asks for the reverse.
+func choose_presented_face(_ fonts: ReadSpan<FontFace>, _ preferred: Int, _ grapheme: text.View, _ color: Bool)
+    -> Result<Int, ShapeError> {
+    if fonts[preferred].has_color() == color && covers(fonts[preferred], grapheme)? { return .ok(preferred) }
+    for i in 0..<fonts.count {
+        if i != preferred && fonts[i].has_color() == color && covers(fonts[i], grapheme)? { return .ok(i) }
+    }
+    return .ok(-1)
+}

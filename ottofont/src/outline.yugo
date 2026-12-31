@@ -1,0 +1,397 @@
+import core
+import math
+
+public struct Spot {
+    public var x: f64 = 0.0
+    public var y: f64 = 0.0
+    func plus(_ o: Spot) -> Spot { return Spot(x: self.x + o.x, y: self.y + o.y) }
+    func minus(_ o: Spot) -> Spot { return Spot(x: self.x - o.x, y: self.y - o.y) }
+    func times(_ k: f64) -> Spot { return Spot(x: self.x * k, y: self.y * k) }
+    func length() -> f64 { return core.sqrt(self.x * self.x + self.y * self.y) }
+    func toward(_ o: Spot, _ t: f64) -> Spot { return Spot(x: self.x + (o.x - self.x) * t, y: self.y + (o.y - self.y) * t) }
+}
+func spot(_ n: Node) -> Spot { return Spot(x: n.x, y: n.y) }
+func moved(_ n: Node, _ to: Spot) -> Node {
+    var out = n
+    out.x = to.x
+    out.y = to.y
+    return out
+}
+func snapped(_ p: Spot) -> Spot { return Spot(x: core.floor(p.x + 0.5), y: core.floor(p.y + 0.5)) }
+
+// From one point on the curve to the next. Control points follow the first point, wrapping around in closed contours.
+struct Segment {
+    let from: Int
+    let to: Int
+    let controls: Int
+}
+func segments(_ nodes: ReadSpan<Node>) -> core.Buffer<Segment> {
+    var out = core.buffer<Segment>(capacity: nodes.count)
+    let n = nodes.count
+    var start = 0
+    while start < n && nodes[start].kind == .control { start += 1 }
+    if start == n { return consume out }
+    var from = start
+    let steps = if nodes[0].kind == .move { n - 1 } else { n }
+    for k in 1..<(steps + 1) {
+        let i = (start + k) % n
+        if nodes[i].kind == .control { continue }
+        out.append(Segment(from: from, to: i, controls: (i - from - 1 + n) % n))
+        from = i
+    }
+    return consume out
+}
+// The curves of a segment. A quadratic one with several control points has points between them.
+enum Piece2 {
+    case line(Spot, Spot)
+    case quadratic(Spot, Spot, Spot)
+    case cubic(Spot, Spot, Spot, Spot)
+    func at(_ t: f64) -> Spot {
+        switch self {
+            case .line(let a, let b): return a.toward(b, t)
+            case .quadratic(let a, let b, let c): return a.toward(b, t).toward(b.toward(c, t), t)
+            case .cubic(let a, let b, let c, let d):
+                let p = cubic_at((a.x, a.y), (b.x, b.y), (c.x, c.y), (d.x, d.y), t)
+                return Spot(x: p.0, y: p.1)
+        }
+    }
+}
+func pieces(_ nodes: ReadSpan<Node>, _ s: Segment) -> core.Buffer<Piece2> {
+    var out = core.buffer<Piece2>(capacity: 2)
+    let a = spot(nodes[s.from])
+    let d = spot(nodes[s.to])
+    let n = nodes.count
+    if s.controls == 0 { out.append(.line(a, d)); return consume out }
+    let b = spot(nodes[(s.from + 1) % n])
+    if nodes[s.to].kind == .curve && s.controls == 2 {
+        out.append(.cubic(a, b, spot(nodes[(s.from + 2) % n]), d))
+        return consume out
+    }
+    var from = a
+    for k in 1..<(s.controls + 1) {
+        let c = spot(nodes[(s.from + k) % n])
+        let end = if k == s.controls { d } else { c.toward(spot(nodes[(s.from + k + 1) % n]), 0.5) }
+        out.append(.quadratic(from, c, end))
+        from = end
+    }
+    return consume out
+}
+struct Nearest {
+    let segment: Int
+    let piece: Int
+    let t: f64
+    let place: Spot
+    let distance: f64
+}
+const curve_samples: Int = 24
+func nearest(_ nodes: ReadSpan<Node>, _ p: Spot) -> Nearest? {
+    var best: Nearest? = .none
+    var least = f64.infinity
+    let all = segments(nodes)
+    for s in 0..<all.count() {
+        let list = pieces(nodes, all[s])
+        for k in 0..<list.count() {
+            let curve = list[k]
+            var t = 0.0
+            var low = f64.infinity
+            for i in 0...curve_samples {
+                let u = f64(i) / f64(curve_samples)
+                let d = curve.at(u).minus(p).length()
+                if d < low { low = d; t = u }
+            }
+            var a = core.max(0.0, t - 1.0 / f64(curve_samples))
+            var b = core.min(1.0, t + 1.0 / f64(curve_samples))
+            for _ in 0..<40 {
+                let u = a + (b - a) / 3.0
+                let v = b - (b - a) / 3.0
+                if curve.at(u).minus(p).length() < curve.at(v).minus(p).length() { b = v } else { a = u }
+            }
+            let q = curve.at((a + b) * 0.5)
+            let d = q.minus(p).length()
+            if d < least { least = d; best = .some(Nearest(segment: s, piece: k, t: (a + b) * 0.5, place: q, distance: d)) }
+        }
+    }
+    return best
+}
+func insert_point(_ nodes: ReadSpan<Node>, _ at: Nearest) -> (core.Array<Node>, Int) {
+    let all = segments(nodes)
+    let s = all[at.segment]
+    let list = pieces(nodes, s)
+    let n = nodes.count
+    var middle = core.buffer<Node>(capacity: 8)
+    var added = 0
+    for k in 0..<list.count() {
+        let here = k == at.piece
+        switch list[k] {
+            case .line(let a, let b): if here { let p = a.toward(b, at.t); added = middle.count(); middle.append(Node(x: p.x, y: p.y)) }
+            case .quadratic(let a, let b, let c):
+                if here {
+                    let p = a.toward(b, at.t)
+                    let q = b.toward(c, at.t)
+                    let on = p.toward(q, at.t)
+                    middle.append(Node(x: p.x, y: p.y, kind: .control))
+                    added = middle.count()
+                    middle.append(Node(x: on.x, y: on.y, kind: .quadratic, smooth: true))
+                    middle.append(Node(x: q.x, y: q.y, kind: .control))
+                } else { middle.append(Node(x: b.x, y: b.y, kind: .control)) }
+                // Halves of a split curve no longer meet their neighbors in the middle, so those points become real.
+                if k + 1 < list.count() && (here || k + 1 == at.piece) { middle.append(Node(x: c.x, y: c.y, kind: .quadratic, smooth: true)) }
+            case .cubic(let a, let b, let c, let d):
+                let ab = a.toward(b, at.t)
+                let bc = b.toward(c, at.t)
+                let cd = c.toward(d, at.t)
+                let l = ab.toward(bc, at.t)
+                let r = bc.toward(cd, at.t)
+                let on = l.toward(r, at.t)
+                middle.append(Node(x: ab.x, y: ab.y, kind: .control))
+                middle.append(Node(x: l.x, y: l.y, kind: .control))
+                added = middle.count()
+                middle.append(Node(x: on.x, y: on.y, kind: .curve, smooth: true))
+                middle.append(Node(x: r.x, y: r.y, kind: .control))
+                middle.append(Node(x: cd.x, y: cd.y, kind: .control))
+        }
+    }
+    var out = core.buffer<Node>(capacity: n + 4)
+    // Closed contours are written from the start of this segment on, which keeps wrapping simple.
+    if nodes[0].kind == .move {
+        for i in 0...s.from { out.append(nodes[i]) }
+        let index = out.count() + added
+        for m in middle.span() { out.append(m) }
+        for i in s.to..<n { out.append(nodes[i]) }
+        return (core.freeze(consume out), index)
+    }
+    out.append(nodes[s.from])
+    let index = out.count() + added
+    for m in middle.span() { out.append(m) }
+    var i = s.to
+    while i != s.from { out.append(nodes[i]); i = (i + 1) % n }
+    // With a single point on the curve, the segment starts and ends there.
+    return (core.freeze(consume out), index)
+}
+
+func includes(_ list: ReadSpan<Int>, _ value: Int) -> Bool {
+    for v in list { if v == value { return true } }
+    return false
+}
+func move_points(_ nodes: ReadSpan<Node>, _ chosen: ReadSpan<Int>, _ by: Spot) -> core.Array<Node> {
+    let n = nodes.count
+    let open = n > 0 && nodes[0].kind == .move
+    var out = core.buffer<Node>(capacity: n)
+    var carried = core.buffer_repeating<Bool>(false, count: n)
+    for i in 0..<n {
+        if includes(chosen, i) { carried[i] = true }
+        if nodes[i].kind != .control { continue }
+        for side in [n - 1, 1] {
+            let k = (i + side) % n
+            let wraps = (side == 1 && k == 0) || (side != 1 && i == 0)
+            if nodes[k].kind != .control && !(open && wraps) && includes(chosen, k) { carried[i] = true }
+        }
+    }
+    for i in 0..<n { out.append(if carried[i] { moved(nodes[i], snapped(spot(nodes[i]).plus(by))) } else { nodes[i] }) }
+    for i in 0..<n {
+        if nodes[i].kind == .control || !nodes[i].smooth || (open && (i == 0 || i == n - 1)) { continue }
+        let before = (i + n - 1) % n
+        let after = (i + 1) % n
+        // A point that moved took its handles along. Handles need care only where one of them moved alone.
+        if carried[i] && carried[before] == carried[after] {
+            for pair in [(before, after), (after, before)] {
+                if nodes[pair.0].kind != .control && nodes[pair.1].kind == .control { align(&out, i, pair.0, pair.1) }
+            }
+            continue
+        }
+        for pair in [(before, after), (after, before)] {
+            if carried[pair.0] && !carried[pair.1] { align(&out, i, pair.0, pair.1) }
+        }
+    }
+    return core.freeze(consume out)
+}
+// Turn the handle at `follower` so that it continues the line from `leader` through the point.
+// A point on the curve cannot turn, so then the leader has to follow.
+func align(_ nodes: inout core.Buffer<Node>, _ at: Int, _ leader: Int, _ follower: Int) {
+    if leader == follower { return }
+    let turns = nodes[follower].kind == .control
+    let still = if turns { leader } else { follower }
+    let moves = if turns { follower } else { leader }
+    if nodes[moves].kind != .control { return }
+    let p = spot(nodes[at])
+    let direction = p.minus(spot(nodes[still]))
+    let length = direction.length()
+    let reach = spot(nodes[moves]).minus(p).length()
+    if length == 0.0 { return }
+    nodes[moves] = moved(nodes[moves], snapped(p.plus(direction.times(reach / length))))
+}
+func toggle_smooth(_ nodes: ReadSpan<Node>, _ index: Int) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count)
+    for n in nodes { out.append(n) }
+    let n = nodes.count
+    if nodes[index].kind == .control { return core.freeze(consume out) }
+    var node = nodes[index]
+    node.smooth = !node.smooth
+    out[index] = node
+    let open = nodes[0].kind == .move && (index == 0 || index == n - 1)
+    if node.smooth && !open && n > 2 {
+        let before = (index + n - 1) % n
+        let after = (index + 1) % n
+        if nodes[before].kind == .control { align(&out, index, after, before) } else { align(&out, index, before, after) }
+    }
+    return core.freeze(consume out)
+}
+func delete_points(_ nodes: ReadSpan<Node>, _ chosen: ReadSpan<Int>) -> core.Array<Node> {
+    var list = core.buffer<Node>(capacity: nodes.count)
+    var marks = core.buffer<Bool>(capacity: nodes.count)
+    for i in 0..<nodes.count { list.append(nodes[i]); marks.append(includes(chosen, i)) }
+    while true {
+        var at = -1
+        for i in 0..<list.count() { if marks[i] { at = i; if list[i].kind != .control { break } } }
+        if at < 0 { return core.freeze(consume list) }
+        delete_one(&list, &marks, at)
+    }
+}
+func delete_one(_ list: inout core.Buffer<Node>, _ marks: inout core.Buffer<Bool>, _ at: Int) {
+    let n = list.count()
+    let open = list[0].kind == .move
+    var gone = core.buffer_repeating<Bool>(false, count: n)
+    gone[at] = true
+    let all = segments(list.span())
+    var into = -1
+    var out_of = -1
+    for i in 0..<all.count() {
+        let s = all[i]
+        if list[at].kind == .control { if (at - s.from + n) % n <= s.controls && s.controls > 0 && at != s.from { into = i } }
+        else { if s.to == at { into = i }; if s.from == at { out_of = i } }
+    }
+    if list[at].kind == .control {
+        if into >= 0 {
+            let s = all[into]
+            // Half a cubic curve makes no sense, so both of its control points go.
+            if list[s.to].kind == .curve { for k in 1..<(s.controls + 1) { gone[(s.from + k) % n] = true } }
+            var left = 0
+            for k in 1..<(s.controls + 1) { if !gone[(s.from + k) % n] { left += 1 } }
+            if left == 0 && list[s.to].kind != .move { list[s.to].kind = .line }
+        }
+    } else if all.count() > 1 && into >= 0 && out_of >= 0 {
+        let a = all[into]
+        let b = all[out_of]
+        let end = b.to
+        let total = a.controls + b.controls
+        let quadratic = (a.controls > 0 && list[a.to].kind == .quadratic) || (b.controls > 0 && list[end].kind == .quadratic)
+        if !quadratic && total > 2 {
+            for k in 2..<(a.controls + 1) { gone[(a.from + k) % n] = true }
+            for k in 1..<b.controls { gone[(b.from + k) % n] = true }
+        }
+        list[end].kind = if total == 0 { .line } else if quadratic { .quadratic } else { .curve }
+    } else if open {
+        // An end of an open contour goes together with the curve that led there.
+        for i in [into, out_of] { if i >= 0 { for k in 1..<(all[i].controls + 1) { gone[(all[i].from + k) % n] = true } } }
+        if out_of >= 0 { list[all[out_of].to].kind = .move; list[all[out_of].to].smooth = false }
+    } else { for i in 0..<n { gone[i] = true } }
+    var kept = core.buffer<Node>(capacity: n)
+    var left = core.buffer<Bool>(capacity: n)
+    for i in 0..<n { if !gone[i] { kept.append(list[i]); left.append(marks[i]) } }
+    list = consume kept
+    marks = consume left
+}
+func reverse_contour(_ nodes: ReadSpan<Node>) -> core.Array<Node> {
+    let n = nodes.count
+    var out = core.buffer<Node>(capacity: n)
+    if n == 0 { return core.freeze(consume out) }
+    let open = nodes[0].kind == .move
+    // A segment's kind is kept at its end, which is now the other end.
+    var kinds = core.buffer<PointKind>(capacity: n)
+    for node in nodes { kinds.append(node.kind) }
+    for s in segments(nodes).span() { kinds[s.from] = nodes[s.to].kind }
+    if open { kinds[n - 1] = .move }
+    for k in 0..<n {
+        let i = if open { n - 1 - k } else { (n - k) % n }
+        var node = nodes[i]
+        node.kind = kinds[i]
+        out.append(node)
+    }
+    return core.freeze(consume out)
+}
+func start_at(_ nodes: ReadSpan<Node>, _ index: Int) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count)
+    let turns = nodes.count > 0 && nodes[0].kind != .move && nodes[index].kind != .control
+    for k in 0..<nodes.count { out.append(nodes[if turns { (index + k) % nodes.count } else { k }]) }
+    return core.freeze(consume out)
+}
+func place_nodes(_ nodes: ReadSpan<Node>, _ place: Placement) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: nodes.count)
+    for n in nodes { let p = place.apply(n.x, n.y); out.append(moved(n, Spot(x: p.0, y: p.1))) }
+    return core.freeze(consume out)
+}
+public struct Extent {
+    public let left: f64
+    public let bottom: f64
+    public let right: f64
+    public let top: f64
+}
+func united(_ a: Extent?, _ p: Spot) -> Extent {
+    guard let e = a else { return Extent(left: p.x, bottom: p.y, right: p.x, top: p.y) }
+    return Extent(left: core.min(e.left, p.x), bottom: core.min(e.bottom, p.y), right: core.max(e.right, p.x), top: core.max(e.top, p.y))
+}
+// The box around the curves themselves, not their control points.
+func contour_extent(_ nodes: ReadSpan<Node>, _ so_far: Extent?) -> Extent? {
+    var e = so_far
+    for s in segments(nodes).span() {
+        for p in pieces(nodes, s).span() {
+            e = .some(united(.some(united(e, p.at(0.0))), p.at(1.0)))
+            for axis in 0..<2 {
+                for t in turning_points(p, axis) { if t > 0.0 && t < 1.0 { e = .some(united(e, p.at(t))) } }
+            }
+        }
+    }
+    return e
+}
+func turning_points(_ p: Piece2, _ axis: Int) -> [f64; 2] {
+    switch p {
+        case .line(_, _): return [-1.0, -1.0]
+        case .quadratic(let a, let b, let c):
+            let v = if axis == 0 { (a.x, b.x, c.x) } else { (a.y, b.y, c.y) }
+            let d = v.0 - 2.0 * v.1 + v.2
+            return [if d == 0.0 { -1.0 } else { (v.0 - v.1) / d }, -1.0]
+        case .cubic(let a, let b, let c, let d):
+            let v = if axis == 0 { (a.x, b.x, c.x, d.x) } else { (a.y, b.y, c.y, d.y) }
+            let k2 = v.3 - 3.0 * v.2 + 3.0 * v.1 - v.0
+            let k1 = 2.0 * (v.2 - 2.0 * v.1 + v.0)
+            let k0 = v.1 - v.0
+            if core.abs(k2) < 1.0e-9 { return [if k1 == 0.0 { -1.0 } else { -k0 / k1 }, -1.0] }
+            let root = k1 * k1 - 4.0 * k2 * k0
+            if root < 0.0 { return [-1.0, -1.0] }
+            let r = core.sqrt(root)
+            return [(-k1 + r) / (2.0 * k2), (-k1 - r) / (2.0 * k2)]
+    }
+}
+// How often the contour winds around a place. Open contours count as closed, as when filled.
+func winding(_ nodes: ReadSpan<Node>, _ p: Spot) -> Int {
+    var count = 0
+    var first: Spot? = .none
+    var last = Spot()
+    for s in segments(nodes).span() {
+        for piece in pieces(nodes, s).span() {
+            var a = piece.at(0.0)
+            if core.is_none(first) { first = .some(a) }
+            let steps = switch piece { case .line(_, _): 1; default: curve_samples }
+            for i in 1..<(steps + 1) {
+                let b = piece.at(f64(i) / f64(steps))
+                count += crossing(a, b, p)
+                a = b
+            }
+            last = a
+        }
+    }
+    if let f = first { count += crossing(last, f, p) }
+    return count
+}
+func crossing(_ a: Spot, _ b: Spot, _ p: Spot) -> Int {
+    if (a.y <= p.y) == (b.y <= p.y) { return 0 }
+    let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+    return if x <= p.x { 0 } else if b.y > a.y { 1 } else { -1 }
+}
+public func placed(_ g: Glyph, _ place: Placement) -> Glyph {
+    var out = g
+    var list = core.buffer<Contour>(capacity: g.contours.count())
+    for c in g.contours.span() { list.append(Contour(nodes: place_nodes(c.nodes.span(), place), identifier: c.identifier)) }
+    out.contours = core.freeze(consume list)
+    return out
+}

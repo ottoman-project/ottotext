@@ -1,0 +1,177 @@
+import core
+import math
+
+const path_close: Int = 3
+struct PathData {
+    var commands: core.Buffer<PathCommand>
+    // The byte where the syntax fails. What comes before it is still a path.
+    var broken: Int = -1
+}
+
+scoped struct PathReader {
+    let bytes: ReadSpan<u8>
+    var at: Int = 0
+    mutating func skip() {
+        while self.at < self.bytes.count && (self.bytes[self.at] <= 32 || self.bytes[self.at] == 44) { self.at += 1 }
+    }
+    mutating func number() -> f64? {
+        self.skip()
+        let first = self.at
+        var dot = false
+        var digits = false
+        if self.at < self.bytes.count && (self.bytes[self.at] == 43 || self.bytes[self.at] == 45) { self.at += 1 }
+        while self.at < self.bytes.count {
+            let b = self.bytes[self.at]
+            if b >= 48 && b <= 57 { digits = true }
+            else if b == 46 && !dot { dot = true }
+            else if (b == 69 || b == 101) && digits {
+                // Units such as em also begin with this letter.
+                var next = self.at + 1
+                if next < self.bytes.count && (self.bytes[next] == 43 || self.bytes[next] == 45) { next += 1 }
+                if next >= self.bytes.count || self.bytes[next] < 48 || self.bytes[next] > 57 { break }
+                while next < self.bytes.count && self.bytes[next] >= 48 && self.bytes[next] <= 57 { next += 1 }
+                self.at = next
+                break
+            } else { break }
+            self.at += 1
+        }
+        let start = if first < self.at && self.bytes[first] == 43 { first + 1 } else { first }
+        guard digits, let v = core.parse_float64(self.bytes[start..<self.at]), core.abs(v) <= f64(max_surface_pixels) else { return .none }
+        return .some(v)
+    }
+    // Arc flags can follow each other without a space.
+    mutating func flag() -> Bool? {
+        self.skip()
+        if self.at >= self.bytes.count { return .none }
+        let b = self.bytes[self.at]
+        if b != 48 && b != 49 { return .none }
+        self.at += 1
+        return .some(b == 49)
+    }
+    mutating func more() -> Bool {
+        self.skip()
+        if self.at >= self.bytes.count { return false }
+        let b = self.bytes[self.at]
+        return (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+    }
+}
+
+// Follows the conversion in the SVG specification, appendix B.2.4.
+func arc_curves(_ out: inout core.Buffer<PathCommand>, _ from: Point, _ radii: Point, _ degrees: f64,
+    _ large: Bool, _ clockwise: Bool, _ to: Point) -> Result<(), ShapeError> {
+    var rx = core.abs(radii[0])
+    var ry = core.abs(radii[1])
+    if from[0] == to[0] && from[1] == to[1] { return .ok(()) }
+    if rx == 0.0 || ry == 0.0 { return append(&out, PathCommand(kind: path_line, end: to)) }
+    let c = math.cos(degrees * 0.017453292519943295)
+    let s = math.sin(degrees * 0.017453292519943295)
+    let hx = (from[0] - to[0]) * 0.5
+    let hy = (from[1] - to[1]) * 0.5
+    let x = c * hx + s * hy
+    let y = -s * hx + c * hy
+    let excess = x * x / (rx * rx) + y * y / (ry * ry)
+    if excess > 1.0 { rx = rx * core.sqrt(excess); ry = ry * core.sqrt(excess) }
+    let below = rx * rx * y * y + ry * ry * x * x
+    let part = core.sqrt(core.max(0.0, (rx * rx * ry * ry - below) / below)) * (if large == clockwise { -1.0 } else { 1.0 })
+    let ox = part * rx * y / ry
+    let oy = -part * ry * x / rx
+    let center: Point = [c * ox - s * oy + (from[0] + to[0]) * 0.5, s * ox + c * oy + (from[1] + to[1]) * 0.5]
+    let start = math.atan2((y - oy) / ry, (x - ox) / rx)
+    var turn = math.atan2((-y - oy) / ry, (-x - ox) / rx) - start
+    if clockwise && turn < 0.0 { turn += 6.283185307179586 }
+    if !clockwise && turn > 0.0 { turn -= 6.283185307179586 }
+    // An eighth of a circle is within four millionths of its curve.
+    let steps = core.max(1, Int(core.ceil(core.abs(turn) / 0.7853981633974483 - 1.0e-9)))
+    let sweep = turn / f64(steps)
+    let reach = 4.0 / 3.0 * math.tan(sweep * 0.25)
+    for n in 0..<steps {
+        let a = start + sweep * f64(n)
+        let b = a + sweep
+        let p: Point = [rx * (math.cos(a) - reach * math.sin(a)), ry * (math.sin(a) + reach * math.cos(a))]
+        let q: Point = [rx * (math.cos(b) + reach * math.sin(b)), ry * (math.sin(b) - reach * math.cos(b))]
+        let e: Point = [rx * math.cos(b), ry * math.sin(b)]
+        append(&out, PathCommand(kind: path_curve, a: [c * p[0] - s * p[1] + center[0], s * p[0] + c * p[1] + center[1]],
+            b: [c * q[0] - s * q[1] + center[0], s * q[0] + c * q[1] + center[1]],
+            end: if n + 1 == steps { to } else { [c * e[0] - s * e[1] + center[0], s * e[0] + c * e[1] + center[1]] }))?
+    }
+    return .ok(())
+}
+
+func path_data(_ bytes: ReadSpan<u8>) -> Result<PathData, ShapeError> {
+    var out = PathData(commands: allocate<PathCommand>(16, core.system_allocator())?)
+    var r = PathReader(bytes: bytes)
+    var at: Point = [0.0, 0.0]
+    var first: Point = [0.0, 0.0]
+    var control: Point = [0.0, 0.0]
+    var prior = 0
+    var command = 0
+    while true {
+        if out.commands.count() >= max_outline_elements { return .err(failure(.limit, 0)) }
+        if command != 0 && prior != 90 && r.more() {
+            // Coordinates after a move draw lines.
+            if command == 77 { command = 76 }
+            if command == 109 { command = 108 }
+        } else {
+            r.skip()
+            if r.at >= r.bytes.count { break }
+            command = Int(r.bytes[r.at])
+            r.at += 1
+        }
+        let kind = if command >= 97 { command - 32 } else { command }
+        if out.commands.count() == 0 && kind != 77 { out.broken = r.at; break }
+        if kind == 90 {
+            append(&out.commands, PathCommand(kind: path_close, end: first))?
+            at = first
+            prior = 90
+            continue
+        }
+        let base: Point = if command >= 97 { at } else { [0.0, 0.0] }
+        var radii: Point = [0.0, 0.0]
+        var degrees = 0.0
+        var large = false
+        var sweep = false
+        if kind == 65 {
+            guard let rx = r.number(), let ry = r.number(), let angle = r.number(), let a = r.flag(), let b = r.flag() else {
+                out.broken = r.at
+                break
+            }
+            radii = [rx, ry]
+            degrees = angle
+            large = a
+            sweep = b
+        }
+        let pairs = if kind == 67 { 3 } else if kind == 83 || kind == 81 { 2 }
+            else if kind == 77 || kind == 76 || kind == 84 || kind == 65 || kind == 72 || kind == 86 { 1 } else { 0 }
+        if pairs == 0 { out.broken = r.at; break }
+        var p: [Point; 3] = [at, at, at]
+        var missing = false
+        for i in 0..<pairs {
+            var q = at
+            if kind != 86 { if let x = r.number() { q[0] = base[0] + x } else { missing = true; break } }
+            if kind != 72 { if let y = r.number() { q[1] = base[1] + y } else { missing = true; break } }
+            p[i] = q
+        }
+        if missing { out.broken = r.at; break }
+        let mirror: Point = [2.0 * at[0] - control[0], 2.0 * at[1] - control[1]]
+        let end = p[pairs - 1]
+        // A shape that continues after it closed begins again at the same corner.
+        if prior == 90 && kind != 77 { append(&out.commands, PathCommand(kind: path_move, end: at))? }
+        if kind == 77 {
+            first = end
+            append(&out.commands, PathCommand(kind: path_move, end: end))?
+        } else if kind == 67 || kind == 83 {
+            let a = if kind == 67 { p[0] } else if prior == 67 || prior == 83 { mirror } else { at }
+            let b = p[pairs - 2]
+            append(&out.commands, PathCommand(kind: path_curve, a: a, b: b, end: end))?
+            control = b
+        } else if kind == 81 || kind == 84 {
+            let q = if kind == 81 { p[0] } else if prior == 81 || prior == 84 { mirror } else { at }
+            append(&out.commands, PathCommand(kind: path_curve, a: at + (q - at) * (2.0 / 3.0), b: end + (q - end) * (2.0 / 3.0), end: end))?
+            control = q
+        } else if kind == 65 { arc_curves(&out.commands, at, radii, degrees, large, sweep, end)? }
+        else { append(&out.commands, PathCommand(kind: path_line, end: end))? }
+        at = end
+        prior = kind
+    }
+    return .ok(consume out)
+}

@@ -1,0 +1,9 @@
+[package]
+name = "ottofont"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+description = "Glyph editing for OttoText: font documents, UFO files, outline tools and undo"
+
+[dependencies]
+ottotext = { path = ".." }

@@ -1,0 +1,99 @@
+import core
+import system
+import text
+
+public struct ImageFile {
+    public let file: text.String
+    public let path: text.String
+    // In pixels, or 0 if the file is missing or damaged.
+    public let width: f64
+    public let height: f64
+}
+// The top of a page goes to the ascender and its bottom to the descender.
+func page_place(_ height: f64, _ info: FontInfo) -> Placement {
+    let scale = (info.ascender - info.descender) / core.max(1.0, height)
+    return Placement(xx: scale, yy: scale, dy: info.descender)
+}
+func moved_image(_ image: PlacedImage?, _ by: Spot) -> PlacedImage? {
+    guard var out = image else { return .none }
+    out.place.dx = core.floor(out.place.dx + by.x + 0.5)
+    out.place.dy = core.floor(out.place.dy + by.y + 0.5)
+    return .some(out)
+}
+extension Editor {
+    func image_file(_ g: borrowing Glyph) -> ImageFile? {
+        guard let image = g.image, let file = self.image, file.file == image.file, file.width > 0.0 else { return .none }
+        return .some(file)
+    }
+    func on_image(_ g: borrowing Glyph, _ p: Spot) -> Bool {
+        guard let file = self.image_file(g), let image = g.image, let back = inverse(image.place) else { return false }
+        let at = back.apply(p.x, p.y)
+        return at.0 >= 0.0 && at.1 >= 0.0 && at.0 <= file.width && at.1 <= file.height
+    }
+    public func image_problem() -> Problem? {
+        if core.is_none(self.open_glyph()) { return .some(problem(.invalid, "First open the glyph that the picture is for")) }
+        if let why = self.locked { return .some(Problem(kind: .invalid, detail: "This font cannot be edited", item: .some(why))) }
+        return .none
+    }
+    public mutating func place_image(_ file: ImageFile) {
+        guard let g = self.open_glyph() else { return }
+        self.image = .some(file)
+        var next = g
+        next.image = .some(PlacedImage(file: file.file, place: page_place(file.height, self.document.info())))
+        self.group += 1
+        self.change(next)
+        self.run(.select_image)
+    }
+    mutating func transform_image(_ g: Glyph, _ t: Placement, _ group: Int) {
+        guard let file = self.image_file(g), var image = g.image else { self.say("The image of this glyph is missing"); return }
+        let middle = image.place.apply(file.width / 2.0, file.height / 2.0)
+        image.place = image.place.then(Placement(dx: -middle.0, dy: -middle.1)).then(t).then(Placement(dx: middle.0, dy: middle.1))
+        var next = g
+        next.image = .some(image)
+        self.change(next, group)
+    }
+    func draw_image(_ s: inout Scene, _ g: borrowing Glyph) {
+        guard let image = g.image else { return }
+        let p = image.place
+        let v = self.view
+        let at = v.screen(Spot(x: p.dx, y: p.dy))
+        guard let file = self.image_file(g) else {
+            var note = make_text()
+            put_literal(&note, "Missing image: ")
+            put_view(&note, image.file.view())
+            s.write(finish_text(consume note), at.x + 4.0, at.y - 4.0, size: 11.0, tint: .warning)
+            return
+        }
+        s.steps.append(Step(kind: .image, x: at.x, y: at.y, a: p.xx * v.scale, b: -p.xy * v.scale, c: p.yx * v.scale, d: -p.yy * v.scale, label: .some(file.path)))
+        if !self.is_selected(Item(kind: .image, index: 0)) { return }
+        let corners: [(f64, f64); 4] = [(0.0, 0.0), (file.width, 0.0), (file.width, file.height), (0.0, file.height)]
+        var first = true
+        for c in corners {
+            let q = p.apply(c.0, c.1)
+            let e = v.screen(Spot(x: q.0, y: q.1))
+            if first { s.move(e.x, e.y) } else { s.line(e.x, e.y) }
+            first = false
+        }
+        s.close()
+        s.stroke(.accent)
+    }
+}
+extension UfoSource {
+    public func image_path(_ file: text.View) -> text.String {
+        return joined(joined(self.path.view(), text.literal("images")).view(), file)
+    }
+    public func new_image(_ wanted: text.View) -> Result<text.String, Problem> uses system.Files {
+        let folder = open_folder(self.path.view())?
+        let allocator = core.system_allocator()
+        if case .err(let e) = folder.create_directory(core.string_bytes("images"), allocator: allocator), e.kind != .exists { return .err(disk_problem(e, text.literal("images"), true)) }
+        guard case .ok(let images) = folder.directory(core.string_bytes("images"), allocator: allocator), case .ok(let listing) = images.entries() else { return .err(problem(.missing, "The images of the font could not be read")) }
+        var entries = consume listing
+        var taken = core.hash_set<text.String>(capacity: 16)
+        while true {
+            guard case .ok(let next) = entries.next(allocator: allocator) else { return .err(problem(.missing, "The images of the font could not be read")) }
+            guard let entry = next else { break }
+            if case .ok(let name) = text.validate(entry.name.span()) { _ = taken.insert(lower(name)) }
+        }
+        return .ok(glyph_file_name(wanted, taken, ending: ".png"))
+    }
+}

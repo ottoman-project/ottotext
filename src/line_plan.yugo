@@ -1,0 +1,248 @@
+import core
+import text
+
+public enum LineBreaking: core.Equatable {
+    case greedy
+    // Weigh all the lines of a paragraph together, leaving the last line free.
+    case optimal
+    // Make all lines, including the last, close to one length.
+    case balanced
+}
+public func parse_line_breaking(_ name: text.View) -> LineBreaking? {
+    if text.equal(name, text.literal("greedy")) { return .some(.greedy) }
+    if text.equal(name, text.literal("optimal")) { return .some(.optimal) }
+    if text.equal(name, text.literal("balanced")) { return .some(.balanced) }
+    return .none
+}
+
+// Fall back to greedy breaks when a layout exhausts its budget of unit visits.
+const max_plan_steps: Int = 16_000_000
+
+struct LineEnd {
+    let end: Int
+    let hyphen: Bool
+    let squeezed: Bool
+    // The width without hanging spaces, and how far the line can comfortably open.
+    let width: f64
+    let stretch: f64
+}
+struct HyphenWidth {
+    var unit: Unit? = .none
+    var width: f64 = 0.0
+}
+
+// The last candidate is the greedy break. The return value is the furthest byte examined.
+// Hyphens at or beyond the ceiling have already proved too wide.
+func scan_line(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ start: Int, _ ceiling: Int, _ all: Bool,
+    _ hyphens: inout HyphenWidth, _ out: inout core.Buffer<LineEnd>) -> Result<Int, ShapeError> {
+    out.clear()
+    begin_line(&work, start)
+    let extent = work.extent
+    let full = work.justification == .full
+    var end = start
+    var examined = work.units[start].end
+    var squeezed = false
+    var advance = 0.0
+    var visible = 0.0
+    var stretch = 0.0
+    var pending = 0.0
+    var inked = false
+    while end < work.units.count() {
+        let u = work.units[end]
+        examined = u.end
+        let first = end == start
+        var width = if tab_unit(u) { tab_advance(work, advance) } else { edge_width(work, fonts, u, first, false, false) }
+        var least = width
+        var squeeze = false
+        if u.side == side_closing || u.gap != 0 {
+            let whole = edge_width(work, fonts, u, first, true, false)
+            var ends = u.can_break
+            if !ends && end + 1 < work.units.count() {
+                ends = work.units[end + 1].hard
+                examined = work.units[end + 1].end
+            }
+            least = core.min(width, whole)
+            if u.side == side_closing && work.punctuation == .adjacent && ends && advance + whole > extent {
+                let half = edge_width(work, fonts, u, first, true, true)
+                if advance + half <= extent {
+                    squeeze = true
+                    least = half
+                    // A following line break still belongs to this line.
+                    if !u.can_break { width = half }
+                }
+            }
+        }
+        if end > start && advance + least > extent && !(full && u.code == 32) {
+            if out.count() == 0 {
+                append(&out, LineEnd(end: end, hyphen: false, squeezed: squeezed, width: visible, stretch: stretch))?
+            }
+            return .ok(examined)
+        }
+        if all {
+            // Spaces before a tab keep their width, or the text after it would leave its stop.
+            if tab_unit(u) { stretch = 0.0; pending = 0.0 }
+            if u.hard || u.skip || u.code == 32 {
+                if inked && u.code == 32 { pending += u.width * 0.5 }
+            } else {
+                visible = advance + edge_width(work, fonts, u, first, true, squeeze)
+                stretch += pending
+                pending = if u.code == 0xa0 { u.width * 0.5 }
+                    else if gap_after(work.units.span(), end, work.units.count()) { u.size * 0.25 } else { 0.0 }
+                inked = true
+            }
+        }
+        advance += width
+        end += 1
+        if !u.hard { squeezed = squeeze }
+        if u.hard { break }
+        if u.hyphen {
+            if end >= ceiling { continue }
+            var same = false
+            if let prior = hyphens.unit {
+                same = prior.face == u.face && prior.size == u.size && prior.raise == u.raise && prior.script == u.script &&
+                    prior.language == u.language && prior.level == u.level
+            }
+            if !same {
+                hyphens.width = 0.0
+                if let mark = hyphen_tail(&work, fonts, start, end)? { hyphens.width = mark.width }
+                hyphens.unit = .some(u)
+            }
+            if advance + hyphens.width <= extent {
+                if !all { out.clear() }
+                append(&out, LineEnd(end: end, hyphen: true, squeezed: false, width: visible + hyphens.width, stretch: stretch))?
+            }
+        } else if u.can_break {
+            if !all { out.clear() }
+            append(&out, LineEnd(end: end, hyphen: false, squeezed: squeeze, width: visible, stretch: stretch))?
+        }
+    }
+    append(&out, LineEnd(end: end, hyphen: false, squeezed: squeezed, width: visible, stretch: stretch))?
+    return .ok(examined)
+}
+
+// Cutting a word can undo kerning or a ligature, so measure a hyphenated line as it will appear.
+func hyphen_fits(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ start: Int, _ end: Int,
+    _ budget: inout Int) -> Result<Bool, ShapeError> {
+    let cost = work.units[end - 1].end - work.units[start].start
+    if cost > budget { return .ok(false) }
+    budget -= cost
+    var widths = allocate<f64>(end - start, work.units.allocator())?
+    for k in start..<end { append(&widths, work.units[k].width)? }
+    begin_line(&work, start)
+    work.line_start = start
+    work.line_end = end
+    measure_range(&work, input, fonts, start, end)?
+    place_tabs(&work, start, end)
+    var width = 0.0
+    for k in start..<end {
+        width += work.units[k].width
+        work.units[k].width = widths[k - start]
+    }
+    if let mark = hyphen_tail(&work, fonts, start, end)? { width += mark.width }
+    return .ok(width <= work.extent)
+}
+
+func greedy_line(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ start: Int,
+    _ hyphens: inout HyphenWidth, _ ends: inout core.Buffer<LineEnd>, _ examined: inout Int) -> Result<LineEnd, ShapeError> {
+    var ceiling = work.units.count()
+    var budget = max_shape_operations
+    while true {
+        examined = scan_line(&work, fonts, start, ceiling, false, &hyphens, &ends)?
+        let line = ends[ends.count() - 1]
+        if !line.hyphen || hyphen_fits(&work, input, fonts, start, line.end, &budget)? { return .ok(line) }
+        ceiling = if budget < work.units[line.end - 1].end - work.units[start].start { start } else { line.end }
+    }
+}
+
+struct PlanNode {
+    // Zero lines marks a place that no line starts from yet.
+    var lines: Int = 0
+    var cost: f64 = 0.0
+    var previous: Int = 0
+    var line: LineEnd = LineEnd(end: 0, hyphen: false, squeezed: false, width: 0.0, stretch: 0.0)
+}
+
+// Lower is better. Costs follow TeX's demerits, where a line one stretch too short has badness 1.
+func line_cost(_ work: borrowing LayoutWork, _ line: LineEnd, _ start: Int, _ last: Bool, _ after_hyphen: Bool) -> f64 {
+    let slack = core.max(0.0, work.extent - line.width)
+    var cost = if line.hyphen { 0.25 } else { 0.0 }
+    if line.hyphen && after_hyphen { cost += 1.0 }
+    let full = work.justification == .full
+    if work.breaking == .balanced && !full {
+        let part = slack / work.extent
+        return cost + part * part
+    }
+    if last {
+        // Leave the last line free unless it holds only a scrap of text.
+        let short = core.max(0.0, 1.0 - line.width * 4.0 / work.extent)
+        return cost + short * short
+    }
+    // Unjustified text may fall two ems short. A filled line opens its spaces instead.
+    let room = if full { line.stretch } else { work.units[start].size * 2.0 }
+    let ratio = if room > 0.0 { core.min(slack / room, 100.0) } else if slack > 0.0 { 100.0 } else { 0.0 }
+    let badness = 0.1 + ratio * ratio * ratio
+    return cost + badness * badness
+}
+
+// Minimize line count before cost. An empty result tells the caller to use greedy breaks.
+func plan_lines(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ start: Int, _ stop: Int,
+    _ hyphens: inout HyphenWidth, _ ends: inout core.Buffer<LineEnd>, _ steps: inout Int, _ plan: inout core.Buffer<LineEnd>)
+    -> Result<(), ShapeError> {
+    plan.clear()
+    let count = stop - start + 1
+    var ceilings = allocate<Int>(count, work.units.allocator())?
+    var measured = allocate<Int>(count, work.units.allocator())?
+    var nodes = allocate<PlanNode>(count, work.units.allocator())?
+    for _ in 0..<count {
+        append(&ceilings, work.units.count())?
+        append(&measured, -1)?
+        append(&nodes, PlanNode())?
+    }
+    var budget = max_shape_operations
+    while true {
+        for i in 0..<count { nodes[i] = PlanNode() }
+        for i in 0..<(count - 1) {
+            let node = nodes[i]
+            if i > 0 && node.lines == 0 { continue }
+            let best = nodes[count - 1].lines
+            if best != 0 && node.lines >= best { continue }
+            let _ = scan_line(&work, fonts, start + i, ceilings[i], true, &hyphens, &ends)?
+            steps -= ends[ends.count() - 1].end - start - i + 1
+            if steps < 0 { return .ok(()) }
+            for line in ends.span() {
+                let at = line.end - start
+                let last = line.end == stop
+                if last && line.hyphen { continue }
+                let cost = node.cost + line_cost(work, line, start + i, last, i > 0 && node.line.hyphen)
+                let lines = node.lines + 1
+                let old = nodes[at]
+                if old.lines == 0 || lines < old.lines || (lines == old.lines && cost < old.cost) {
+                    nodes[at] = PlanNode(lines: lines, cost: cost, previous: i, line: line)
+                }
+            }
+        }
+        var fits = true
+        var at = count - 1
+        while at > 0 {
+            let node = nodes[at]
+            let i = node.previous
+            if node.line.hyphen && measured[i] != node.line.end {
+                if hyphen_fits(&work, input, fonts, start + i, node.line.end, &budget)? { measured[i] = node.line.end }
+                else { ceilings[i] = node.line.end; fits = false }
+            }
+            at = i
+        }
+        if fits { break }
+        if budget < work.units[stop - 1].end - work.units[start].start { return .ok(()) }
+    }
+    let total = nodes[count - 1].lines
+    for _ in 0..<total { append(&plan, nodes[count - 1].line)? }
+    var at = count - 1
+    var n = total
+    while at > 0 {
+        n -= 1
+        plan[n] = nodes[at].line
+        at = nodes[at].previous
+    }
+    return .ok(())
+}

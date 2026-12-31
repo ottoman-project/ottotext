@@ -1,0 +1,217 @@
+import core
+
+// The high byte selects a 256-glyph page. Page zero represents unmapped scalars.
+// Supplementary characters still use the checked format 12 range search.
+struct FaceIndex {
+    let pages: core.Array<u16>
+    let glyphs: core.Array<u16>
+    // Glyph classes occupy the first glyph_count bytes. An indexed
+    // MarkAttachClassDef adds a second byte per glyph to the same allocation.
+    let classes: core.Array<u8>
+    // Zero denotes an absent attachment ClassDef. A negative offset keeps
+    // the original on-demand reader for a table that could not be indexed.
+    let attachment_offset: Int
+}
+const cmap_page_size: Int = 256
+const bmp_limit: Int = 0x10000
+
+func index_cmap(
+    _ cmap: Reader,
+    _ selected: Int,
+    _ format12: Bool,
+    _ count: Int,
+    _ pages: inout core.Buffer<u16>,
+    _ ids: inout core.Buffer<u16>
+) -> Result<(), ShapeError> {
+    // Some fonts state too short a length for format 4, so its limit is the table's own end.
+    let length = if format12 { cmap.u32(selected + 4)? } else { cmap.data.count - selected }
+    let r = cmap.slice(selected, length)?
+    let records = if format12 { r.u32(12)? } else { r.u16(6)? / 2 }
+    if records == 0 || (format12 && !r.contains(16, records * 12)) || (
+        !format12 && !r.contains(14, records * 8 + 2)
+    ) {
+        return .err(failure(.invalid_font, selected))
+    }
+    var previous = -1
+    for i in 0..<records {
+        let p = 16 + 12 * i
+        let lo = if format12 { r.u32(p)? } else { r.u16(16 + records * 2 + i * 2)? }
+        let hi = if format12 { r.u32(p + 4)? } else { r.u16(14 + i * 2)? }
+        if hi < lo || lo <= previous || hi > 0x10ffff {
+            return .err(failure(.invalid_font, selected))
+        }
+        previous = hi
+        // The last segment of format 4 only ends the list. Some fonts point it past the table.
+        if lo >= bmp_limit || (!format12 && lo == bmp_limit - 1) {
+            break
+        }
+        let start = if format12 { r.u32(p + 8)? } else { r.u16(16 + records * 4 + i * 2)? }
+        let address = 16 + records * 6 + i * 2
+        let displacement = if format12 { 0 } else { r.u16(address)? }
+        for cp in lo..<core.min(hi + 1, bmp_limit) {
+            var id = start + cp - lo
+            if !format12 {
+                if displacement == 0 {
+                    id = (start + cp) & 0xffff
+                } else {
+                    id = r.u16(address + displacement + 2 * (cp - lo))?
+                    if id != 0 {
+                        id = (id + start) & 0xffff
+                    }
+                }
+            }
+            if id >= count {
+                return .err(failure(.invalid_font, selected))
+            }
+            if id == 0 {
+                continue
+            }
+            let hi_byte = cp >> 8
+            var page = Int(pages[hi_byte])
+            if page == 0 {
+                page = ids.count() / cmap_page_size
+                if !core.try_resize_buffer<u16>(
+                    &ids,
+                    count: (page + 1) * cmap_page_size,
+                    fill: 0
+                ) {
+                    return .err(failure(.allocation, 0))
+                }
+                pages[hi_byte] = u16(page)
+            }
+            ids[page * cmap_page_size + (cp & 255)] = u16(id)
+        }
+    }
+    return .ok(())
+}
+
+// Symbol fonts map U+0000..U+00FF through U+F000..U+F0FF unless the font maps the character directly.
+const symbol_page: Int = 0xf0
+
+func alias_symbols(_ pages: inout core.Buffer<u16>, _ ids: inout core.Buffer<u16>) -> Result<(), ShapeError> {
+    let from = Int(pages[symbol_page]) * cmap_page_size
+    if from == 0 { return .ok(()) }
+    if pages[0] == 0 {
+        let page = ids.count() / cmap_page_size
+        if !core.try_resize_buffer<u16>(&ids, count: (page + 1) * cmap_page_size, fill: 0) {
+            return .err(failure(.allocation, 0))
+        }
+        pages[0] = u16(page)
+    }
+    let to = Int(pages[0]) * cmap_page_size
+    for i in 0..<cmap_page_size {
+        if ids[to + i] == 0 { ids[to + i] = ids[from + i] }
+    }
+    return .ok(())
+}
+
+// GDEF identifies marks using GlyphClassDef at byte 4 and selects attachment
+// classes using MarkAttachClassDef at byte 10. Both offsets are table-relative.
+const gdef_glyph_class_field: Int = 4
+const gdef_mark_attach_field: Int = 10
+
+func class_byte(_ value: Int, overflow: u8) -> u8 {
+    return if value <= Int(u8.max_value) { u8(value) } else { overflow }
+}
+
+func append_face_classes(
+    _ data: Reader,
+    _ offset: Int,
+    _ glyphs: Int,
+    _ bytes: inout core.Buffer<u8>,
+    overflow: u8
+) -> Result<(), ShapeError> {
+    let base = bytes.count()
+    if !core.try_resize_buffer<u8>(&bytes, count: base + glyphs, fill: 0) {
+        return .err(failure(.allocation, 0))
+    }
+    let format = data.u16(offset)?
+    if format == 1 {
+        let first = data.u16(offset + 2)?
+        let count = data.u16(offset + 4)?
+        if !data.contains(offset + 6, count * 2) {
+            return .err(failure(.invalid_font, offset))
+        }
+        for i in first..<core.min(glyphs, first + count) {
+            bytes[base + i] = class_byte(
+                data.u16(offset + 6 + 2 * (i - first))?,
+                overflow: overflow
+            )
+        }
+    } else if format == 2 {
+        let count = data.u16(offset + 2)?
+        var last = -1
+        for j in 0..<count {
+            let p = offset + 4 + 6 * j
+            let first = data.u16(p)?
+            let end = data.u16(p + 2)?
+            let value = class_byte(data.u16(p + 4)?, overflow: overflow)
+            if first > end || first <= last {
+                return .err(failure(.invalid_font, p))
+            }
+            last = end
+            for i in first..<core.min(end + 1, glyphs) {
+                bytes[base + i] = value
+            }
+        }
+    } else {
+        return .err(failure(.unsupported_lookup, offset))
+    }
+    return .ok(())
+}
+
+func cache_mark_attachments(_ data: Reader, _ classes: inout core.Buffer<u8>) -> Int {
+    guard case .ok(let offset) = data.u16(gdef_mark_attach_field) else {
+        return -1
+    }
+    if offset == 0 {
+        return 0
+    }
+    let glyphs = classes.count()
+    // The lookup flag selects only nonzero uint8 values. Larger ClassDef
+    // values can never match, including when the requested class is 255.
+    if case .ok(_) = append_face_classes(data, offset, glyphs, &classes, overflow: 0) {
+        return glyphs
+    }
+    // MarkAttachClassDef is consulted only after higher-priority filters.
+    // Retain lazy error reporting, including glyph-dependent range errors.
+    classes.truncate(count: glyphs)
+    return -1
+}
+
+func face_index(
+    _ face: borrowing FontFace,
+    _ cmap: Reader,
+    _ selected: Int,
+    _ format12: Bool,
+    _ symbolic: Bool,
+    _ count: Int,
+    _ alloc: borrowing Allocator
+) -> Result<FaceIndex, ShapeError> {
+    var pages = allocate<u16>(cmap_page_size, alloc)?
+    var ids = allocate<u16>(cmap_page_size, alloc)?
+    var classes = allocate<u8>(0, alloc)?
+    if !core.try_resize_buffer<u16>(&pages, count: cmap_page_size, fill: 0) ||
+        !core.try_resize_buffer<u16>(&ids, count: cmap_page_size, fill: 0) {
+        return .err(failure(.allocation, 0))
+    }
+    index_cmap(cmap, selected, format12, count, &pages, &ids)?
+    if symbolic { alias_symbols(&pages, &ids)? }
+    var attachment_offset = 0
+    if face.has_table(tag("GDEF")) {
+        let d = face.table(tag("GDEF"))?
+        let offset = d.u16(gdef_glyph_class_field)?
+        if offset != 0 {
+            append_face_classes(d, offset, count, &classes, overflow: u8.max_value)?
+            attachment_offset = cache_mark_attachments(d, &classes)
+        }
+    }
+    return .ok(
+        FaceIndex(
+            pages: freeze(consume pages)?,
+            glyphs: freeze(consume ids)?,
+            classes: freeze(consume classes)?,
+            attachment_offset: attachment_offset
+        )
+    )
+}

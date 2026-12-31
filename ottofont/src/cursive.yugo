@@ -1,0 +1,130 @@
+import core
+import ottotext
+import text
+
+// Matching suffixes on entry and exit anchors form separate cursive joins. A .LTR or .RTL suffix fixes the direction.
+struct Join {
+    let glyph: Int
+    var entry: (Int, Int)?
+    var exit: (Int, Int)?
+}
+func cursive_name(_ name: text.String) -> (text.String, Bool)? {
+    for entry in [true, false] {
+        let start: StaticString = if entry { "entry" } else { "exit" }
+        if !starts_with(name.view(), start) { continue }
+        let b = text.bytes(name.view())
+        let n = core.string_bytes(start).count
+        if b.count > n && b[n] != b'.' { continue }
+        guard case .ok(let rest) = text.slice(name.view(), range: text.ByteRange(start: n, end: b.count)) else { continue }
+        return .some((own(rest), entry))
+    }
+    return .none
+}
+struct CursiveLookups {
+    let from_left: core.Array<Int>
+    let from_right: core.Array<Int>
+}
+func cursive_lookups(_ d: borrowing Document, _ order: ReadSpan<Int>, _ turns: Bool, _ lookups: inout core.Buffer<LookupTable>) -> Result<CursiveLookups, Problem> {
+    var names = core.buffer<text.String>(capacity: 2)
+    for id in order {
+        guard let g = d.glyph(id) else { continue }
+        for a in g.anchors.span() {
+            guard let name = a.name, let c = cursive_name(name) else { continue }
+            var known = false
+            for n in names.span() { if n == c.0 { known = true } }
+            if !known { names.append(c.0) }
+        }
+    }
+    var by_name = { [] (a: borrowing text.String, b: borrowing text.String) -> Bool in return comes_before(a, b) }
+    core.sort(names.mutable_span(), &by_name)
+    var from_left = core.buffer<Int>(capacity: 2)
+    var from_right = core.buffer<Int>(capacity: 2)
+    for suffix in names.span() {
+        var list = core.buffer<Join>(capacity: 64)
+        var entries = 0
+        var exits = 0
+        for i in 0..<order.count {
+            guard let g = d.glyph(order[i]) else { continue }
+            var join = Join(glyph: i, entry: .none, exit: .none)
+            for a in g.anchors.span() {
+                guard let name = a.name, let c = cursive_name(name), c.0 == suffix else { continue }
+                // The first of several anchors with one name counts.
+                if c.1 { if core.is_none(join.entry) { join.entry = .some((layout_metric(a.x), layout_metric(a.y))); entries += 1 } }
+                else if core.is_none(join.exit) { join.exit = .some((layout_metric(a.x), layout_metric(a.y))); exits += 1 }
+            }
+            if core.is_some(join.entry) || core.is_some(join.exit) { list.append(join) }
+        }
+        if entries == 0 || exits == 0 { continue }
+        let tables = cursive_tables(list.span())?
+        let left_only = ends_like(suffix, ".LTR")
+        let right_only = ends_like(suffix, ".RTL")
+        // Marks between two letters do not keep them from joining. From right to left, the last letter stays on the baseline.
+        if !right_only {
+            from_left.append(lookups.count())
+            if left_only { from_right.append(lookups.count()) }
+            lookups.append(LookupTable(kind: 3, flags: 8, subtables: tables))
+        }
+        if right_only || (turns && !left_only) {
+            from_right.append(lookups.count())
+            if right_only { from_left.append(lookups.count()) }
+            lookups.append(LookupTable(kind: 3, flags: 9, subtables: tables))
+        }
+    }
+    return .ok(CursiveLookups(from_left: core.freeze(consume from_left), from_right: core.freeze(consume from_right)))
+}
+func ends_like(_ value: text.String, _ end: StaticString) -> Bool {
+    let a = text.bytes(value.view())
+    let b = core.string_bytes(end)
+    return a.count >= b.count && core.bytes_equal(a[(a.count - b.count)..<a.count], b)
+}
+const max_joins: Int = 4000
+
+func cursive_tables(_ list: ReadSpan<Join>) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: 1)
+    var varied = false
+    for j in list { for p in [j.entry, j.exit] { if let spot = p { if varies(spot.0) || varies(spot.1) { varied = true } } } }
+    let most = if varied { 1300 } else { max_joins }
+    if list.count <= most { out.append(cursive_table(list, varied)?); return .ok(core.freeze(consume out)) }
+    // Both letters must be in one table, so large fonts have a table for each part of the exits with each part of the entries.
+    let half = most / 2
+    var a = 0
+    while a < list.count {
+        let a_end = core.min(list.count, a + half)
+        var b = 0
+        while b < list.count {
+            let b_end = core.min(list.count, b + half)
+            var some = core.buffer<Join>(capacity: max_joins)
+            for i in core.min(a, b)..<core.max(a_end, b_end) {
+                let join = Join(glyph: list[i].glyph, entry: if i >= b && i < b_end { list[i].entry } else { .none }, exit: if i >= a && i < a_end { list[i].exit } else { .none })
+                if core.is_some(join.entry) || core.is_some(join.exit) { some.append(join) }
+            }
+            if some.count() > 0 { out.append(cursive_table(some.span(), varied)?) }
+            b = b_end
+        }
+        a = a_end
+    }
+    return .ok(core.freeze(consume out))
+}
+func cursive_table(_ list: ReadSpan<Join>, _ varied: Bool) -> Result<core.Array<u8>, Problem> {
+    var glyphs = core.buffer<Int>(capacity: list.count)
+    for j in list { glyphs.append(j.glyph) }
+    var w = writer()?
+    var spots = writer()?
+    let start = 6 + 4 * list.count
+    w.half(1)
+    var place = start
+    for j in list { for p in [j.entry, j.exit] { if core.is_some(p) { place += place_size(varied) } } }
+    if place > 65535 { return .err(too_large_rules()) }
+    w.half(place)
+    w.half(list.count)
+    for j in list {
+        for p in [j.entry, j.exit] {
+            guard let spot = p else { w.half(0); continue }
+            w.half(start + spots.count())
+            put_place(&spots, spot.0, spot.1, varied)
+        }
+    }
+    w.bytes(finished(&spots)?.span())
+    put_coverage(&w, glyphs.span())
+    return finished(&w)
+}

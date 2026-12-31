@@ -1,0 +1,50 @@
+import core
+import text
+
+// UAX 9 L2. Reverse contiguous subsequences from the highest level through
+// the lowest odd level. L1 is applied by the caller at each line boundary.
+func reorder_levels(_ levels: ReadSpan<Int>, _ alloc: borrowing Allocator)
+    -> Result<core.Array<Int>, ShapeError> {
+    var result = allocate<Int>(levels.count, alloc)?
+    var top = 0
+    var odd = max_bidi_level + 2
+    for i in 0..<levels.count {
+        let level = levels[i]
+        if level < 0 {
+            continue
+        } // Removed under X9.
+        append(&result, i)?
+        top = core.max(top, level)
+        if level % 2 == 1 {
+            odd = core.min(odd, level)
+        }
+    }
+    while top >= odd {
+        var i = 0
+        while i < result.count() {
+            if levels[result[i]] < top {
+                i += 1
+                continue
+            }
+            var j = i
+            while i < result.count() && levels[result[i]] >= top {
+                i += 1
+            }
+            var k = i - 1
+            while j < k {
+                let temp = result[j]
+                result[j] = result[k]
+                result[k] = temp
+                j += 1
+                k -= 1
+            }
+        }
+        top -= 1
+    }
+    return freeze(consume result)
+}
+public func visual_scalar_order(_ input: text.View, direction: BaseDirection = .auto)
+    -> Result<core.Array<Int>, ShapeError> {
+    let levels = embedding_levels(input, direction: direction)?
+    return reorder_levels(levels.span(), core.system_allocator())
+}

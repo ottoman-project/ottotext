@@ -1,0 +1,78 @@
+import core
+import test
+
+func woff2_sample() -> StaticBytes {
+    return #embed_bytes("../tests/woff2/triangle.woff2")
+}
+
+@test
+func woff2_reconstructs_outlines_and_metrics() {
+    let data = core.static_bytes(woff2_sample())
+    let bytes = test.expect_some(core.try_copy_span_to_buffer(data, allocator: core.system_allocator()))
+    let face = test.expect_ok(load_font(consume bytes))
+    let sfnt = Reader(data: face.bytes(), memo: nil)
+    test.expect_equal(test.expect_ok(sfnt_checksum(sfnt, 0, sfnt.data.count, 0)), 0xb1b0afba)
+    let hmtx = test.expect_ok(face.table(tag("hmtx")))
+    test.expect_equal(hmtx.i16(2), .ok(0))
+    test.expect_equal(hmtx.i16(6), .ok(10))
+    test.expect_equal(hmtx.i16(10), .ok(60))
+    let loca = test.expect_ok(face.table(tag("loca")))
+    let glyf = test.expect_ok(face.table(tag("glyf")))
+    test.expect_equal(loca.u16(2), .ok(0))
+    test.expect_equal(glyf.i16(0), .ok(1))
+    test.expect_equal(glyf.i16(test.expect_ok(loca.u16(4)) * 2), .ok(-1))
+    let count = test.expect_ok(sfnt.u16(4))
+    var previous = -1
+    for i in 0..<count {
+        let p = 12 + i * 16
+        let name = test.expect_ok(sfnt.u32(p))
+        assert(name > previous)
+        previous = name
+        let offset = test.expect_ok(sfnt.u32(p + 8))
+        let length = test.expect_ok(sfnt.u32(p + 12))
+        test.expect_equal(sfnt.u32(p + 4), sfnt_checksum(sfnt, offset, length, name))
+    }
+}
+
+@test
+func woff2_brotli_dictionary_and_exact_lengths() {
+    // Encoded in text mode at quality 11 to exercise dictionary transforms.
+    let text = "Compression and transformation of the dictionary"
+    let packed = b"\x1b\x2f\x00\xf8\x8d\x94\xae\xc6\x52\x19\x46\xf6\x56\x66\x6e\x09\x0c\x34\xda\xe4\x35\xfe\xb8\x64\x1f\x63\x76\xb6\x24\x01"
+    let bytes = core.static_bytes(packed)
+    let expected = core.string_bytes(text)
+    var out = core.buffer_zeroed<u8>(count: expected.count)
+    test.expect_ok(decode_brotli(bytes, &out))
+    assert(core.bytes_equal(out.span(), expected))
+    for i in 0..<bytes.count {
+        let prefix = test.expect_some(core.slice_read(bytes, start: 0, count: i))
+        test.expect_equal(test.expect_err(decode_brotli(prefix, &out)).kind, ErrorKind.invalid_font)
+    }
+    out.truncate(count: expected.count - 1)
+    test.expect_equal(test.expect_err(decode_brotli(bytes, &out)).kind, ErrorKind.invalid_font)
+}
+
+@test
+func woff2_variable_integers_and_metric_flags() {
+    let encoded = b"\xff\xfd\xfe\x00\xfd\x01\xfa\x8f\xff\xff\xff\x7f"
+    var cursor = Woff2Cursor(data: Reader(data: core.static_bytes(encoded), memo: nil))
+    for _ in 0..<3 { test.expect_equal(cursor.uint255(), .ok(506)) }
+    test.expect_equal(cursor.base128(), .ok(0xffffffff))
+
+    let empty = Reader(data: core.static_bytes(b""), memo: nil)
+    let loca = Reader(data: core.static_bytes(b"\x00\x00\x00\x00\x00\x00"), memo: nil)
+    var out: [u8; 6] = [0; 6]
+    for flags in [0, 1, 2, 3, 4, 255] {
+        let data: [u8; 5] = [u8(flags), 1, 2, 0, 5]
+        let r = Reader(data: core.read_span(data), memo: nil)
+        let result = woff2_metrics(r, loca, empty, false, 1, 2, core.write_span(&out))
+        if flags == 1 || flags == 2 {
+            test.expect_ok(result)
+            test.expect_equal(Int(out[3]), if flags == 2 { 5 } else { 0 })
+            test.expect_equal(Int(out[5]), if flags == 1 { 5 } else { 0 })
+        } else {
+            // 3 omits both bearings and must reject the extra two bytes.
+            test.expect_equal(test.expect_err(result).kind, ErrorKind.invalid_font)
+        }
+    }
+}

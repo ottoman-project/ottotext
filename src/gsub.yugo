@@ -1,0 +1,887 @@
+import core
+
+// Preflight bounds matched inputs. Keep indices on the stack, including for
+// nested lookups. Backtrack and lookahead matches only need a boolean result.
+struct MatchPositions {
+    var values: [Int; max_context_glyphs] = [0; max_context_glyphs]
+    var used: Int = 0
+    var capture: Bool = true
+    var low: Int = max_output_glyphs
+    var high: Int = -1
+    mutating func observe(_ i: Int) { self.low = core.min(self.low, i); self.high = core.max(self.high, i) }
+    mutating func record(_ index: Int) -> Result<(), ShapeError> {
+        if self.capture {
+            if self.used >= max_context_glyphs {
+                return .err(failure(.limit, index))
+            }
+            self.values[self.used] = index
+            self.used += 1
+        }
+        return .ok(())
+    }
+}
+
+struct Applied {
+    let matched: Bool
+    let next: Int
+    let delta: Int
+}
+func no_match(_ at: Int) -> Applied {
+    return Applied(matched: false, next: at + 1, delta: 0)
+}
+
+func replace_glyph(
+    _ face: borrowing FontFace,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ glyph: Int
+) -> Result<(), ShapeError> {
+    if glyph < 0 || glyph >= face.glyph_count() {
+        return .err(failure(.invalid_font, glyph))
+    }
+    if let index = buffer.sub_index {
+        buffer.present = buffer.present | index[glyph]
+    }
+    buffer.slots[at].glyph = glyph
+    // Even a joiner shows once the font replaces it.
+    buffer.slots[at].hidden = false
+    buffer.slots[at].changed = true
+    return .ok(())
+}
+
+func gsub_single(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Applied, ShapeError> {
+    let format = data.u16(p)?
+    let index = coverage(data, p + data.u16(p + 2)?, buffer.slots[at].glyph)?
+    if index < 0 {
+        return .ok(no_match(at))
+    }
+    var glyph = 0
+    if format == 1 {
+        glyph = (buffer.slots[at].glyph + data.u16(p + 4)?) % 65536
+    } else if format == 2 {
+        if index >= data.u16(p + 4)? {
+            return .err(failure(.invalid_font, p))
+        }
+        glyph = data.u16(p + 6 + index * 2)?
+    } else {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    replace_glyph(face, &buffer, at, glyph)?
+    return .ok(Applied(matched: true, next: at + 1, delta: 0))
+}
+
+func gsub_multiple(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int
+) -> Result<Applied, ShapeError> {
+    guard let sequence = multiple_sequence(data, p, buffer.slots[at].glyph)? else {
+        return .ok(no_match(at))
+    }
+    let count = sequence.count
+    if count == 0 {
+        let removed = delete_slot(&buffer, at)?
+        return .ok(Applied(matched: true, next: if removed { at } else { at + 1 }, delta: if removed { -1 } else { 0 }))
+    }
+    let original = buffer.slots[at]
+    replace_glyph(face, &buffer, at, data.u16(sequence.offset + 2)?)?
+    if count > 1 {
+        let stretches = buffer.active_feature == tag("stch")
+        if stretches { buffer.slots[at].stretch = stretch_fixed }
+        expand_slots(&buffer, at, count - 1, original)?
+        buffer.slots[at].parted = true
+        for i in 1..<count {
+            var item = original
+            item.glyph = sequence.additional_glyph(data, i, face.glyph_count())?
+            item.hidden = false
+            item.changed = true
+            item.parted = true
+            if stretches { item.stretch = if i % 2 == 1 { stretch_repeats } else { stretch_fixed } }
+            item.trailing = original.ligature == 0
+            if let index = buffer.sub_index {
+                buffer.present = buffer.present | index[item.glyph]
+            }
+            buffer.slots[at + i] = item
+        }
+    }
+    return .ok(Applied(matched: true, next: at + count, delta: count - 1))
+}
+
+func read_ligature_set(_ data: Reader, _ p: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    if data.u16(p)? != 1 {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    let index = coverage(data, p + data.u16(p + 2)?, glyph)?
+    if index < 0 {
+        return .ok(-1)
+    }
+    if index >= data.u16(p + 4)? {
+        return .err(failure(.invalid_font, p))
+    }
+    return .ok(p + data.u16(p + 6 + index * 2)?)
+}
+
+func write_ligature(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ writer: inout LigatureWriter
+) -> Result<Applied, ShapeError> {
+    let rules = ligature_set(data, p, buffer.slots[at].glyph)?
+    let set = rules.offset
+    if set < 0 {
+        return .ok(no_match(at))
+    }
+    if rules.second >= 0 && lookup.flags <= 1 && !buffer.positioning && !buffer.loose_joiners {
+        // With no glyph filtering, only the adjacent slot can match. Charge
+        // the rule and any neighbor visit separately, as in the full matcher.
+        let next = at + 1
+        if next == buffer.slots.count() || buffer.slots[next].glyph != rules.second {
+            spend(&buffer, 1)?
+            if next < buffer.slots.count() {
+                spend(&buffer, 1)?
+            }
+            return .ok(no_match(at))
+        }
+    }
+    let count = data.u16(set)?
+    for i in 0..<count {
+        spend(&buffer, 1)?
+        let rule = set + data.u16(set + 2 + i * 2)?
+        let components = data.u16(rule + 2)?
+        if components == 0 || components > max_context_glyphs {
+            return .err(failure(.limit, rule))
+        }
+        // Many candidate ligatures miss on the next glyph or at the syllable
+        // boundary. Check that component before creating the position list.
+        var cursor = at
+        if components > 1 {
+            cursor = next_slot(face, &buffer, lookup, at, 1, wanted: data.u16(rule + 4)?)?
+            if cursor < 0 || buffer.slots[cursor].glyph != data.u16(rule + 4)? {
+                continue
+            }
+        }
+        var positions = MatchPositions()
+        positions.record(at)?
+        if components > 1 {
+            positions.record(cursor)?
+        }
+        var matches = true
+        for j in 2..<components {
+            cursor = next_slot(face, &buffer, lookup, cursor, 1, wanted: data.u16(rule + 4 + (j - 1) * 2)?)?
+            if cursor < 0 {
+                matches = false
+                break
+            }
+            if buffer.slots[cursor].glyph != data.u16(rule + 4 + (j - 1) * 2)? {
+                matches = false
+                break
+            }
+            positions.record(cursor)?
+        }
+        if !matches {
+            continue
+        }
+        let replacement = data.u16(rule)?
+        let last = positions.values[positions.used - 1]
+        let first_cluster = buffer.slots[at].start
+        let last_cluster = buffer.slots[last].start
+        var start = buffer.slots[at].start
+        var end = buffer.slots[at].end
+        for j in at..<(last + 1) {
+            if buffer.slots[j].start < start {
+                start = buffer.slots[j].start
+            }
+            if buffer.slots[j].end > end {
+                end = buffer.slots[j].end
+            }
+        }
+        // Joined marks stay marks, and a base joined with its marks stays a base.
+        let head = glyph_class(face, buffer.slots[at].glyph)?
+        var simple = head == 3 || head == 1
+        for j in 1..<positions.used {
+            if simple && glyph_class(face, buffer.slots[positions.values[j]].glyph)? != 3 { simple = false }
+        }
+        let id = buffer.next_ligature
+        let earlier = buffer.slots[last].ligature
+        buffer.next_ligature += 1
+        var component = 0
+        var next = 1
+        for j in at..<(last + 1) {
+            if next < positions.used && j == positions.values[next] {
+                component += 1
+                next += 1
+            }
+            if !simple {
+                buffer.slots[j].ligature = id
+                buffer.slots[j].component = component
+                // A joined mark skipped by this ligature now belongs to it like any other mark.
+                buffer.slots[j].fused = false
+            }
+            buffer.slots[j].start = start
+            buffer.slots[j].end = end
+        }
+        var trailing = last + 1
+        // Marks that sat on a ligature move to the new one. Others stay loose and take its last part.
+        while !simple && earlier != 0 && trailing < buffer.slots.count() && buffer.slots[trailing].ligature == earlier {
+            buffer.slots[trailing].ligature = id
+            buffer.slots[trailing].component = components - 1
+            buffer.slots[trailing].fused = false
+            trailing += 1
+        }
+        // A ligature can share a cluster with adjacent marks outside the match.
+        // Finish the pending prefix before merging left. The match and lookahead still use input coordinates.
+        writer.copy_until(&buffer, at)
+        var left = at - writer.removed
+        while left > 0 && (if buffer.indic {
+            buffer.slots[left - 1].start == first_cluster
+        } else { buffer.slots[left - 1].start >= start }) {
+            left -= 1
+            spend(&buffer, 1)?
+            buffer.slots[left].start = start
+            buffer.slots[left].end = end
+        }
+        var right = last + 1
+        while right < buffer.slots.count() && (if buffer.indic {
+            buffer.slots[right].start == last_cluster
+        } else { buffer.slots[right].start < end }) {
+            spend(&buffer, 1)?
+            buffer.slots[right].start = start
+            buffer.slots[right].end = end
+            right += 1
+        }
+        if right == buffer.slots.count() && buffer.indic_following_cluster == last_cluster {
+            buffer.indic_following_cluster = start
+        }
+        replace_glyph(face, &buffer, at, replacement)?
+        buffer.slots[at].components = components
+        buffer.slots[at].trailing = false
+        buffer.slots[at].parted = false
+        if !simple && components > 1 { buffer.slots[at].fused = true }
+        writer.remove_components(&buffer, positions)?
+        return .ok(Applied(matched: true, next: last + 1, delta: 1 - components))
+    }
+    return .ok(no_match(at))
+}
+
+func gsub_records(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ records: Int,
+    _ count: Int,
+    _ positions: inout MatchPositions,
+    _ buffer: inout ShapeBuffer,
+    _ depth: Int
+) -> Result<Applied, ShapeError> {
+    if !data.contains(records, count * 4) {
+        return .err(failure(.invalid_font, records))
+    }
+    if buffer.positioning {
+        for i in 0..<count {
+            let sequence = data.u16(records + i * 4)?
+            if sequence >= positions.used {
+                return .err(failure(.invalid_font, records))
+            }
+            let nested = lookup(data, data.u16(records + i * 4 + 2)?)?
+            let _ = position_at(
+                face,
+                data,
+                nested,
+                &buffer,
+                positions.values[sequence],
+                depth + 1
+            )?
+        }
+        return .ok(
+            Applied(matched: true, next: positions.values[positions.used - 1] + 1, delta: 0)
+        )
+    }
+    let before = buffer.slots.count()
+    var end = positions.values[positions.used - 1] + 1
+    for i in 0..<count {
+        let sequence = data.u16(records + i * 4)?
+        let nested = data.u16(records + i * 4 + 2)?
+        if sequence >= positions.used {
+            continue
+        }
+        let target = positions.values[sequence]
+        if target < 0 || target >= buffer.slots.count() {
+            continue
+        }
+        let applied = gsub_lookup(face, data, nested, &buffer, target, depth + 1)?
+        end += applied.delta
+        if end < target {
+            end = target
+        }
+        // Sequence indices refer to the evolving matched sequence. A multiple
+        // substitution introduces new sequence positions for later records.
+        let old_count = positions.used
+        if applied.delta > 0 {
+            if old_count + applied.delta > max_context_glyphs {
+                return .err(failure(.limit, records))
+            }
+            for _ in 0..<applied.delta {
+                positions.record(0)?
+            }
+            var j = old_count
+            while j > sequence + 1 {
+                j -= 1
+                positions.values[j + applied.delta] = positions.values[j] + applied.delta
+            }
+            for k in 1..<(applied.delta + 1) {
+                positions.values[sequence + k] = target + k
+            }
+        } else if applied.delta < 0 {
+            var removed = -applied.delta
+            if removed > old_count - sequence - 1 {
+                removed = old_count - sequence - 1
+            }
+            for j in (sequence + 1)..<(old_count - removed) {
+                positions.values[j] = positions.values[j + removed] + applied.delta
+            }
+            positions.used = old_count - removed
+        }
+    }
+    return .ok(Applied(matched: true, next: end, delta: buffer.slots.count() - before))
+}
+
+@inline(.always)
+func match_coverages(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ base: Int,
+    _ list: Int,
+    _ count: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ start: Int,
+    _ step: Int,
+    _ positions: inout MatchPositions,
+    context: Bool = false
+) -> Result<Bool, ShapeError> {
+    if count > max_context_glyphs || !data.contains(list, count * 2) {
+        return .err(failure(.limit, list))
+    }
+    var cursor = start
+    for i in 0..<count {
+        if i > 0 {
+            cursor = next_slot(face, &buffer, lookup, cursor, step, context: context)?
+        }
+        let cover = base + data.u16(list + i * 2)?
+        while cursor >= 0 && coverage(data, cover, buffer.slots[cursor].glyph)? < 0 {
+            if !context || !looks_past(buffer) || !passes_over(buffer, cursor) {
+                return .ok(false)
+            }
+            cursor = next_slot(face, &buffer, lookup, cursor, step, context: true)?
+        }
+        if cursor < 0 { return .ok(false) }
+        if buffer.track_joins { positions.observe(cursor) }
+        if !context {
+            positions.record(cursor)?
+        }
+    }
+    return .ok(true)
+}
+
+func gsub_context3(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ chained: Bool,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int,
+    first_covered: Bool = false
+) -> Result<Applied, ShapeError> {
+    let back = if chained { data.u16(p + 2)? } else { 0 }
+    let field = if chained { p + 4 + 2 * back } else { p + 2 }
+    let input = data.u16(field)?
+    if input == 0 || input > max_context_glyphs {
+        return .err(failure(.invalid_font, field))
+    }
+    var cursor = field + (if chained { 2 } else { 4 })
+    if !first_covered && coverage(data, p + data.u16(cursor)?, buffer.slots[at].glyph)? < 0 {
+        return .ok(no_match(at))
+    }
+    var positions = MatchPositions()
+    if back > 0 {
+        let previous = next_slot(face, &buffer, lookup, at, -1, context: true)?
+        if !match_coverages(
+            face, data, p, p + 4, back, lookup, &buffer, previous, -1, &positions, context: true
+        )? {
+            return .ok(no_match(at))
+        }
+    }
+    var records_count = if chained { 0 } else { data.u16(field + 2)? }
+    positions.record(at)?
+    if input > 1 {
+        let next = next_slot(face, &buffer, lookup, at, 1)?
+        if !match_coverages(
+            face,
+            data,
+            p,
+            cursor + 2,
+            input - 1,
+            lookup,
+            &buffer,
+            next,
+            1,
+            &positions
+        )? {
+            return .ok(no_match(at))
+        }
+    }
+    cursor += input * 2
+    if chained {
+        let ahead = data.u16(cursor)?
+        cursor += 2
+        if ahead > 0 {
+            let after = next_slot(face, &buffer, lookup, positions.values[positions.used - 1], 1, context: true)?
+            if !match_coverages(
+                face, data, p, cursor, ahead, lookup, &buffer, after, 1, &positions, context: true
+            )? {
+                return .ok(no_match(at))
+            }
+        }
+        cursor += ahead * 2
+        records_count = data.u16(cursor)?
+        cursor += 2
+    }
+    if buffer.track_joins {
+        protect_join(&buffer, core.min(at, positions.low), core.max(positions.values[positions.used - 1], positions.high))
+    }
+    return gsub_records(face, data, cursor, records_count, &positions, &buffer, depth)
+}
+
+// Most Nastaliq rules examine at most four neighbors in either direction.
+// Longer patterns continue through next_slot after this stack-resident prefix.
+const rule_prefix_capacity: Int = 4
+struct RuleNeighbor {
+    var slot: Int = 0
+    var value: Int = 0
+    var work: Int = 0
+}
+struct RulePrefix {
+    var origin: Int = -1
+    var used: Int = 0
+    var entries: [RuleNeighbor; rule_prefix_capacity] = [RuleNeighbor(); rule_prefix_capacity]
+
+    mutating func seed(_ start: Int, _ neighbor: RuleNeighbor) {
+        self.origin = start
+        self.used = 1
+        self.entries[0] = neighbor
+    }
+}
+
+@inline(.always)
+func match_glyphs(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ list: Int,
+    _ count: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ start: Int,
+    _ step: Int,
+    _ positions: inout MatchPositions,
+    _ classes: Int,
+    _ prefix: inout RulePrefix
+) -> Result<Bool, ShapeError> {
+    if count > max_context_glyphs || !data.contains(list, count * 2) {
+        return .err(failure(.limit, list))
+    }
+    // An explicitly mentioned joiner matches; an unmentioned one is transparent
+    // in backtrack/lookahead. The next neighbor thus depends on the rule.
+    if looks_past(buffer) && !positions.capture {
+        var at = start
+        for i in 0..<count {
+            let want = data.u16(list + i * 2)?
+            while true {
+                at = next_slot(face, &buffer, lookup, at, step, context: true)?
+                if at < 0 { return .ok(false) }
+                if buffer.track_joins { positions.observe(at) }
+                let glyph = buffer.slots[at].glyph
+                let value = if classes == 0 { glyph } else { class_def(data, classes, glyph)? }
+                if value == want { break }
+                if !passes_over(buffer, at) { return .ok(false) }
+            }
+        }
+        return .ok(true)
+    }
+    if prefix.origin != start {
+        prefix.origin = start
+        prefix.used = 0
+    }
+    var cursor = start
+    for i in 0..<count {
+        var value = 0
+        if i < prefix.used {
+            let entry = prefix.entries[i]
+            // Replay the original visit charge, including ignored glyphs and
+            // trailing slots scanned before reaching the end of the buffer.
+            if entry.work > buffer.work {
+                buffer.work = 0
+                return .err(failure(.limit, 0))
+            }
+            buffer.work -= entry.work
+            cursor = entry.slot
+            value = entry.value
+        } else {
+            let before = buffer.work
+            cursor = next_slot(face, &buffer, lookup, cursor, step, context: !positions.capture)?
+            if cursor >= 0 {
+                let glyph = buffer.slots[cursor].glyph
+                value = if classes == 0 { glyph } else { class_def(data, classes, glyph)? }
+            }
+            if i < rule_prefix_capacity {
+                prefix.entries[i] = RuleNeighbor(
+                    slot: cursor,
+                    value: value,
+                    work: before - buffer.work
+                )
+                prefix.used += 1
+            }
+        }
+        if cursor < 0 {
+            return .ok(false)
+        }
+        if value != data.u16(list + i * 2)? {
+            return .ok(false)
+        }
+        if buffer.track_joins { positions.observe(cursor) }
+        positions.record(cursor)?
+    }
+    return .ok(true)
+}
+
+func context_rules(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int,
+    _ chained: Bool,
+    _ format: Int
+) -> Result<Applied, ShapeError> {
+    var index = coverage(data, p + data.u16(p + 2)?, buffer.slots[at].glyph)?
+    if index < 0 {
+        return .ok(no_match(at))
+    }
+    var header = p + 4
+    var back_classes = 0
+    var input_classes = 0
+    var ahead_classes = 0
+    if format == 2 {
+        if chained {
+            back_classes = p + data.u16(header)?
+            header += 2
+        }
+        input_classes = p + data.u16(header)?
+        header += 2
+        if chained {
+            ahead_classes = p + data.u16(header)?
+            header += 2
+        }
+        index = class_def(data, input_classes, buffer.slots[at].glyph)?
+        if index >= data.u16(header)? {
+            return .ok(no_match(at))
+        }
+    }
+    if index >= data.u16(header)? {
+        return .err(failure(.invalid_font, p))
+    }
+    let relative = data.u16(header + 2 + index * 2)?
+    if relative == 0 {
+        return .ok(no_match(at))
+    }
+    let set = p + relative
+    let count = data.u16(set)?
+    var positions = MatchPositions()
+    var scratch = MatchPositions(capture: false)
+    // Lookahead depends on input length, so match_glyphs checks its starting slot.
+    // Nested lookups need fresh prefixes because earlier substitutions may have changed the buffer.
+    var back_prefix = RulePrefix()
+    var input_prefix = RulePrefix()
+    var ahead_prefix = RulePrefix()
+    var candidates: RuleCandidates? = .none
+    var posting = 0
+    var headers: Optional<core.Array<RuleHeader>> = .none
+    if let prepared = buffer.rule_sets {
+        if count > 0 && (format == 2 || prepared.includes_glyphs) {
+            let sets = prepared.sets.span()
+            let directory_index = indexed_rule_set(
+                sets,
+                rule_set_key(set, chained, buffer.positioning),
+                &buffer
+            )
+            if directory_index >= 0 {
+                let info = sets[directory_index]
+                headers = .some(info.headers)
+                if let neighbors = info.by_neighbor, !looks_past(buffer) || neighbors.neighbor == .input {
+                    let selected = rule_candidates(
+                        face,
+                        data,
+                        lookup,
+                        &buffer,
+                        at,
+                        neighbors,
+                        back_classes,
+                        input_classes,
+                        ahead_classes
+                    )?
+                    // The first eligible neighbor is already known. Replaying a
+                    // candidate charges the same visit as the ordinary matcher.
+                    let entry = RuleNeighbor(
+                        slot: selected.slot,
+                        value: selected.value,
+                        work: selected.miss_work - 1
+                    )
+                    switch neighbors.neighbor {
+                        case .back:
+                            back_prefix.seed(at, entry)
+                        case .input:
+                            input_prefix.seed(at, entry)
+                        default:
+                            ahead_prefix.seed(at, entry)
+                    }
+                    posting = selected.first
+                    candidates = .some(selected)
+                }
+            }
+        }
+    }
+    var i = 0
+    while i < count {
+        if let selected = candidates {
+            let next = selected.ordinal(posting)
+            // A skipped rule spends one attempt and the first neighbor scan.
+            let charge = i64(next - i) * i64(selected.miss_work)
+            if charge > i64(buffer.work) {
+                buffer.work = 0
+                return .err(failure(.limit, 0))
+            }
+            buffer.work -= Int(charge)
+            i = next
+            if i == count {
+                break
+            }
+            posting += 1
+        }
+        spend(&buffer, 1)?
+        let rule = if let compiled = headers {
+            compiled[i]
+        } else { rule_header(data, set, data.u16(set + 2 + i * 2)?, chained)? }
+        let back_list = set + Int(rule.relative) + 2
+        i += 1
+        positions.used = 0
+        scratch.low = at
+        scratch.high = at
+        if rule.back > 0 &&
+            !match_glyphs(
+                face,
+                data,
+                back_list,
+                Int(rule.back),
+                lookup,
+                &buffer,
+                at,
+                -1,
+                &scratch,
+                back_classes,
+                &back_prefix
+            )? {
+            continue
+        }
+        let input_list = rule.input_list(set)
+        positions.record(at)?
+        if rule.extra_input > 0 &&
+            !match_glyphs(
+                face,
+                data,
+                input_list,
+                Int(rule.extra_input),
+                lookup,
+                &buffer,
+                at,
+                1,
+                &positions,
+                input_classes,
+                &input_prefix
+            )? {
+            continue
+        }
+        if rule.ahead > 0 {
+            let ahead_list = input_list + 2 * Int(rule.extra_input) + 2
+            if !match_glyphs(
+                face,
+                data,
+                ahead_list,
+                Int(rule.ahead),
+                lookup,
+                &buffer,
+                positions.values[positions.used - 1],
+                1,
+                &scratch,
+                ahead_classes,
+                &ahead_prefix
+            )? {
+                continue
+            }
+        }
+        if buffer.track_joins { protect_join(&buffer, scratch.low, core.max(scratch.high, positions.values[positions.used - 1])) }
+        return gsub_records(
+            face,
+            data,
+            rule.records_at(set, chained),
+            Int(rule.records),
+            &positions,
+            &buffer,
+            depth
+        )
+    }
+    return .ok(no_match(at))
+}
+
+func gsub_subtable(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ p: Int,
+    _ kind: Int,
+    _ lookup: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int
+) -> Result<Applied, ShapeError> {
+    if kind == 1 {
+        return gsub_single(face, data, p, &buffer, at)
+    }
+    if kind == 2 {
+        return gsub_multiple(face, data, p, &buffer, at)
+    }
+    if kind == 3 || kind == 8 {
+        let index = coverage(data, p + data.u16(p + 2)?, buffer.slots[at].glyph)?
+        if index < 0 { return .ok(no_match(at)) }
+        var glyph = 0
+        if kind == 3 {
+            if index >= data.u16(p + 4)? { return .err(failure(.invalid_font, p)) }
+            let set = p + data.u16(p + 6 + index * 2)?
+            if buffer.alternate < 1 || buffer.alternate > data.u16(set)? { return .ok(no_match(at)) }
+            glyph = data.u16(set + buffer.alternate * 2)?
+        } else {
+            var cursor = p + 4
+            var scratch = MatchPositions(capture: false)
+            for direction in [-1, 1] {
+                let count = data.u16(cursor)?
+                cursor += 2
+                if count != 0 {
+                    let start = next_slot(face, &buffer, lookup, at, direction, context: true)?
+                    if !match_coverages(face, data, p, cursor, count, lookup, &buffer, start,
+                        direction, &scratch, context: true)? { return .ok(no_match(at)) }
+                }
+                cursor += 2 * count
+            }
+            if buffer.track_joins { protect_join(&buffer, core.min(at, scratch.low), core.max(at, scratch.high)) }
+            if index >= data.u16(cursor)? { return .err(failure(.invalid_font, cursor)) }
+            glyph = data.u16(cursor + 2 + index * 2)?
+        }
+        replace_glyph(face, &buffer, at, glyph)?
+        return .ok(Applied(matched: true, next: at + 1, delta: 0))
+    }
+    if kind == 4 {
+        var writer = LigatureWriter()
+        let result = write_ligature(face, data, p, lookup, &buffer, at, &writer)?
+        writer.finish(&buffer)
+        return .ok(Applied(matched: result.matched, next: at + 1, delta: result.delta))
+    }
+    if kind == 5 || kind == 6 {
+        let format = data.u16(p)?
+        if format == 3 {
+            return gsub_context3(face, data, p, kind == 6, lookup, &buffer, at, depth)
+        }
+        if format == 1 || format == 2 {
+            return context_rules(face, data, p, lookup, &buffer, at, depth, kind == 6, format)
+        }
+    }
+    if kind == 7 {
+        if depth >= max_lookup_depth {
+            return .err(failure(.limit, p))
+        }
+        if data.u16(p)? != 1 {
+            return .err(failure(.unsupported_lookup, p))
+        }
+        let inner = data.u16(p + 2)?
+        if inner == 7 {
+            return .err(failure(.invalid_font, p))
+        }
+        return gsub_subtable(
+            face,
+            data,
+            p + data.u32(p + 4)?,
+            inner,
+            lookup,
+            &buffer,
+            at,
+            depth + 1
+        )
+    }
+    return .err(failure(.unsupported_lookup, p))
+}
+
+func gsub_lookup(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ index: Int,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int
+) -> Result<Applied, ShapeError> {
+    if depth >= max_lookup_depth {
+        return .err(failure(.limit, index))
+    }
+    spend(&buffer, 1)?
+    let entry = lookup(data, index)?
+    return apply_substitution(face, data, entry, &buffer, at, depth)
+}
+
+func apply_substitution(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ entry: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ depth: Int
+) -> Result<Applied, ShapeError> {
+    // A contextual record already selected its target. Nested lookup flags
+    // filter subsequent neighbors when matching from that target.
+    if depth == 0 && ignored(face, buffer.slots[at].glyph, entry)? {
+        return .ok(no_match(at))
+    }
+    if entry.count >= min_indexed_context_subtables {
+        if let result = indexed_context_at(face, data, entry, &buffer, at, depth)? {
+            return .ok(result)
+        }
+    }
+    for i in 0..<entry.count {
+        spend(&buffer, 1)?
+        let p = entry.offset + data.u16(entry.offset + 6 + i * 2)?
+        let applied = gsub_subtable(face, data, p, entry.kind, entry, &buffer, at, depth)?
+        if applied.matched {
+            return .ok(applied)
+        }
+    }
+    return .ok(no_match(at))
+}

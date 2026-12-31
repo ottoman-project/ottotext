@@ -1,0 +1,1052 @@
+import ottotext
+import system_fonts
+import core
+import io
+import system
+import text
+
+struct StylePatch {
+    let range: text.ByteRange
+    let position: ottotext.TextPosition = .normal
+    let emphasis: ottotext.Emphasis? = .none
+    let combine: Bool = false
+    let object: ottotext.InlineObject? = .none
+}
+struct SpacingOptions {
+    var letters: f64 = 0.0
+    var words: f64 = 0.0
+    var lines: f64 = 0.0
+    var palette: Int = 0
+    var max_lines: Int = 0
+    var overflow: ottotext.TextOverflow = .ellipsis
+    var hyphenation: core.Array<ottotext.Hyphenation>? = .none
+    var punctuation: ottotext.PunctuationSpacing = .full
+    var autospace: Bool = false
+    var line_breaks: ottotext.LineBreaking = .greedy
+    var tab_width: f64 = 0.0
+    var tab_stops: core.Array<f64>? = .none
+    var indent: f64 = 0.0
+    var paragraphs: f64 = 0.0
+    var underline: ottotext.LineStyle? = .none
+    var underline_ink: ottotext.Ink? = .none
+    var emphasis: ottotext.Emphasis? = .none
+    var emphasis_ink: ottotext.Ink? = .none
+    var combine_digits: Int = 0
+    var patches: core.Buffer<StylePatch>
+    var images: core.Buffer<ottotext.InlineImage>
+    var image_height: f64 = 0.0
+    var image_descent: f64 = 0.0
+    var path: ottotext.TextPath? = .none
+
+    // Returns an exit status: 2 for a bad value and 1 after reporting an unreadable file.
+    mutating func set(_ flag: text.View, _ value: text.View) -> Int uses system.Files {
+        if text.equal(flag, text.literal("--punctuation")) {
+            guard let choice = ottotext.parse_punctuation_spacing(value) else { return 2 }
+            self.punctuation = choice
+        } else if text.equal(flag, text.literal("--line-breaks")) {
+            guard let choice = ottotext.parse_line_breaking(value) else { return 2 }
+            self.line_breaks = choice
+        } else if text.equal(flag, text.literal("--tab-stops")) {
+            guard case .ok(let stops) = ottotext.parse_tab_stops(value) else { return 2 }
+            self.tab_stops = .some(stops)
+        } else if text.equal(flag, text.literal("--tab-width")) {
+            guard let n = core.parse_float64(text.bytes(value)), n > 0.0, n <= 1000.0 else { return 2 }
+            self.tab_width = n
+        } else if text.equal(flag, text.literal("--underline-style")) {
+            guard let choice = ottotext.parse_line_style(value) else { return 2 }
+            self.underline = .some(choice)
+        } else if text.equal(flag, text.literal("--underline-color")) {
+            guard let choice = ottotext.parse_ink(value) else { return 2 }
+            self.underline_ink = .some(choice)
+        } else if text.equal(flag, text.literal("--superscript")) || text.equal(flag, text.literal("--subscript")) {
+            guard let range = byte_range(value) else { return 2 }
+            self.patches.append(StylePatch(range: range,
+                position: if text.equal(flag, text.literal("--superscript")) { .raised } else { .lowered }))
+        } else if text.equal(flag, text.literal("--path")) {
+            guard case .ok(let curve) = ottotext.parse_text_path(value) else {
+                io.eprint_line("Text needs a path with one outline in SVG syntax")
+                return 1
+            }
+            self.path = .some(curve)
+        } else if text.equal(flag, text.literal("--image")) {
+            guard case .ok(let data) = io.read_file(value, max_bytes: ottotext.max_font_bytes, allocator: core.system_allocator()),
+                case .ok(let image) = ottotext.load_inline_image(consume data) else {
+                io.eprint_line("Could not read the image. Use a PNG file")
+                return 1
+            }
+            self.images.append(image)
+        } else if text.equal(flag, text.literal("--combine")) {
+            guard let range = byte_range(value) else { return 2 }
+            self.patches.append(StylePatch(range: range, combine: true))
+        } else if text.equal(flag, text.literal("--combine-digits")) {
+            guard case .ok(let n) = text.parse_integer<Int>(value), n >= 1 && n <= 4 else { return 2 }
+            self.combine_digits = n
+        } else if text.equal(flag, text.literal("--emphasis-color")) {
+            guard let choice = ottotext.parse_ink(value) else { return 2 }
+            self.emphasis_ink = .some(choice)
+        } else if text.equal(flag, text.literal("--emphasis")) {
+            let bytes = text.bytes(value)
+            var end = 0
+            while end < bytes.count && bytes[end] != 91 { end += 1 }
+            guard case .ok(let name) = text.validate(bytes[0..<end]), let choice = ottotext.parse_emphasis(name) else { return 2 }
+            if end == bytes.count { self.emphasis = .some(choice) }
+            else {
+                guard bytes[bytes.count - 1] == 93, case .ok(let inside) = text.validate(bytes[(end + 1)..<(bytes.count - 1)]),
+                    let range = byte_range(inside) else { return 2 }
+                self.patches.append(StylePatch(range: range, emphasis: .some(choice)))
+            }
+        } else if text.equal(flag, text.literal("--overflow")) {
+            guard let choice = ottotext.parse_text_overflow(value) else { return 2 }
+            self.overflow = choice
+        } else if text.equal(flag, text.literal("--hyphenate")) {
+            guard case .ok(let data) = io.read_file(value, max_bytes: ottotext.max_hyphenation_bytes, allocator: core.system_allocator()),
+                case .ok(let source) = text.validate(data.span()), case .ok(let patterns) = ottotext.load_hyphenation(source) else {
+                io.eprint_line("Could not read hyphenation patterns")
+                return 1
+            }
+            var list = core.buffer<ottotext.Hyphenation>(capacity: 1)
+            list.append(patterns)
+            self.hyphenation = .some(core.freeze(consume list))
+        } else if text.equal(flag, text.literal("--palette")) || text.equal(flag, text.literal("--max-lines")) {
+            guard case .ok(let n) = text.parse_integer<Int>(value), n >= 0 else { return 2 }
+            if text.equal(flag, text.literal("--palette")) { self.palette = n }
+            else if n > 0 { self.max_lines = n } else { return 2 }
+        } else {
+            guard let n = core.parse_float64(text.bytes(value)), core.abs(n) <= 1000.0 else { return 2 }
+            if text.equal(flag, text.literal("--letter-spacing")) { self.letters = n }
+            else if text.equal(flag, text.literal("--word-spacing")) { self.words = n }
+            else if text.equal(flag, text.literal("--image-height")) { if n <= 0.0 { return 2 }; self.image_height = n }
+            else if text.equal(flag, text.literal("--image-descent")) { self.image_descent = n }
+            else if text.equal(flag, text.literal("--indent")) { self.indent = n }
+            else if text.equal(flag, text.literal("--paragraph-spacing")) { if n < 0.0 { return 2 }; self.paragraphs = n }
+            else { self.lines = n }
+        }
+        return 0
+    }
+}
+func byte_range(_ value: text.View) -> text.ByteRange? {
+    let bytes = text.bytes(value)
+    for i in 0..<bytes.count {
+        if bytes[i] != 58 { continue }
+        guard case .ok(let a) = text.validate(bytes[0..<i]), case .ok(let b) = text.validate(bytes[(i + 1)..<bytes.count]),
+            case .ok(let start) = text.parse_integer<Int>(a), case .ok(let end) = text.parse_integer<Int>(b),
+            start >= 0 && end > start else { return .none }
+        return .some(text.ByteRange(start: start, end: end))
+    }
+    return .none
+}
+// Divide one style wherever a patch starts or ends. A later patch wins over an earlier one of the same kind.
+func patched_spans(_ base: ottotext.StyleSpan, _ patches: ReadSpan<StylePatch>, _ mark_ink: ottotext.Ink?, _ out: inout core.Buffer<ottotext.StyleSpan>) -> Bool {
+    for part in patches { if part.range.end > base.range.end { return false } }
+    var at = base.range.start
+    while at < base.range.end {
+        var end = base.range.end
+        var copy = base
+        for part in patches {
+            if part.range.start > at { end = core.min(end, part.range.start); continue }
+            if part.range.end <= at { continue }
+            end = core.min(end, part.range.end)
+            if part.position != .normal { copy.position = part.position }
+            if part.combine { copy.combine = true }
+            if let object = part.object { copy.object = .some(object) }
+            if let mark = part.emphasis { copy.emphasis = .some(mark) }
+        }
+        if let mark = copy.emphasis {
+            copy.emphasis = .some(ottotext.Emphasis(mark: mark.mark, open: mark.open, ink: mark_ink))
+        }
+        copy.range = text.ByteRange(start: at, end: end)
+        out.append(copy)
+        at = end
+    }
+    return true
+}
+func spacing_flag(_ arg: text.View) -> Bool {
+    return text.equal(arg, text.literal("--letter-spacing")) || text.equal(arg, text.literal("--word-spacing")) ||
+        text.equal(arg, text.literal("--line-spacing")) || text.equal(arg, text.literal("--palette")) ||
+        text.equal(arg, text.literal("--max-lines")) || text.equal(arg, text.literal("--overflow")) ||
+        text.equal(arg, text.literal("--hyphenate")) || text.equal(arg, text.literal("--punctuation")) ||
+        text.equal(arg, text.literal("--line-breaks")) || text.equal(arg, text.literal("--tab-width")) ||
+        text.equal(arg, text.literal("--tab-stops")) || text.equal(arg, text.literal("--indent")) ||
+        text.equal(arg, text.literal("--paragraph-spacing")) || text.equal(arg, text.literal("--underline-style")) ||
+        text.equal(arg, text.literal("--underline-color")) || text.equal(arg, text.literal("--superscript")) ||
+        text.equal(arg, text.literal("--subscript")) || text.equal(arg, text.literal("--emphasis")) ||
+        text.equal(arg, text.literal("--emphasis-color")) || text.equal(arg, text.literal("--combine")) ||
+        text.equal(arg, text.literal("--combine-digits")) || text.equal(arg, text.literal("--path")) ||
+        text.equal(arg, text.literal("--image")) || text.equal(arg, text.literal("--image-height")) ||
+        text.equal(arg, text.literal("--image-descent"))
+}
+
+func add_system_fonts(_ input: text.View, _ language: text.View, _ fonts: inout core.Buffer<ottotext.FontFace>) -> Bool
+    uses system.Files {
+    var lookup = system_fonts.fallback()
+    if case .err(let e) = lookup.complete(input, fonts: &fonts, language: language) { io.eprint_line(e); return false }
+    if fonts.count() == 0 { io.eprint_line("No system fonts are available"); return false }
+    return true
+}
+
+func usage() -> Int {
+    io.eprint_line(
+        "usage: otto layout|render TEXT FONT... [--system-fonts] [--face-index N FONT] [--width PX] [--height PX] [--writing-mode horizontal-tb|vertical-rl|vertical-lr] [--size PX] [--justify none|arabic|full] [--lang BCP47] [--rtl|--ltr] [--features TAG[START:END]=N] [--variations TAG=VALUE] [--instance N] [--gpu-shaping] [--output FILE.png|FILE.svg|FILE.pdf]"
+    )
+    io.eprint_line("       [--align left|center|right] [--bold] [--italic] [--underline] [--underline-style solid|double|dotted|dashed|wavy] [--underline-color RRGGBB[AA]] [--strikethrough] [--superscript START:END] [--subscript START:END] [--emphasis [open-]dot|circle|double-circle|triangle|sesame[START:END]] [--emphasis-color RRGGBB[AA]] [--combine-digits N] [--combine START:END] [--image FILE.png] [--image-height PX] [--image-descent PX] [--path 'M...']")
+    io.eprint_line("       [--letter-spacing PX] [--word-spacing PX] [--line-spacing PX] [--max-lines N] [--line-breaks greedy|optimal|balanced] [--overflow ellipsis|clip] [--palette N] [--hyphenate PATTERNS.tex] [--punctuation full|adjacent|edges] [--autospace] [--tab-width PX] [--tab-stops PX,PX...] [--indent PX] [--paragraph-spacing PX] [--ruby]")
+    io.eprint_line("       render options: [--color RRGGBB[AA]] [--outline PX] [--outline-color RRGGBB[AA]] [--blur PX] [--shadow DX,DY,BLUR] [--shadow-color RRGGBB[AA]] [--gradient RRGGBB[AA],RRGGBB[AA]...] [--gradient-angle DEGREES] [--glow PX] [--glow-color RRGGBB[AA]] [--box RRGGBB[AA]] [--box-padding X[,Y]] [--box-radius PX] [--box-fit block|lines] [--rotate DEGREES] [--hinting none|vertical|full] [--anchor bottom-center --width W --height H] [--margin PX]")
+    io.eprint_line("       highlight words: --progress WORDS [--highlight RRGGBB[AA]] [--highlight-mode fill|word|reveal]")
+    io.eprint_line("       otto subtitles FILE.srt|FILE.vtt FONT... --output FOLDER [--timeline 23.976|24|25|29.97|30|50|59.94|60] [render options] (words with their own times: --highlight RRGGBB[AA] [--highlight-mode fill|word|reveal])")
+    io.eprint_line("       otto features FONT [--script TAG | --ot-script TAG] [--lang BCP47 | --language OT_TAG] [--face-index N]")
+    return 2
+}
+func print_features(_ features: ReadSpan<ottotext.LayoutFeature>) -> Int {
+    io.print_line("[")
+    for i in 0..<features.count {
+        let f = features[i]
+        var escaped = [u8(0); 8]
+        var n = 0
+        for shift in [24, 16, 8, 0] {
+            let b = u8((f.tag >> shift) & 255)
+            if b == 34 || b == 92 { escaped[n] = 92; n += 1 }
+            escaped[n] = b
+            n += 1
+        }
+        let bytes = core.read_span(escaped)
+        guard case .ok(let name) = text.validate(bytes[0..<n]) else { return 1 }
+        let comma: StaticString = if i + 1 < features.count { "," } else { "" }
+        io.print_line("  {\"tag\":\"\(name)\",\"required\":\(f.required)}\(comma)")
+    }
+    io.print_line("]")
+    return 0
+}
+
+func list_features(_ args: borrowing core.Array<core.Array<u8>>) -> Int uses system.Files {
+    var path = text.literal("")
+    var script = ottotext.script_tag(.latin)
+    var language = 0
+    var index = 0
+    var i = 2
+    while i < args.count() {
+        guard case .ok(let arg) = text.validate(args[i].span()) else { return usage() }
+        i += 1
+        if text.equal(arg, text.literal("--script")) || text.equal(arg, text.literal("--ot-script")) ||
+            text.equal(arg, text.literal("--lang")) ||
+            text.equal(arg, text.literal("--language")) || text.equal(arg, text.literal("--face-index")) {
+            guard i < args.count(), case .ok(let value) = text.validate(args[i].span()) else { return usage() }
+            i += 1
+            if text.equal(arg, text.literal("--face-index")) {
+                guard case .ok(let n) = text.parse_integer<Int>(value), n >= 0 else { return usage() }
+                index = n
+            } else if text.equal(arg, text.literal("--lang")) {
+                language = ottotext.language_tag(value)
+            } else {
+                guard case .ok(let tag) = ottotext.opentype_tag(value) else { return usage() }
+                if text.equal(arg, text.literal("--script")) {
+                    script = if text.equal(value, text.literal("deva")) { ottotext.script_tag(.devanagari) }
+                        else if text.equal(value, text.literal("beng")) { ottotext.script_tag(.bengali) }
+                        else if text.equal(value, text.literal("taml")) { ottotext.script_tag(.tamil) }
+                        else if text.equal(value, text.literal("gujr")) { ottotext.script_tag(.gujarati) }
+                        else if text.equal(value, text.literal("guru")) { ottotext.script_tag(.gurmukhi) }
+                        else if text.equal(value, text.literal("telu")) { ottotext.script_tag(.telugu) }
+                        else if text.equal(value, text.literal("knda")) { ottotext.script_tag(.kannada) }
+                        else if text.equal(value, text.literal("mlym")) { ottotext.script_tag(.malayalam) }
+                        else if text.equal(value, text.literal("mymr")) { ottotext.script_tag(.myanmar) }
+                        else if text.equal(value, text.literal("orya")) { ottotext.script_tag(.odia) }
+                        else if text.equal(value, text.literal("laoo")) { ottotext.script_tag(.lao) }
+                        else if let found = ottotext.universal_script_for(tag) { ottotext.script_tag(found) }
+                        else { tag }
+                } else if text.equal(arg, text.literal("--ot-script")) {
+                    script = tag
+                } else { language = tag }
+            }
+        } else {
+            let bytes = text.bytes(arg)
+            if bytes.count == 0 || bytes[0] == 45 || text.byte_count(path) != 0 { return usage() }
+            path = arg
+        }
+    }
+    if text.byte_count(path) == 0 { return usage() }
+    guard case .ok(let bytes) = io.read_file(path, max_bytes: ottotext.max_font_bytes,
+        allocator: core.system_allocator()) else { io.eprint_line("Could not read font"); return 1 }
+    switch ottotext.load_face(consume bytes, index: index) {
+        case .err(let e): io.eprint_line(e); return 1
+        case .ok(let face):
+            switch face.layout_features(script_tag: script, language_tag: language) {
+                case .err(let e): io.eprint_line(e); return 1
+                case .ok(let features):
+                    return print_features(features.span())
+            }
+    }
+}
+func json_layout(_ p: borrowing ottotext.Paragraph, _ d: borrowing ottotext.DisplayList) {
+    let ink = d.ink
+    io.print_line("{\"ink\":[\(ink.x),\(ink.y),\(ink.width),\(ink.height)],")
+    if let hidden = p.elided { io.print_line("\"elided\":[\(hidden.start),\(hidden.end)],") }
+    if case .ok(let boxes) = p.object_boxes(), boxes.count() > 0 {
+        io.print_line("\"objects\":[")
+        for i in 0..<boxes.count() {
+            let b = boxes[i].bounds
+            let comma: StaticString = if i + 1 < boxes.count() { "," } else { "" }
+            io.print_line("{\"start\":\(boxes[i].offset),\"bounds\":[\(b.x),\(b.y),\(b.width),\(b.height)]}\(comma)")
+        }
+        io.print_line("],")
+    }
+    io.print_line("\"lines\":[")
+    for i in 0..<p.lines.count() {
+        let line = p.lines[i]
+        if i > 0 {
+            io.print_line(",")
+        }
+        if p.writing_mode != .horizontal_tb {
+            let b = line.bounds
+            io.print_line("{\"bounds\":[\(b.x),\(b.y),\(b.width),\(b.height)],\"baseline_x\":\(line.baseline_x),")
+            io.print_line("\"start\":\(line.source.start),\"end\":\(line.source.end),\"advance\":\(line.advance),\"runs\":[")
+        } else {
+            io.print_line(
+                "{\"start\":\(line.source.start),\"end\":\(line.source.end),\"advance\":\(line.advance),\"baseline\":\(line.baseline),\"runs\":["
+            )
+        }
+        for r in line.runs.start..<line.runs.end {
+            if r > line.runs.start {
+                io.print_line(",")
+            }
+            let run = p.runs[r]
+            let offset = run.source.start
+            if let base = run.ruby { io.print_line("{\"ruby\":[\(base.start),\(base.end)],") } else { io.print_line("{") }
+            let generated: StaticString = if run.ellipsis { "\"ellipsis\":true," } else if run.hyphen { "\"hyphen\":true," } else { "" }
+            if p.writing_mode != .horizontal_tb {
+                io.print_line("\"y\":\(run.y),\"sideways\":\(run.sideways),")
+                io.print_line("\(generated)\"face\":\(run.face_index),\"level\":\(run.level),\"x\":\(run.x),\"size\":\(run.size),\"start\":\(offset),\"end\":\(run.source.end),\"glyphs\":[")
+            } else {
+                io.print_line(
+                    "\(generated)\"face\":\(run.face_index),\"level\":\(run.level),\"x\":\(run.x),\"y\":\(run.y),\"size\":\(run.size),\"start\":\(offset),\"end\":\(run.source.end),\"glyphs\":["
+                )
+            }
+            for j in 0..<run.shape.glyphs.count() {
+                if j > 0 {
+                    io.print_line(",")
+                }
+                let g = run.shape.glyphs[j]
+                io.print_line(
+                    "{\"g\":\(g.id),\"cl\":\(offset+g.cluster.start),\"end\":\(offset+g.cluster.end),\"ax\":\(g.x_advance),\"ay\":\(g.y_advance),\"dx\":\(g.x_offset),\"dy\":\(g.y_offset),\"missing\":\(g.missing)}"
+                )
+            }
+            if let sites = run.tatweels {
+                io.print_line("],\"tatweels\":[")
+                for n in 0..<sites.count() {
+                    if n > 0 { io.print_line(",") }
+                    io.print_line("\(offset + sites[n])")
+                }
+            }
+            io.print_line("]}")
+        }
+        io.print_line("]}")
+    }
+    io.print_line("]}")
+}
+func ends_with(_ path: text.View, _ suffix: StaticString) -> Bool {
+    let a = text.bytes(path)
+    let b = core.string_bytes(suffix)
+    if a.count < b.count { return false }
+    for i in 0..<b.count { if a[a.count - b.count + i] != b[i] { return false } }
+    return true
+}
+func anchor_point(_ anchor: ottotext.OverlayAnchor, _ margin: Int, _ width: Int, _ height: Int) -> [Int; 2] {
+    let left = anchor == .top_left || anchor == .middle_left || anchor == .bottom_left
+    let right = anchor == .top_right || anchor == .middle_right || anchor == .bottom_right
+    let top = anchor == .top_left || anchor == .top_center || anchor == .top_right
+    let bottom = anchor == .bottom_left || anchor == .bottom_center || anchor == .bottom_right
+    return [if left { margin } else if right { width - margin } else { width / 2 },
+        if top { margin } else if bottom { height - margin } else { height / 2 }]
+}
+
+func write_page(_ output: text.View, _ p: borrowing ottotext.Paragraph, _ source: text.View, _ w: Int, _ h: Int, _ origin: [Int; 2],
+    _ ink: ottotext.Ink, _ effects: ottotext.Effects, _ transform: ottotext.Transform, _ highlights: core.Array<ottotext.Highlight>?,
+    _ path: ottotext.TextPath?) -> Int uses system.Files {
+    let page = if ends_with(output, ".svg") {
+        ottotext.encode_svg(p, source: source, width: w, height: h, x: origin[0], y: origin[1], ink: ink, effects: effects,
+            transform: transform, highlights: highlights, path: path)
+    } else {
+        ottotext.encode_pdf(p, source: source, width: w, height: h, x: origin[0], y: origin[1], ink: ink, effects: effects,
+            transform: transform, highlights: highlights, path: path)
+    }
+    switch consume page {
+        case .err(let e):
+            io.eprint_line(e)
+            return 1
+        case .ok(let bytes):
+            guard case .ok(_) = io.write_file(output, bytes.span(), mode: .truncate, allocator: core.system_allocator()) else {
+                io.eprint_line("Could not write the file")
+                return 1
+            }
+            return 0
+    }
+}
+
+func render_layers(_ raw: borrowing ottotext.DisplayList, _ effects: ottotext.Effects,
+    _ anchor: ottotext.OverlayAnchor, _ margin: Int, _ width: Int, _ height: Int, _ ink: ottotext.Ink)
+    -> ottotext.DisplayList? {
+    if anchor == .origin {
+        if effects.outline == 0.0 && effects.blur == 0, case .none = effects.shadow, case .none = effects.gradient,
+            case .none = effects.glow, case .none = effects.panel { return .some(raw) }
+        guard case .ok(let list) = ottotext.overlay(raw, ink: ink, effects: effects) else { return .none }
+        return .some(list)
+    }
+    let point = anchor_point(anchor, margin, width, height)
+    let clip = ottotext.PixelRect(x: 0, y: 0, width: width, height: height)
+    guard case .ok(let list) = ottotext.overlay(raw, x: point[0], y: point[1], anchor: anchor, ink: ink,
+        effects: effects, clip: .some(clip)) else { return .none }
+    return .some(list)
+}
+
+struct CaptionLook {
+    let options: ottotext.EffectOptions
+    let words: ottotext.WordOptions
+    let style: ottotext.StyleSpan
+    let alignment: ottotext.TextAlignment
+    let direction: ottotext.BaseDirection
+    let mode: ottotext.WritingMode
+    let shaping: ottotext.ShapingMode
+    let justify: ottotext.Justification
+    let features: core.Array<ottotext.FeatureSetting>?
+    let size: Int
+    let width: Int
+    let height: Int
+    let margin: Int
+    let rate: FrameRate? = .none
+}
+// Frames in some number of seconds: 30000 in 1001 for the rate called 29.97.
+struct FrameRate {
+    let frames: Int
+    let seconds: Int
+
+    func frame(_ ms: Int) -> Int { return (ms * self.frames + self.seconds * 500) / (self.seconds * 1000) }
+}
+func frame_rate(_ name: text.View) -> FrameRate? {
+    if text.equal(name, text.literal("23.976")) || text.equal(name, text.literal("23.98")) { return .some(FrameRate(frames: 24000, seconds: 1001)) }
+    if text.equal(name, text.literal("29.97")) { return .some(FrameRate(frames: 30000, seconds: 1001)) }
+    if text.equal(name, text.literal("59.94")) { return .some(FrameRate(frames: 60000, seconds: 1001)) }
+    guard case .ok(let n) = text.parse_integer<Int>(name), n == 24 || n == 25 || n == 30 || n == 50 || n == 60 else { return .none }
+    return .some(FrameRate(frames: n, seconds: 1))
+}
+struct Timeline {
+    let rate: FrameRate
+    let folder: core.Array<u8>
+    var assets: text.MutableString
+    var clips: text.MutableString
+    var end: Int = 0
+
+    mutating func add(_ id: Int, _ file: text.View, _ first: Int, _ last: Int) {
+        let num = self.rate.seconds
+        let den = self.rate.frames
+        _ = self.assets.append_format("<asset id=\"a\(id)\" name=\"\(shared_view(file))\" start=\"0s\" duration=\"0s\" hasVideo=\"1\" format=\"still\" src=\"file://")
+        encode_path(self.folder.span(), &self.assets)
+        _ = self.assets.append_literal("/")
+        encode_path(text.bytes(file), &self.assets)
+        _ = self.assets.append_literal("\"/>\n")
+        _ = self.clips.append_format("<video ref=\"a\(id)\" lane=\"1\" name=\"\(shared_view(file))\" offset=\"\(first * num)/\(den)s\" start=\"0s\" duration=\"\((last - first) * num)/\(den)s\"/>\n")
+        self.end = last
+    }
+    func write(_ path: text.View, _ width: Int, _ height: Int) -> Bool uses system.Files {
+        let length = "\(self.end * self.rate.seconds)/\(self.rate.frames)s"
+        var out = new_text(4096)
+        _ = out.append_literal("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.8\">\n<resources>\n")
+        _ = out.append_format("<format id=\"frame\" frameDuration=\"\(self.rate.seconds)/\(self.rate.frames)s\" width=\"\(width)\" height=\"\(height)\" colorSpace=\"1-1-1 (Rec. 709)\"/>\n")
+        _ = out.append_format("<format id=\"still\" name=\"FFVideoFormatRateUndefined\" width=\"\(width)\" height=\"\(height)\" colorSpace=\"1-13-1\"/>\n")
+        _ = out.append(self.assets.view())
+        _ = out.append_format("</resources>\n<library>\n<event name=\"Captions\">\n<project name=\"Captions\">\n<sequence format=\"frame\" duration=\"\(length)\" tcStart=\"0s\" tcFormat=\"NDF\">\n<spine>\n")
+        _ = out.append_format("<gap name=\"Gap\" offset=\"0s\" start=\"0s\" duration=\"\(length)\">\n")
+        _ = out.append(self.clips.view())
+        _ = out.append_literal("</gap>\n</spine>\n</sequence>\n</project>\n</event>\n</library>\n</fcpxml>\n")
+        guard case .ok(_) = io.write_file(path, text.bytes(out.view()), mode: .truncate, allocator: core.system_allocator()) else { return false }
+        return true
+    }
+}
+func encode_path(_ path: ReadSpan<u8>, _ out: inout text.MutableString) {
+    let digits = core.string_bytes("0123456789ABCDEF")
+    for b in path {
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 47 || b == 45 || b == 46 || b == 95
+        let raw = [if plain { b } else { u8(37) }, digits[Int(b >> 4)], digits[Int(b & 15)]]
+        let bytes = core.read_span(raw)
+        if case .ok(let part) = text.validate(bytes[0..<(if plain { 1 } else { 3 })]) { _ = out.append(part) }
+    }
+}
+func shared_view(_ value: text.View) -> text.String {
+    var out = new_text(16)
+    _ = out.append(value)
+    return shared_text(consume out)
+}
+func full_path(_ folder: text.View) -> core.Array<u8>? uses system.Files {
+    let allocator = core.system_allocator()
+    guard case .ok(let before) = system.Files.current_directory(allocator: allocator),
+        case .ok(_) = system.Files.change_directory(text.bytes(folder), allocator: allocator) else { return .none }
+    let found = system.Files.current_directory(allocator: allocator)
+    guard case .ok(_) = system.Files.change_directory(before.span(), allocator: allocator), case .ok(let path) = found else { return .none }
+    return .some(path)
+}
+// Resolve takes numbered images for the frames of one film, so names for editors have letters only.
+func image_name(_ n: Int, _ letters: Bool) -> text.String {
+    var out = new_text(16)
+    if letters {
+        _ = out.append_literal("caption-")
+        let bytes = core.string_bytes("abcdefghijklmnopqrstuvwxyz")
+        var size = 17576
+        while n / size >= 26 { size *= 26 }
+        while size > 0 {
+            let at = n / size % 26
+            if case .ok(let letter) = text.validate(bytes[at..<(at + 1)]) { _ = out.append(letter) }
+            size = size / 26
+        }
+    } else {
+        var digits = 1000
+        while digits > n + 1 { _ = out.append_literal("0"); digits = digits / 10 }
+        _ = out.append_format(n + 1)
+    }
+    _ = out.append_literal(".png")
+    return shared_text(consume out)
+}
+func new_text(_ capacity: Int) -> text.MutableString {
+    guard case .ok(let out) = text.mutable_string(capacity: capacity) else { core.panic("out of memory") }
+    return consume out
+}
+func shared_text(_ made: text.MutableString) -> text.String {
+    guard case .ok(let out) = text.share(consume made) else { core.panic("out of memory") }
+    return out
+}
+func caption_clock(_ ms: Int) -> text.String {
+    var out = new_text(16)
+    let fields = [ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000]
+    for i in 0..<4 {
+        if i > 0 { _ = out.append_literal(if i == 3 { "." } else { ":" }) }
+        if i == 3 && fields[i] < 100 { _ = out.append_literal("0") }
+        if fields[i] < 10 { _ = out.append_literal("0") }
+        _ = out.append_format(fields[i])
+    }
+    return shared_text(consume out)
+}
+func read_subtitles(_ path: text.View) -> ottotext.Subtitles? uses system.Files {
+    guard case .ok(let data) = io.read_file(path, max_bytes: 64 * 1024 * 1024, allocator: core.system_allocator()) else {
+        io.eprint_line("Could not read the subtitle file")
+        return .none
+    }
+    guard case .ok(let source) = text.validate(data.span()) else {
+        io.eprint_line("The subtitle file is not UTF-8. Save it as UTF-8 and try again.")
+        return .none
+    }
+    switch ottotext.parse_subtitles(source) {
+        case .err(let e): io.eprint_line(e); return .none
+        case .ok(let subtitles):
+            if subtitles.skipped > 0 { io.eprint_line("Skipped \(subtitles.skipped) captions whose times or length could not be used") }
+            if subtitles.cues.count() == 0 { io.eprint_line("The file has no SRT or WebVTT captions"); return .none }
+            return .some(subtitles)
+    }
+}
+func add_caption_fonts(_ subtitles: borrowing ottotext.Subtitles, _ language: text.View, _ fonts: inout core.Buffer<ottotext.FontFace>) -> Bool
+    uses system.Files {
+    var lookup = system_fonts.fallback()
+    for cue in subtitles.cues.span() {
+        if case .err(let e) = lookup.complete(cue.source.view(), fonts: &fonts, language: language) { io.eprint_line(e); return false }
+        for entry in cue.ruby.span() {
+            if case .err(let e) = lookup.complete(entry.reading.view(), fonts: &fonts, language: language) { io.eprint_line(e); return false }
+        }
+    }
+    if fonts.count() == 0 { io.eprint_line("No system fonts are available"); return false }
+    return true
+}
+func draw_caption(_ cue: borrowing ottotext.Cue, _ id: Int, _ at: Int, _ look: borrowing CaptionLook, _ spacing: borrowing SpacingOptions,
+    _ fonts: ReadSpan<ottotext.FontFace>, _ screen: inout ottotext.SubtitleScreen, _ renderer: inout ottotext.Renderer)
+    -> Result<ottotext.DisplayList, ottotext.ShapeError> {
+    let place = ottotext.resolved_place(cue.place, anchor: look.options.anchor, writing_mode: look.mode)
+    let source = cue.source.view()
+    let rtl = if look.direction == .auto { ottotext.starts_rtl(source)? } else { look.direction == .rtl }
+    let effects = look.options.finished()
+    var padding = 0.0
+    if let panel = effects.panel { padding = panel.pad_x }
+    // An alignment from the command line moves lines within the caption, but not the caption.
+    let alignment = if look.alignment == .natural || cue.place.chosen { place.align } else { look.alignment }
+    let styles = cue.spans(look.style)?
+    let layout = ottotext.layout_paragraph(source, fonts: fonts, styles: styles.span(),
+        inline_extent: screen.extent(place, rtl: rtl, padding: padding), writing_mode: place.writing_mode, size: f64(look.size),
+        alignment: alignment, direction: look.direction, shaping: look.shaping, features: look.features, justification: look.justify,
+        line_spacing: spacing.lines, max_lines: spacing.max_lines, overflow: spacing.overflow, hyphenation: spacing.hyphenation,
+        punctuation: spacing.punctuation, autospace: spacing.autospace, line_breaks: spacing.line_breaks, ruby: .some(cue.ruby),
+        tab_width: spacing.tab_width, tab_stops: spacing.tab_stops, indent: spacing.indent, paragraph_spacing: spacing.paragraphs)?
+    let origin = screen.locate(id, at, cue.end, place, layout, rtl: rtl, panel: effects.panel)?
+    var highlights: core.Array<ottotext.Highlight>? = .none
+    if look.words.changes_words() { highlights = cue.highlights(at, mode: look.words.mode, ink: look.words.ink)? }
+    let raw = renderer.display(layout, highlights: highlights, ink: look.options.ink, split: look.options.split())?
+    return ottotext.overlay(raw, x: Int(origin[0]), y: Int(origin[1]), ink: look.options.ink, effects: effects,
+        clip: .some(ottotext.PixelRect(x: 0, y: 0, width: look.width, height: look.height)))
+}
+func caption_image(_ layers: ReadSpan<ottotext.DisplayList>, _ ink: ottotext.Ink, _ path: text.View, _ box: inout ottotext.PixelRect, _ frame: ottotext.PixelRect?)
+    -> Result<Bool, ottotext.ShapeError> uses system.Files {
+    var left = 0
+    var top = 0
+    var right = 0
+    var bottom = 0
+    for i in 0..<layers.count {
+        let r = layers[i].ink
+        if r.width <= 0.0 || r.height <= 0.0 { continue }
+        let first = right == 0
+        left = if first { Int(core.floor(r.x)) } else { core.min(left, Int(core.floor(r.x))) }
+        top = if first { Int(core.floor(r.y)) } else { core.min(top, Int(core.floor(r.y))) }
+        right = core.max(right, Int(core.ceil(r.x + r.width)))
+        bottom = core.max(bottom, Int(core.ceil(r.y + r.height)))
+    }
+    box = ottotext.PixelRect(x: left, y: top, width: right - left, height: bottom - top)
+    if right <= left || bottom <= top { return .ok(false) }
+    if let whole = frame { box = whole }
+    let full = ottotext.ShapeError(kind: .allocation, offset: 0)
+    var rgba = core.buffer<u8>(capacity: 0)
+    if !core.try_resize_buffer<u8>(&rgba, count: box.width * box.height * 4, fill: 0) { return .err(full) }
+    for i in 0..<layers.count {
+        ottotext.paint(layers[i], into: rgba.mutable_span(), width: box.width, height: box.height, stride: box.width * 4,
+            x: -box.x, y: -box.y, ink: ink)?
+    }
+    let png = ottotext.encode_png(rgba.span(), width: box.width, height: box.height, compact: true)?
+    if case .err(_) = io.write_file(path, png.span(), mode: .truncate, allocator: core.system_allocator()) { return .err(full) }
+    return .ok(true)
+}
+func joined_path(_ folder: text.View, _ name: text.View) -> text.String {
+    var out = new_text(64)
+    _ = out.append(folder)
+    _ = out.append_literal("/")
+    _ = out.append(name)
+    return shared_text(consume out)
+}
+func write_subtitles(_ subtitles: borrowing ottotext.Subtitles, _ look: borrowing CaptionLook, _ spacing: borrowing SpacingOptions,
+    _ fonts: ReadSpan<ottotext.FontFace>, _ folder: text.View) -> Int uses system.Files {
+    let allocator = core.system_allocator()
+    guard case .ok(let root) = system.Files.directory(core.string_bytes("."), allocator: allocator) else { return 1 }
+    if case .err(let e) = root.create_directory(text.bytes(folder), allocator: allocator), e.kind != .exists {
+        io.eprint_line("Could not create the output folder")
+        return 1
+    }
+    guard case .ok(var screen) = ottotext.subtitle_screen(width: look.width, height: look.height, margin: look.margin),
+        case .ok(var renderer) = ottotext.renderer(hinting: look.options.hinting), case .ok(let times) = subtitles.times(words: look.words.changes_words()) else { return 1 }
+    var list = new_text(4096)
+    _ = list.append_format("{\"width\":\(look.width),\"height\":\(look.height),\"captions\":[")
+    var written = 0
+    var folder_path = core.freeze(core.buffer<u8>(capacity: 0))
+    var frame: ottotext.PixelRect? = .none
+    if let _ = look.rate {
+        guard let path = full_path(folder) else { io.eprint_line("Could not open the output folder"); return 1 }
+        folder_path = path
+        frame = .some(ottotext.PixelRect(x: 0, y: 0, width: look.width, height: look.height))
+    }
+    var timeline = Timeline(rate: if let rate = look.rate { rate } else { FrameRate(frames: 25, seconds: 1) }, folder: folder_path,
+        assets: new_text(1024), clips: new_text(1024))
+    for time in times.span() {
+        if let rate = look.rate, rate.frame(time.start) == rate.frame(time.end) { continue }
+        guard case .ok(let active) = subtitles.active(time.start) else { return 1 }
+        var layers = core.buffer<ottotext.DisplayList>(capacity: 2)
+        for id in active.span() {
+            switch draw_caption(subtitles.cues[id], id, time.start, look, spacing, fonts, &screen, &renderer) {
+                case .err(let e):
+                    io.eprint_line("Could not draw the caption at \(caption_clock(subtitles.cues[id].start)): \(e)")
+                    return 1
+                case .ok(let layer): layers.append(consume layer)
+            }
+        }
+        let file = image_name(written, if let _ = look.rate { true } else { false })
+        var box = ottotext.PixelRect(x: 0, y: 0, width: 0, height: 0)
+        switch caption_image(layers.span(), look.options.ink, joined_path(folder, file.view()).view(), &box, frame) {
+            case .err(_): io.eprint_line("Could not write \(file)"); return 1
+            case .ok(let visible): if !visible { continue }
+        }
+        if written > 0 { _ = list.append_literal(",") }
+        _ = list.append_format("\n{\"start\":\(time.start),\"end\":\(time.end),\"file\":\"\(file)\",\"x\":\(box.x),\"y\":\(box.y),\"width\":\(box.width),\"height\":\(box.height)}")
+        if let rate = look.rate { timeline.add(written, file.view(), rate.frame(time.start), rate.frame(time.end)) }
+        written += 1
+    }
+    if let _ = look.rate, written > 0 && !timeline.write(joined_path(folder, text.literal("captions.fcpxml")).view(), look.width, look.height) {
+        io.eprint_line("Could not write captions.fcpxml")
+        return 1
+    }
+    _ = list.append_literal("\n]}\n")
+    if case .err(_) = io.write_file(joined_path(folder, text.literal("captions.json")).view(), text.bytes(list.view()), mode: .truncate,
+        allocator: allocator) { io.eprint_line("Could not write captions.json"); return 1 }
+    io.print_line("\(written) images for \(subtitles.cues.count()) captions")
+    return 0
+}
+
+func run_subtitles(_ input: text.View, _ look: borrowing CaptionLook, _ spacing: borrowing SpacingOptions, _ language: text.View,
+    _ installed: Bool, _ fonts: inout core.Buffer<ottotext.FontFace>, _ output: text.View) -> Int uses system.Files {
+    if look.width <= 2 * look.margin || look.height <= 2 * look.margin || look.width > ottotext.max_surface_pixels / look.height { return usage() }
+    let turn = look.options.transform
+    if turn.yx != 0.0 || turn.xx != 1.0 { io.eprint_line("Captions cannot be rotated"); return 2 }
+    guard let subtitles = read_subtitles(input) else { return 1 }
+    if installed && !add_caption_fonts(subtitles, language, &fonts) { return 1 }
+    return write_subtitles(subtitles, look, spacing, fonts.span(), output)
+}
+func write_drawing(_ layout: borrowing ottotext.Paragraph, _ raw: borrowing ottotext.DisplayList, _ source: text.View,
+    _ look: borrowing ottotext.EffectOptions, _ words: borrowing ottotext.WordOptions, _ path: ottotext.TextPath?, _ effects: ottotext.Effects,
+    _ width: Int, _ height: Int, _ limit: Int, _ output: text.View) -> Int uses system.Files {
+    let allocator = core.system_allocator()
+    let mode = layout.writing_mode
+    let anchor = look.anchor
+    let margin = look.margin
+    let ink = look.ink
+    let transform = look.transform
+    guard let display = render_layers(raw, effects, anchor, margin, width, height, ink) else {
+        io.eprint_line("Overlay exceeds the mask or filter limits.")
+        return 1
+    }
+    let left = Int(core.min(0.0, display.ink.x))
+    let top = Int(core.min(0.0, display.ink.y))
+    let cross = Int(core.ceil(layout.lines[layout.lines.count() - 1].bottom))
+    let canvas_w = if anchor != .origin { width } else if mode == .horizontal_tb { limit } else { core.max(width, cross) }
+    let canvas_h = if anchor != .origin { height } else if mode == .horizontal_tb { core.max(height, cross) } else { limit }
+    var curved = false
+    if let _ = path { curved = true }
+    // Text on a path sits where the path is, so the page grows only to hold it.
+    let w = core.max(if curved && anchor == .origin { core.max(1, width) } else { canvas_w }, Int(core.ceil(display.ink.x + display.ink.width))) -
+        left
+    let h = Int(
+        core.ceil(
+            core.max(
+                f64(if curved && anchor == .origin { core.max(1, height) } else { canvas_h }),
+                display.ink.y + display.ink.height
+            )
+        )
+    ) - top
+    if w > ottotext.max_surface_pixels / h {
+        return 1
+    }
+    if ends_with(output, ".svg") || ends_with(output, ".pdf") {
+        var origin = [-left, -top]
+        if anchor != .origin {
+            let point = anchor_point(anchor, margin, width, height)
+            guard case .ok(let place) = ottotext.overlay_origin(raw, x: point[0], y: point[1], anchor: anchor,
+                effects: effects) else { return 1 }
+            origin = place
+        }
+        return write_page(output, layout, source, w, h, origin, ink, effects, transform, words.highlights(source), path)
+    }
+    var rgba = core.buffer<u8>(capacity: w * h * 4)
+    if !core.try_resize_buffer<u8>(&rgba, count: w * h * 4, fill: 0) {
+        return 1
+    }
+    guard case .ok(_) = ottotext.paint(
+        display,
+        into: rgba.mutable_span(),
+        width: w,
+        height: h,
+        stride: w * 4,
+        x: -left,
+        y: -top, ink: ink
+    ) else {
+        return 1
+    }
+    guard case .ok(let png) = ottotext.encode_png(
+        rgba.span(),
+        width: w,
+        height: h
+    ) else {
+        return 1
+    }
+    guard case .ok(_) = io.write_file(
+        output,
+        png.span(),
+        mode: .truncate,
+        allocator: allocator
+    ) else {
+        return 1
+    }
+    return 0
+}
+func set_style(_ style: inout ottotext.StyleSpan, _ spacing: borrowing SpacingOptions, _ language: Int) {
+    style.language_tag = language
+    style.letter_spacing = spacing.letters
+    style.word_spacing = spacing.words
+    style.palette = spacing.palette
+    style.underline_ink = spacing.underline_ink
+    style.combine_digits = spacing.combine_digits
+    if let choice = spacing.underline { style.underline_style = choice }
+    if let mark = spacing.emphasis { style.emphasis = .some(ottotext.Emphasis(mark: mark.mark, open: mark.open, ink: spacing.emphasis_ink)) }
+}
+func text_styles(_ base: ottotext.StyleSpan, _ spacing: borrowing SpacingOptions, _ source: text.View, _ size: Int, _ language: Int,
+    _ out: inout core.Buffer<ottotext.StyleSpan>) -> Bool {
+    let length = text.byte_count(source)
+    if length == 0 { return true }
+    var style = base
+    if let _ = spacing.underline { style.underline = true }
+    if let _ = spacing.underline_ink { style.underline = true }
+    set_style(&style, spacing, language)
+    style.range = text.ByteRange(start: 0, end: length)
+    var patches = core.buffer<StylePatch>(capacity: 0)
+    for part in spacing.patches.span() { patches.append(part) }
+    // Images take the place of U+FFFC in turn, and start over when there are more places than images.
+    let bytes = text.bytes(source)
+    var place = 0
+    if spacing.images.count() > 0 {
+        for i in 0..<(length - core.min(length, 2)) {
+            if bytes[i] != 0xef || bytes[i + 1] != 0xbf || bytes[i + 2] != 0xbc { continue }
+            let image = spacing.images[place % spacing.images.count()]
+            let height = if spacing.image_height > 0.0 { spacing.image_height } else { f64(size) }
+            patches.append(StylePatch(range: text.ByteRange(start: i, end: i + 3), object: .some(ottotext.InlineObject(
+                width: height * f64(image.width) / f64(image.height), height: height, descent: spacing.image_descent, image: .some(image)))))
+            place += 1
+        }
+        if place == 0 { io.eprint_line("Mark the place of each image in the text with U+FFFC"); return false }
+    }
+    if patched_spans(style, patches.span(), spacing.emphasis_ink, &out) { return true }
+    io.eprint_line("A styled range ends after the text")
+    return false
+}
+func main() -> Int {
+    let allocator = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: allocator) else {
+        return 1
+    }
+    if args.count() < 3 {
+        return usage()
+    }
+    guard case .ok(let cmd) = text.validate(args[1].span()) else {
+        return usage()
+    }
+    if text.equal(cmd, text.literal("features")) { return list_features(args) }
+    if args.count() < 4 { return usage() }
+    let captions = text.equal(cmd, text.literal("subtitles"))
+    let render = captions || text.equal(cmd, text.literal("render"))
+    if !render && !text.equal(cmd, text.literal("layout")) {
+        return usage()
+    }
+    guard case .ok(let input) = text.validate(args[2].span()) else {
+        return usage()
+    }
+    var typography = ottotext.typography_options()
+    var fonts = core.buffer<ottotext.FontFace>(capacity: 4)
+    var styles = core.buffer<ottotext.StyleSpan>(capacity: 1)
+    var alignment = ottotext.TextAlignment.natural
+    var look = ottotext.EffectOptions()
+    if captions { look.margin = -1 }
+    var words = ottotext.WordOptions()
+    var style = ottotext.StyleSpan(range: text.ByteRange(start: 0, end: text.byte_count(input)))
+    var face_index = -1
+    var justify = ottotext.Justification.none
+    var spacing = SpacingOptions(patches: core.buffer<StylePatch>(capacity: 0), images: core.buffer<ottotext.InlineImage>(capacity: 0))
+    var installed = false
+    var rate: FrameRate? = .none
+    var ruby = false
+    var language_name = text.literal("")
+    var width = 0
+    var height = 0
+    var mode = ottotext.WritingMode.horizontal_tb
+    var size = 48
+    var language = 0
+    var output = text.literal("")
+    var shaping = ottotext.ShapingMode.cpu
+    var dir = ottotext.BaseDirection.auto
+    var i = 3
+    while i < args.count() {
+        guard case .ok(let arg) = text.validate(args[i].span()) else {
+            return usage()
+        }
+        i += 1
+        if text.equal(arg, text.literal("--bold")) { style.bold = true; continue }
+        if text.equal(arg, text.literal("--italic")) { style.italic = true; continue }
+        if text.equal(arg, text.literal("--underline")) { style.underline = true; continue }
+        if text.equal(arg, text.literal("--strikethrough")) { style.strikethrough = true; continue }
+        if text.equal(arg, text.literal("--system-fonts")) { installed = true; continue }
+        if text.equal(arg, text.literal("--ruby")) { ruby = true; continue }
+        if text.equal(arg, text.literal("--autospace")) { spacing.autospace = true; continue }
+        if spacing_flag(arg) {
+            guard i < args.count(), case .ok(let v) = text.validate(args[i].span()) else { return usage() }
+            i += 1
+            let status = spacing.set(arg, v)
+            if status == 2 { return usage() }
+            if status != 0 { return status }
+            continue
+        }
+        if ottotext.word_flag(arg) {
+            guard render && i < args.count(), case .ok(let v) = text.validate(args[i].span()), words.set(arg, v) else { return usage() }
+            i += 1
+            continue
+        }
+        if text.equal(arg, text.literal("--timeline")) {
+            guard captions && i < args.count(), case .ok(let v) = text.validate(args[i].span()), let choice = frame_rate(v) else { return usage() }
+            i += 1
+            rate = .some(choice)
+            continue
+        }
+        if text.equal(arg, text.literal("--align")) {
+            guard i < args.count(), case .ok(let v) = text.validate(args[i].span()) else { return usage() }
+            i += 1
+            if text.equal(v, text.literal("left")) { alignment = .left }
+            else if text.equal(v, text.literal("center")) { alignment = .center }
+            else if text.equal(v, text.literal("right")) { alignment = .right }
+            else { return usage() }
+            continue
+        }
+        if ottotext.effect_flag(arg) {
+            guard render && i < args.count(), case .ok(let v) = text.validate(args[i].span()), look.set(arg, v) else { return usage() }
+            i += 1
+            continue
+        }
+        if ottotext.typography_flag(arg) {
+            guard i < args.count(), case .ok(let v) = text.validate(args[i].span()),
+                case .ok(_) = typography.set(arg, v) else { return 2 }
+            i += 1
+            continue
+        }
+        if text.equal(arg, text.literal("--face-index")) {
+            if face_index >= 0 || i >= args.count() {
+                return usage()
+            }
+            guard case .ok(let value) = text.validate(args[i].span()),
+                case .ok(let n) = text.parse_integer<Int>(value) else {
+                return usage()
+            }
+            if n < 0 {
+                return usage()
+            }
+            face_index = n
+            i += 1
+            continue
+        }
+        if text.equal(arg, text.literal("--gpu-shaping")) {
+            shaping = .gpu
+            continue
+        }
+        if text.equal(arg, text.literal("--rtl")) {
+            dir = .rtl
+            continue
+        }
+        if text.equal(arg, text.literal("--ltr")) {
+            dir = .ltr
+            continue
+        }
+        if text.equal(arg, text.literal("--size")) ||
+            text.equal(arg, text.literal("--width")) || text.equal(arg, text.literal("--height")) ||
+            text.equal(arg, text.literal("--writing-mode")) || text.equal(arg, text.literal("--justify")) ||
+            text.equal(arg, text.literal("--lang")) ||
+            text.equal(arg, text.literal("--output")) {
+            if i == args.count() {
+                return usage()
+            }
+            guard case .ok(let value) = text.validate(args[i].span()) else {
+                return usage()
+            }
+            i += 1
+            if text.equal(arg, text.literal("--justify")) {
+                guard let choice = ottotext.parse_justification(value) else { return usage() }
+                justify = choice
+            } else if text.equal(arg, text.literal("--writing-mode")) {
+                guard let parsed = ottotext.parse_writing_mode(value) else { return usage() }
+                mode = parsed
+            } else if text.equal(arg, text.literal("--output")) {
+                output = value
+            } else if text.equal(arg, text.literal("--lang")) {
+                language = ottotext.language_tag(value)
+                language_name = value
+            } else {
+                guard case .ok(let number) = text.parse_integer<Int>(value) else {
+                    return usage()
+                }
+                if number <= 0 || number > ottotext.max_surface_pixels {
+                    return usage()
+                }
+                if text.equal(arg, text.literal("--width")) {
+                    width = number
+                } else if text.equal(arg, text.literal("--height")) {
+                    height = number
+                } else {
+                    size = number
+                }
+            }
+        } else {
+            guard case .ok(let bytes) = io.read_file(
+                arg,
+                max_bytes: ottotext.max_font_bytes,
+                allocator: allocator
+            ) else {
+                io.eprint_line("Could not read font")
+                return 1
+            }
+            switch ottotext.load_face(consume bytes, index: core.max(0, face_index)) {
+                case .err(let e):
+                    io.eprint_line(e)
+                    return 1
+                case .ok(let face):
+                    guard case .ok(let selected) = typography.select(face) else { io.eprint_line("Invalid font instance"); return 2 }
+                    fonts.append(selected)
+                    face_index = -1
+            }
+        }
+    }
+    if captions {
+        if spacing.patches.count() > 0 || spacing.images.count() > 0 { return usage() }
+        if let _ = spacing.path { return usage() }
+        if typography.pending_face() || face_index >= 0 || (fonts.count() == 0 && !installed) || text.byte_count(output) == 0 || ruby ||
+            words.progress >= 0.0 { return usage() }
+        // Captions keep the words that the file underlines, and only change how the line looks.
+        set_style(&style, spacing, language)
+        if width == 0 { width = 1920 }
+        if height == 0 { height = 1080 }
+        let settings = CaptionLook(options: look, words: words, style: style, alignment: alignment, direction: dir, mode: mode,
+            shaping: shaping, justify: justify, features: typography.take_features(), size: size, width: width, height: height,
+            margin: if look.margin < 0 { height / 20 } else { look.margin }, rate: rate)
+        return run_subtitles(input, settings, spacing, language_name, installed, &fonts, output)
+    }
+    let anchor = look.anchor
+    let margin = look.margin
+    let ink = look.ink
+    let transform = look.transform
+    if !words.valid() || typography.pending_face() || face_index >= 0 || (fonts.count() == 0 && !installed) || (render && text.byte_count(output) == 0) {
+        return usage()
+    }
+    if installed && !add_system_fonts(input, language_name, &fonts) { return 1 }
+    guard let marked = ottotext.marked_text(input, ruby) else {
+        io.eprint_line("Ruby markup needs one reading, or one for each character")
+        return 1
+    }
+    let source = marked.source.view()
+    if !text_styles(style, spacing, source, size, language, &styles) { return 2 }
+    if anchor != .origin {
+        if width <= 2 * margin || height <= 2 * margin || width > ottotext.max_surface_pixels / height { return usage() }
+    } else if margin != 0 { return usage() }
+    if render && ends_with(output, ".pdf") {
+        var soft = look.effects.blur > 0
+        if let sh = look.effects.shadow, sh.blur > 0 { soft = true }
+        if let _ = look.effects.glow { soft = true }
+        if soft { io.eprint_line("PDF cannot blur. Use --shadow DX,DY,0 without --blur or --glow, or write SVG or PNG."); return 1 }
+    }
+    let effects = look.finished()
+    let extent = if mode == .horizontal_tb { width } else { height }
+    let limit = if extent == 0 { 800 } else { extent }
+    switch ottotext.layout_paragraph(
+        source,
+        fonts: fonts.span(),
+        styles: styles.span(),
+        inline_extent: if let curve = spacing.path { curve.length } else { f64(limit - 2 * margin) }, writing_mode: mode,
+        size: f64(size), alignment: alignment,
+        direction: dir, shaping: shaping, features: typography.take_features(), justification: justify,
+        line_spacing: spacing.lines, max_lines: spacing.max_lines, overflow: spacing.overflow,
+        hyphenation: spacing.hyphenation, punctuation: spacing.punctuation, autospace: spacing.autospace, line_breaks: spacing.line_breaks,
+        ruby: .some(marked.ruby), tab_width: spacing.tab_width, tab_stops: spacing.tab_stops, indent: spacing.indent, paragraph_spacing: spacing.paragraphs
+    ) {
+        case .err(let e):
+            io.eprint_line(e)
+            return 1
+        case .ok(let layout):
+            if shaping == .gpu {
+                var dispatched = 0
+                for run in layout.runs.span() {
+                    if run.shape.backend != .cpu { dispatched += 1 }
+                }
+                io.eprint_line("GPU shaping used for \(dispatched) of \(layout.runs.count()) visual runs")
+            }
+            guard case .ok(var renderer) = ottotext.renderer(hinting: look.hinting) else {
+                return 1
+            }
+            switch renderer.display(layout, transform: transform, highlights: words.highlights(source), ink: ink, split: look.split(), path: spacing.path) {
+                case .err(let e):
+                    io.eprint_line(e)
+                    return 1
+                case .ok(let raw):
+                    if !render {
+                        json_layout(layout, raw)
+                        return 0
+                    }
+                    return write_drawing(layout, raw, source, look, words, spacing.path, effects, width, height, limit, output)
+            }
+    }
+}

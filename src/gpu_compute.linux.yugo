@@ -1,0 +1,25 @@
+import core
+import text
+
+// Yugo runs kernels only through Metal, and a Linux program cannot link when it imports `gpu`.
+// Every run therefore goes to the CPU shaper.
+struct GpuShapePlan {
+    func accepts(_ bytes: ReadSpan<u8>) -> Bool { return false }
+
+    func shape(
+        _ face: borrowing FontFace,
+        _ source: ReadSpan<u8>,
+        _ ranges: ReadSpan<text.ByteRange>,
+        _ count: Int,
+        _ alloc: borrowing Allocator
+    ) -> Result<core.Array<ShapedRun>?, ShapeError> {
+        return .ok(.none)
+    }
+}
+
+func gpu_backend() -> ShapingBackend { return .cpu }
+
+func prepare_gpu(_ plan: borrowing ShapePlan, _ alloc: borrowing Allocator)
+    -> Shared<GpuShapePlan>? {
+    return .none
+}

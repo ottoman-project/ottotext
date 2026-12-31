@@ -1,0 +1,178 @@
+import core
+import ottotext
+import text
+
+struct FeatureUse {
+    let script: Int
+    // The tag "dflt" stands for all languages without their own list.
+    let language: Int
+    let tag: Int
+    let lookups: core.Array<Int>
+    let required: Bool = false
+}
+struct LookupTable {
+    let kind: Int
+    let flags: Int = 0
+    // A set of marks in GDEF that the lookup sees, or -1.
+    let marks: Int = -1
+    let subtables: core.Array<core.Array<u8>>
+}
+func too_large_rules() -> Problem { return problem(.limit, "The font has too many layout rules") }
+func layout_table(_ list: ReadSpan<FeatureUse>, _ lookups: ReadSpan<LookupTable>, _ extension_kind: Int) -> Result<core.Array<u8>, Problem> {
+    var uses = core.buffer<FeatureUse>(capacity: list.count)
+    for u in list { if u.lookups.count() > 0 { uses.append(u) } }
+    var by_tag = { [] (a: borrowing FeatureUse, b: borrowing FeatureUse) -> Bool in
+        if a.tag != b.tag { return a.tag < b.tag }
+        if a.script != b.script { return a.script < b.script }
+        return a.language < b.language
+    }
+    core.sort(uses.mutable_span(), &by_tag)
+    var features = core.buffer<(Int, core.Array<Int>)>(capacity: 16)
+    var entries = core.buffer<(FeatureUse, Int)>(capacity: uses.count())
+    for u in uses.span() {
+        var at = features.count() - 1
+        while at >= 0 && features[at].0 == u.tag && features[at].1 != u.lookups { at -= 1 }
+        if at < 0 || features[at].0 != u.tag { at = features.count(); features.append((u.tag, u.lookups)) }
+        entries.append((u, at))
+    }
+    var by_script = { [] (a: borrowing (FeatureUse, Int), b: borrowing (FeatureUse, Int)) -> Bool in
+        if a.0.script != b.0.script { return a.0.script < b.0.script }
+        // The default comes first, since the script table lists it apart.
+        let x = a.0.language == ottotext.font_tag("dflt")
+        let y = b.0.language == ottotext.font_tag("dflt")
+        if x != y { return x }
+        if a.0.language != b.0.language { return a.0.language < b.0.language }
+        return a.1 < b.1
+    }
+    core.sort(entries.mutable_span(), &by_script)
+
+    var scripts = core.buffer<(Int, core.Array<u8>)>(capacity: 8)
+    var at = 0
+    while at < entries.count() {
+        let script = entries[at].0.script
+        var systems = core.buffer<(Int, core.Array<u8>)>(capacity: 4)
+        while at < entries.count() && entries[at].0.script == script {
+            let language = entries[at].0.language
+            var required = 0xFFFF
+            var numbers = core.buffer<Int>(capacity: 16)
+            while at < entries.count() && entries[at].0.script == script && entries[at].0.language == language {
+                if entries[at].0.required { required = entries[at].1 } else { numbers.append(entries[at].1) }
+                at += 1
+            }
+            var w = writer()?
+            for v in [0, required, numbers.count()] { w.half(v) }
+            for n in numbers.span() { w.half(n) }
+            systems.append((language, finished(&w)?))
+        }
+        let has_default = systems[0].0 == ottotext.font_tag("dflt")
+        let others = systems.count() - (if has_default { 1 } else { 0 })
+        var w = writer()?
+        var place = 4 + 6 * others
+        w.half(if has_default { place } else { 0 })
+        w.half(others)
+        for i in 0..<systems.count() {
+            if i > 0 || !has_default { w.word(systems[i].0); w.half(place) }
+            place += systems[i].1.count()
+        }
+        if place > 65535 { return .err(too_large_rules()) }
+        for s in systems.span() { w.bytes(s.1.span()) }
+        scripts.append((script, finished(&w)?))
+    }
+
+    var w = writer()?
+    w.word(0x10000)
+    var script_bytes = 2 + 6 * scripts.count()
+    for s in scripts.span() { script_bytes += s.1.count() }
+    var feature_bytes = 2 + 6 * features.count()
+    for f in features.span() { feature_bytes += 4 + 2 * f.1.count() }
+    if 10 + script_bytes + feature_bytes > 65535 { return .err(too_large_rules()) }
+    w.half(10)
+    w.half(10 + script_bytes)
+    w.half(10 + script_bytes + feature_bytes)
+    w.half(scripts.count())
+    var place = 2 + 6 * scripts.count()
+    for s in scripts.span() { w.word(s.0); w.half(place); place += s.1.count() }
+    for s in scripts.span() { w.bytes(s.1.span()) }
+    w.half(features.count())
+    place = 2 + 6 * features.count()
+    for f in features.span() { w.word(f.0); w.half(place); place += 4 + 2 * f.1.count() }
+    for f in features.span() { w.half(0); w.half(f.1.count()); for i in f.1.span() { w.half(i) } }
+
+    // Extension tables hold 32-bit offsets, so large fonts fit.
+    let start = w.count()
+    w.half(lookups.count)
+    place = 2 + 2 * lookups.count
+    for l in lookups {
+        if place > 65535 || 8 + 10 * l.subtables.count() > 65535 { return .err(too_large_rules()) }
+        w.half(place)
+        place += 6 + 10 * l.subtables.count() + (if l.marks >= 0 { 2 } else { 0 })
+    }
+    var target = start + place
+    for l in lookups {
+        let more = if l.marks >= 0 { 2 } else { 0 }
+        w.half(extension_kind)
+        w.half(l.flags | (if l.marks >= 0 { 16 } else { 0 }))
+        w.half(l.subtables.count())
+        for i in 0..<l.subtables.count() { w.half(6 + more + 2 * l.subtables.count() + 8 * i) }
+        if l.marks >= 0 { w.half(l.marks) }
+        for table in l.subtables.span() {
+            let here = w.count()
+            w.half(1)
+            w.half(l.kind)
+            w.word(target - here)
+            target += (table.count() + 1) & ~1
+        }
+    }
+    for l in lookups { for table in l.subtables.span() { w.bytes(table.span()); if table.count() & 1 != 0 { w.byte(0) } } }
+    return finished(&w)
+}
+func put_coverage(_ w: inout ottotext.TableWriter, _ glyphs: ReadSpan<Int>) {
+    var ranges = 0
+    for i in 0..<glyphs.count { if i == 0 || glyphs[i] != glyphs[i - 1] + 1 { ranges += 1 } }
+    if ranges * 3 >= glyphs.count {
+        w.half(1)
+        w.half(glyphs.count)
+        for g in glyphs { w.half(g) }
+        return
+    }
+    w.half(2)
+    w.half(ranges)
+    var at = 0
+    while at < glyphs.count {
+        var end = at + 1
+        while end < glyphs.count && glyphs[end] == glyphs[end - 1] + 1 { end += 1 }
+        w.half(glyphs[at])
+        w.half(glyphs[end - 1])
+        w.half(at)
+        at = end
+    }
+}
+// Tables that give each glyph a block of data, in as many parts as 16-bit offsets need.
+func block_tables(_ list: ReadSpan<(Int, core.Array<u8>)>) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: 1)
+    var at = 0
+    while at < list.count {
+        var end = at
+        var bytes = 0
+        var glyphs = core.buffer<Int>(capacity: 64)
+        while end < list.count && 16 + 4 * (glyphs.count() + 1) + bytes <= 65535 {
+            glyphs.append(list[end].0)
+            bytes += list[end].1.count()
+            end += 1
+        }
+        var coverage = writer()?
+        put_coverage(&coverage, glyphs.span())
+        let covered = finished(&coverage)?
+        var w = writer()?
+        w.half(1)
+        w.half(6 + 2 * glyphs.count())
+        w.half(glyphs.count())
+        var place = 6 + 2 * glyphs.count() + covered.count()
+        for b in list[at..<end] { w.half(place); place += b.1.count() }
+        w.bytes(covered.span())
+        for b in list[at..<end] { w.bytes(b.1.span()) }
+        out.append(finished(&w)?)
+        at = end
+    }
+    return .ok(core.freeze(consume out))
+}

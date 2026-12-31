@@ -1,0 +1,1048 @@
+import core
+import ottotext
+import text
+
+struct GlyphRule {
+    let lookup: Int
+    let from: core.Array<Int>
+    let to: core.Array<Int>
+    let token: Int
+    // For a lookup that rules in context use: the rule before this one with the same first glyph.
+    var before: Int = -1
+}
+// Rules of these kinds never share a lookup. Plain ones replace a glyph by one or more, or several by one.
+enum RuleKind: core.Equatable {
+    case plain
+    case alternate
+    case context
+    case reverse
+    case single
+    case pair
+    case joins
+    case to_letter
+    case to_ligature
+    case to_mark
+    case move_context
+}
+struct RuleLookup {
+    let kind: RuleKind
+    let flags: Int
+    let marks: Int
+    var several: Bool = false
+    var ligature: Bool = false
+}
+struct NamedLookup {
+    let name: text.String
+    var index: Int = -1
+}
+struct NamedClass {
+    let name: text.String
+    var glyphs: core.Array<Int>
+}
+struct FeatureKey {
+    let script: Int
+    let language: Int
+    let tag: Int
+    var lookups: core.Array<Int>
+}
+struct CompiledFeatures {
+    let substitutions: core.Array<u8>?
+    let positions: FilePositions
+    let classes: core.Array<Int>
+    let explicit_classes: Bool
+    let attachments: core.Array<core.Array<Int>>
+    let mark_sets: core.Array<core.Array<Int>>
+    let left_out: Int
+    let left_out_line: Int
+    let context: Int
+}
+const max_glyph_rules: Int = 1 << 20
+const mark_class: Int = 3
+
+struct FeatureCompiler {
+    let source: FeatureSource
+    let numbers: core.HashMap<text.String, Int>
+    let glyph_count: Int
+    var at: Int = 0
+    var classes: core.Buffer<NamedClass>
+    var lookups: core.Buffer<RuleLookup>
+    var rules: core.Buffer<GlyphRule>
+    var contexts: core.Buffer<ContextRule>
+    var helpers: core.Buffer<(Int, Int)>
+    var helper_rules: core.HashMap<Int, Int>
+    var names: core.Buffer<NamedLookup>
+    var systems: core.Buffer<(Int, Int)>
+    var keys: core.Buffer<FeatureKey>
+    var required: core.Buffer<(Int, Int, Int)>
+    var attachments: core.Buffer<core.Array<Int>>
+    var mark_sets: core.Buffer<core.Array<Int>>
+    var pair_values: core.Buffer<(Move, Move)>
+    var glyph_pairs: core.Buffer<GlyphPair>
+    var class_pairs: core.Buffer<ClassPair>
+    var file_joins: core.Buffer<FileJoin>
+    var carriers: core.Buffer<Carrier>
+    var mark_names: core.Buffer<text.String>
+    var file_marks: core.Buffer<FileMark>
+    var marked: core.HashMap<Int, Int>
+    var spot_names: core.Buffer<NamedSpot>
+    var value_names: core.Buffer<NamedMove>
+    // Features with the comment "# Automatic Code", and how many lookups came before it.
+    var automatic: core.Buffer<(Int, Int)>
+    var next_comment: Int = 0
+    var glyph_classes: core.Buffer<Int>
+    var explicit_classes: Bool = false
+    var idle_actions: Bool = false
+    var left_out: Int = 0
+    var left_out_line: Int = 0
+    var feature: Int = 0
+    var script: Int = 0
+    var active: core.Array<(Int, Int)>
+    var current: Int = -1
+    var block: Int = -1
+    var section: Int = 0
+    var vertical: Bool = false
+    var flags: Int = 0
+    var marks: Int = -1
+
+    func kind() -> TokenKind { return self.source.tokens[self.at].kind }
+    func word_at(_ i: Int) -> text.String {
+        let t = self.source.tokens[i]
+        guard case .ok(let v) = text.slice(self.source.files[t.file].source.view(), range: text.ByteRange(start: t.first, end: t.end)) else { return named("") }
+        return own(v)
+    }
+    func word() -> text.String { return self.word_at(self.at) }
+    func matches(_ i: Int, _ value: StaticString) -> Bool {
+        let t = self.source.tokens[i]
+        let b = text.bytes(self.source.files[t.file].source.view())
+        return core.bytes_equal(b[t.first..<t.end], core.string_bytes(value))
+    }
+    func is_symbol(_ value: StaticString) -> Bool { return self.kind() == .symbol && self.matches(self.at, value) }
+    func is_word(_ value: StaticString) -> Bool {
+        let t = self.source.tokens[self.at]
+        if t.kind != .name || t.end - t.first != core.string_bytes(value).count { return false }
+        // A name after a backslash is never a keyword.
+        if t.first > 0 && text.bytes(self.source.files[t.file].source.view())[t.first - 1] == b'\\' { return false }
+        return self.matches(self.at, value)
+    }
+    func fault(_ detail: StaticString, _ token: Int, _ item: text.String? = nil) -> Problem {
+        let t = self.source.tokens[token]
+        return Problem(kind: .malformed, detail: detail, file: .some(self.source.files[t.file].name), line: t.line, item: item)
+    }
+    func fault_here(_ detail: StaticString) -> Problem { return self.fault(detail, self.at, if self.kind() == .end { .none } else { .some(self.word()) }) }
+    mutating func step() { if self.at + 1 < self.source.tokens.count() { self.at += 1 } }
+    mutating func expect(_ symbol: StaticString, _ detail: StaticString) -> Result<(), Problem> {
+        if !self.is_symbol(symbol) { return .err(self.fault_here(detail)) }
+        self.step()
+        return .ok(())
+    }
+    mutating func end_statement() -> Result<(), Problem> { return self.expect(";", "A semicolon was expected here") }
+    mutating func name(_ detail: StaticString) -> Result<text.String, Problem> {
+        if self.kind() != .name { return .err(self.fault_here(detail)) }
+        let out = self.word()
+        self.step()
+        return .ok(out)
+    }
+    mutating func tag() -> Result<Int, Problem> {
+        let from = self.at
+        let b = self.name("A tag was expected here")?
+        let bytes = text.bytes(b.view())
+        if bytes.count > 4 { return .err(self.fault("A tag has at most 4 characters", from, .some(b))) }
+        var out = 0
+        for i in 0..<4 { out = (out << 8) | (if i < bytes.count { Int(bytes[i]) } else { 32 }) }
+        return .ok(out)
+    }
+    mutating func skip() -> Result<(), Problem> {
+        let from = self.at
+        var depth = 0
+        while true {
+            if self.kind() == .end { return .err(self.fault("This statement does not end", from)) }
+            if self.is_symbol("{") { depth += 1 }
+            if self.is_symbol("}") { depth -= 1; if depth < 0 { return .err(self.fault_here("A semicolon was expected here")) } }
+            let done = depth == 0 && self.is_symbol(";")
+            self.step()
+            if done { return .ok(()) }
+        }
+    }
+    mutating func leave_out() -> Result<(), Problem> {
+        if self.left_out == 0 { self.left_out_line = self.source.tokens[self.at].line }
+        self.left_out += 1
+        return self.skip()
+    }
+
+    func number_of(_ name: text.String, _ token: Int) -> Result<Int, Problem> {
+        if let n = self.numbers.get(name) { return .ok(n.pointee) }
+        return .err(self.fault("The font has no glyph with this name", token, .some(name)))
+    }
+    func class_named(_ name: text.String) -> Int {
+        var i = self.classes.count() - 1
+        while i >= 0 { if self.classes[i].name == name { return i }; i -= 1 }
+        return -1
+    }
+    func add_range(_ first: text.String, _ last: text.String, _ token: Int, _ out: inout core.Buffer<Int>) -> Result<(), Problem> {
+        let a = text.bytes(first.view())
+        let b = text.bytes(last.view())
+        let bad = "The ends of a range must differ in one letter or in up to 3 digits, and go upward"
+        if a.count != b.count { return .err(self.fault(bad, token, .some(first))) }
+        var from = 0
+        while from < a.count && a[from] == b[from] { from += 1 }
+        var end = a.count
+        while end > from && a[end - 1] == b[end - 1] { end -= 1 }
+        let size = end - from
+        var digits = size >= 1 && size <= 3
+        for i in from..<end { if !is_digit(a[i]) || !is_digit(b[i]) { digits = false } }
+        var low = 0
+        var high = 0
+        if digits { for i in from..<end { low = low * 10 + Int(a[i]) - 48; high = high * 10 + Int(b[i]) - 48 } }
+        else if size == 1 && is_letter(a[from]) && is_letter(b[from]) && (a[from] < 97) == (b[from] < 97) { low = Int(a[from]); high = Int(b[from]) }
+        if low >= high { return .err(self.fault(bad, token, .some(first))) }
+        for v in low...high {
+            var bytes = core.buffer<u8>(capacity: a.count)
+            for c in a { bytes.append(c) }
+            if digits { var rest = v; for k in 0..<size { bytes[end - 1 - k] = u8(48 + rest % 10); rest /= 10 } } else { bytes[from] = u8(v) }
+            guard case .ok(let view) = text.validate(bytes.span()) else { return .err(self.fault(bad, token)) }
+            out.append(self.number_of(own(view), token)?)
+        }
+        return .ok(())
+    }
+    mutating func class_items(_ out: inout core.Buffer<Int>) -> Result<(), Problem> {
+        while !self.is_symbol("]") {
+            let token = self.at
+            if self.kind() == .group {
+                let c = self.class_named(self.word())
+                if c < 0 { return .err(self.fault("There is no glyph class with this name", token, .some(self.word()))) }
+                for g in self.classes[c].glyphs.span() { out.append(g) }
+                self.step()
+                continue
+            }
+            if self.kind() == .cid { return .err(self.fault("Glyphs must be given by name", token)) }
+            let first = self.name("A glyph name was expected here")?
+            if self.is_symbol("-") {
+                self.step()
+                let last = self.name("A glyph name was expected here")?
+                self.add_range(first, last, token, &out)?
+                continue
+            }
+            if core.is_some(self.numbers.get(first)) { out.append(self.number_of(first, token)?); continue }
+            // Names may hold hyphens, so a range without spaces needs a look at all places to split it.
+            let b = text.bytes(first.view())
+            var found: (text.String, text.String)? = .none
+            for i in 1..<core.max(1, b.count - 1) {
+                if b[i] != b'-' { continue }
+                guard case .ok(let x) = text.slice(first.view(), range: text.ByteRange(start: 0, end: i)) else { continue }
+                guard case .ok(let y) = text.slice(first.view(), range: text.ByteRange(start: i + 1, end: b.count)) else { continue }
+                if core.is_none(self.numbers.get(own(x))) || core.is_none(self.numbers.get(own(y))) { continue }
+                if core.is_some(found) { return .err(self.fault("This range can be read in two ways. Put spaces around its hyphen", token, .some(first))) }
+                found = .some((own(x), own(y)))
+            }
+            guard let range = found else { return .err(self.fault("The font has no glyph with this name", token, .some(first))) }
+            self.add_range(range.0, range.1, token, &out)?
+        }
+        self.step()
+        return .ok(())
+    }
+    mutating func glyphs(_ single: Bool) -> Result<core.Array<Int>, Problem> {
+        let token = self.at
+        if self.kind() == .group {
+            let c = self.class_named(self.word())
+            if c < 0 { return .err(self.fault("There is no glyph class with this name", token, .some(self.word()))) }
+            self.step()
+            return .ok(self.classes[c].glyphs)
+        }
+        var out = core.buffer<Int>(capacity: 1)
+        if self.is_symbol("[") { self.step(); self.class_items(&out)?; return .ok(core.freeze(consume out)) }
+        if !single { return .err(self.fault_here("A glyph class was expected here")) }
+        if self.kind() == .cid { return .err(self.fault("Glyphs must be given by name", token)) }
+        let n = self.name("A glyph was expected here")?
+        out.append(self.number_of(n, token)?)
+        return .ok(core.freeze(consume out))
+    }
+    mutating func define_class() -> Result<(), Problem> {
+        let name = self.word()
+        self.step()
+        self.expect("=", "An equals sign was expected here")?
+        let list = self.glyphs(false)?
+        self.end_statement()?
+        self.classes.append(NamedClass(name: name, glyphs: list))
+        return .ok(())
+    }
+    mutating func attach(_ lookup: Int) {
+        for s in self.active.span() {
+            let k = self.key(s.0, s.1, self.feature)
+            var list = core.copy_to_buffer(self.keys[k].lookups)
+            if !includes(list.span(), lookup) { list.append(lookup) }
+            self.keys[k].lookups = core.freeze(consume list)
+        }
+    }
+    mutating func key(_ script: Int, _ language: Int, _ tag: Int) -> Int {
+        var i = self.keys.count() - 1
+        while i >= 0 {
+            if self.keys[i].script == script && self.keys[i].language == language && self.keys[i].tag == tag { return i }
+            i -= 1
+        }
+        self.keys.append(FeatureKey(script: script, language: language, tag: tag, lookups: empty_array<Int>()))
+        return self.keys.count() - 1
+    }
+    mutating func lookup(_ kind: RuleKind, _ several: Bool, _ ligature: Bool, _ token: Int) -> Result<Int, Problem> {
+        if self.current >= 0 {
+            let c = self.lookups[self.current]
+            if c.kind == kind && c.flags == self.flags && c.marks == self.marks && !(c.several && ligature) && !(c.ligature && several) {
+                self.lookups[self.current].several = c.several || several
+                self.lookups[self.current].ligature = c.ligature || ligature
+                return .ok(self.current)
+            }
+            if self.block >= 0 { return .err(self.fault("The rules in a named lookup must have the same type and flags", token)) }
+        }
+        self.lookups.append(RuleLookup(kind: kind, flags: self.flags, marks: self.marks, several: several, ligature: ligature))
+        self.current = self.lookups.count() - 1
+        if self.block >= 0 { self.names[self.block].index = self.current }
+        if self.feature != 0 { self.attach(self.current) }
+        return .ok(self.current)
+    }
+    mutating func add_rule(_ lookup: Int, _ from: core.Array<Int>, _ to: core.Array<Int>, _ token: Int) -> Result<(), Problem> {
+        if self.rules.count() >= max_glyph_rules { return .err(self.fault("The font has too many layout rules", token)) }
+        self.rules.append(GlyphRule(lookup: lookup, from: from, to: to, token: token))
+        return .ok(())
+    }
+    // Glyphs up to "by", "from" or the end. Marked ones are replaced, and the others are their neighbors.
+    mutating func pattern(moves: Bool = false) -> Result<Pattern, Problem> {
+        let token = self.at
+        var back = core.buffer<core.Array<Int>>(capacity: 2)
+        var input = core.buffer<core.Array<Int>>(capacity: 2)
+        var ahead = core.buffer<core.Array<Int>>(capacity: 2)
+        var actions = core.buffer<(Int, Int)>(capacity: 0)
+        var values = core.buffer<Move?>(capacity: 0)
+        var names = true
+        while !self.is_word("by") && !self.is_word("from") && !self.is_symbol(";") && !self.is_symbol(",") {
+            if self.kind() == .end { return .err(self.fault("A semicolon was expected here", token)) }
+            let here = self.at
+            if self.kind() != .name { names = false }
+            let set = self.glyphs(true)?
+            if set.count() == 0 { return .err(self.fault("This rule has an empty glyph class", here)) }
+            if !self.is_symbol("'") {
+                if moves { values.append(if self.starts_value() { .some(self.move_value()?) } else { .none }) }
+                if self.is_word("lookup") { return .err(self.fault_here("Only a glyph marked with ' can use a lookup")) }
+                if input.count() > 0 { ahead.append(set) } else { back.append(set) }
+                continue
+            }
+            self.step()
+            if ahead.count() > 0 { return .err(self.fault("The marked glyphs of a rule must stand together", here)) }
+            input.append(set)
+            if moves { values.append(if self.starts_value() { .some(self.move_value()?) } else { .none }) }
+            while self.is_word("lookup") {
+                self.step()
+                let place = self.at
+                let name = self.name("The name of a lookup was expected here")?
+                var found = -1
+                for i in 0..<self.names.count() { if self.names[i].name == name && i != self.block { found = i } }
+                if found < 0 { return .err(self.fault("There is no lookup with this name", place, .some(name))) }
+                let l = self.names[found].index
+                if l >= 0 && moves_glyphs(self.lookups[l].kind) != moves { return .err(self.fault(if moves { "This rule needs a lookup that moves glyphs" } else { "This rule needs a lookup that replaces glyphs" }, place, .some(name))) }
+                if l >= 0 { actions.append((input.count() - 1, l)) }
+                else { self.idle_actions = true }
+            }
+        }
+        if back.count() == 0 && input.count() == 0 { return .err(self.fault_here("A glyph was expected here")) }
+        if core.max(back.count(), core.max(input.count(), ahead.count())) > max_rule_glyphs { return .err(self.fault("A rule can look at no more than 64 glyphs on each side", token)) }
+        let marked = input.count() > 0
+        let first = core.freeze(consume back)
+        let second = core.freeze(consume input)
+        return .ok(Pattern(back: if marked { first } else { empty_array<core.Array<Int>>() }, input: if marked { second } else { first },
+            ahead: core.freeze(consume ahead), actions: core.freeze(consume actions), marked: marked, values: core.freeze(consume values), names: names))
+    }
+    mutating func add_context(_ lookup: Int, _ p: Pattern, _ input: core.Array<core.Array<Int>>, _ actions: core.Array<(Int, Int)>, _ token: Int) -> Result<(), Problem> {
+        if self.contexts.count() >= max_glyph_rules { return .err(self.fault("The font has too many layout rules", token)) }
+        self.contexts.append(ContextRule(lookup: lookup, back: as_sets(p.back), input: as_sets(input), ahead: as_sets(p.ahead), actions: actions, swaps: empty_array<(Int, Int)>()))
+        return .ok(())
+    }
+    func helper_rule(_ helper: Int, _ from: core.Array<Int>) -> Int {
+        var i = if let last = self.helper_rules.get(helper * 65536 + from[0]) { last.pointee } else { -1 }
+        while i >= 0 && self.rules[i].from != from { i = self.rules[i].before }
+        return i
+    }
+    // Rules in context name the lookup that does the replacing. Take the first one without a different rule for the same glyphs.
+    mutating func helper(_ owner: Int, _ kind: RuleKind, _ several: Bool, _ ligature: Bool, _ list: ReadSpan<(core.Array<Int>, core.Array<Int>)>, _ token: Int) -> Result<Int, Problem> {
+        var found = -1
+        for h in self.helpers.span() {
+            let info = self.lookups[h.1]
+            if h.0 != owner || kind == .alternate || info.kind != kind || info.several != several || info.ligature != ligature { continue }
+            var fits = true
+            for r in list { let old = self.helper_rule(h.1, r.0); if old >= 0 && self.rules[old].to != r.1 { fits = false; break } }
+            if fits { found = h.1; break }
+        }
+        if found < 0 {
+            found = self.lookups.count()
+            self.lookups.append(RuleLookup(kind: kind, flags: self.flags, marks: self.marks, several: several, ligature: ligature))
+            self.helpers.append((owner, found))
+        }
+        for r in list {
+            if self.helper_rule(found, r.0) >= 0 { continue }
+            let key = found * 65536 + r.0[0]
+            let before = if let last = self.helper_rules.get(key) { last.pointee } else { -1 }
+            self.add_rule(found, r.0, r.1, token)?
+            let n = self.rules.count() - 1
+            self.rules[n].before = before
+            _ = self.helper_rules.insert(key, n)
+        }
+        return .ok(found)
+    }
+    mutating func ignore_statement() -> Result<(), Problem> {
+        let start = self.at
+        self.step()
+        let moves = self.is_word("pos") || self.is_word("position")
+        if !moves && !self.is_word("sub") && !self.is_word("substitute") { return .err(self.fault("What to ignore must follow: \"sub\" or \"pos\"", start)) }
+        self.step()
+        while true {
+            let token = self.at
+            let p = self.pattern()?
+            if !p.marked { return .err(self.fault("Mark the glyphs to ignore with '", token)) }
+            if p.actions.count() > 0 { return .err(self.fault("A rule to ignore cannot use lookups", token)) }
+            let l = self.lookup(if moves { .move_context } else { .context }, false, false, token)?
+            self.add_context(l, p, p.input, empty_array<(Int, Int)>(), token)?
+            if !self.is_symbol(",") { break }
+            self.step()
+        }
+        return self.end_statement()
+    }
+    // Replace single glyphs from the end of the text to its start, so that each rule sees what became of the glyphs after it.
+    mutating func reverse_statement() -> Result<(), Problem> {
+        let token = self.at
+        self.step()
+        let p = self.pattern()?
+        if p.actions.count() > 0 { return .err(self.fault("A rule from the end cannot use lookups", token)) }
+        if p.input.count() != 1 || !self.is_word("by") { return .err(self.fault("A rule from the end replaces one glyph by another", token)) }
+        self.step()
+        if self.is_word("NULL") { return .err(self.fault("A rule from the end replaces one glyph by another", token)) }
+        let to = self.glyphs(true)?
+        self.end_statement()?
+        let pairs = self.paired(p.input[0], to, token)?
+        let l = self.lookup(.reverse, false, false, token)?
+        self.contexts.append(ContextRule(lookup: l, back: as_sets(p.back), input: as_sets(p.input), ahead: as_sets(p.ahead), actions: empty_array<(Int, Int)>(), swaps: pairs))
+        return .ok(())
+    }
+    // Each glyph with its replacement, in glyph order. The last replacement of a repeated glyph counts.
+    func paired(_ from: core.Array<Int>, _ to: core.Array<Int>, _ token: Int) -> Result<core.Array<(Int, Int)>, Problem> {
+        if to.count() == 0 { return .err(self.fault("This rule has an empty glyph class", token)) }
+        if to.count() != 1 && to.count() != from.count() { return .err(self.fault("The classes in this rule differ in size", token)) }
+        var last = core.hash_map<Int, Int>(capacity: from.count() + 4)
+        for i in 0..<from.count() { _ = last.insert(from[i], if to.count() == 1 { to[0] } else { to[i] }) }
+        var out = core.buffer<(Int, Int)>(capacity: from.count())
+        for g in glyph_set(from.span()).span() { if let t = last.get(g) { out.append((g, t.pointee)) } }
+        return .ok(core.freeze(consume out))
+    }
+    mutating func substitute() -> Result<(), Problem> {
+        let token = self.at
+        self.step()
+        self.idle_actions = false
+        let p = self.pattern()?
+        let from = p.input
+        if self.is_symbol(",") { return .err(self.fault_here("A semicolon was expected here")) }
+        if self.is_symbol(";") {
+            if p.actions.count() == 0 && !self.idle_actions { return .err(self.fault("A substitution needs \"by\" or \"from\"", token)) }
+            self.step()
+            let l = self.lookup(.context, false, false, token)?
+            return self.add_context(l, p, from, p.actions, token)
+        }
+        if p.actions.count() > 0 || self.idle_actions { return .err(self.fault("A rule can name lookups or a replacement, not both", token)) }
+        if self.is_word("from") {
+            self.step()
+            let to = self.glyphs(false)?
+            self.end_statement()?
+            if from.count() != 1 || from[0].count() != 1 { return .err(self.fault("A choice of glyphs is for a single glyph", token)) }
+            if p.back.count() == 0 && p.ahead.count() == 0 {
+                let l = self.lookup(.alternate, false, false, token)?
+                return self.add_rule(l, from[0], to, token)
+            }
+            let l = self.lookup(.context, false, false, token)?
+            let h = self.helper(l, .alternate, false, false, one((from[0], to)).span(), token)?
+            return self.add_context(l, p, from, one((0, h)), token)
+        }
+        self.step()
+        var to = core.buffer<core.Array<Int>>(capacity: 2)
+        var nothing = false
+        while !self.is_symbol(";") {
+            if self.is_word("NULL") { nothing = true; self.step(); continue }
+            to.append(self.glyphs(true)?)
+        }
+        self.step()
+        if (nothing && to.count() > 0) || (!nothing && to.count() == 0) { return .err(self.fault("This rule needs glyphs after \"by\"", token)) }
+        for t in to.span() { if t.count() == 0 { return .err(self.fault("This rule has an empty glyph class", token)) } }
+        var list = core.buffer<(core.Array<Int>, core.Array<Int>)>(capacity: from[0].count())
+        let ligature = from.count() > 1
+        if ligature {
+            if to.count() != 1 || to[0].count() != 1 { return .err(self.fault("Several glyphs can only become a single one", token)) }
+            var total = 1
+            for f in from.span() { total *= f.count(); if total > max_glyph_rules { return .err(self.fault("The font has too many layout rules", token)) } }
+            for n in 0..<total {
+                var rest = n
+                var parts = core.buffer<Int>(capacity: from.count())
+                for f in from.span() { parts.append(f[rest % f.count()]); rest /= f.count() }
+                list.append((core.freeze(consume parts), to[0]))
+            }
+        } else {
+            let count = from[0].count()
+            for t in to.span() { if t.count() != 1 && t.count() != count { return .err(self.fault("The classes in this rule differ in size", token)) } }
+            for i in 0..<count {
+                var made = core.buffer<Int>(capacity: to.count())
+                for t in to.span() { made.append(if t.count() == 1 { t[0] } else { t[i] }) }
+                list.append((one(from[0][i]), core.freeze(consume made)))
+            }
+        }
+        let several = !ligature && to.count() != 1
+        if !p.marked {
+            let l = self.lookup(.plain, several, ligature, token)?
+            for r in list.span() { self.add_rule(l, r.0, r.1, token)? }
+            return .ok(())
+        }
+        let l = self.lookup(.context, false, false, token)?
+        if several {
+            // One rule for each glyph, as in feaLib. The first of repeated glyphs counts.
+            var seen = core.hash_map<Int, Int>(capacity: list.count() + 4)
+            for r in list.span() {
+                if core.is_some(seen.get(r.0[0])) { continue }
+                _ = seen.insert(r.0[0], 1)
+                let h = self.helper(l, .plain, true, false, one(r).span(), token)?
+                self.add_context(l, p, one(r.0), one((0, h)), token)?
+            }
+            return .ok(())
+        }
+        if !ligature {
+            let pairs = self.paired(from[0], to[0], token)?
+            list = core.buffer<(core.Array<Int>, core.Array<Int>)>(capacity: pairs.count())
+            for x in pairs.span() { list.append((one(x.0), one(x.1))) }
+        }
+        let h = self.helper(l, .plain, false, ligature, list.span(), token)?
+        return self.add_context(l, p, from, one((0, h)), token)
+    }
+    mutating func set_language(_ language: Int, _ with_default: Bool) {
+        self.current = -1
+        let usual = ottotext.font_tag("dflt")
+        let base = self.keys[self.key(self.script, usual, self.feature)].lookups
+        let k = self.key(self.script, language, self.feature)
+        if language == usual {} else if with_default && base.count() > 0 { self.keys[k].lookups = base } else {
+            var kept = core.buffer<Int>(capacity: 4)
+            for l in self.keys[k].lookups.span() { if !includes(base.span(), l) { kept.append(l) } }
+            self.keys[k].lookups = core.freeze(consume kept)
+        }
+        self.active = one((self.script, language))
+    }
+    mutating func flag_statement() -> Result<(), Problem> {
+        self.step()
+        self.flags = 0
+        self.marks = -1
+        if self.kind() == .number {
+            guard let n = core.parse_float64(text.bytes(self.word().view())) else { return .err(self.fault_here("A number was expected here")) }
+            self.flags = Int(core.min(255.0, core.max(0.0, n))) & 0xEF
+            self.step()
+            return self.end_statement()
+        }
+        var any = false
+        while !self.is_symbol(";") {
+            let token = self.at
+            any = true
+            if self.is_word("RightToLeft") { self.flags |= 1 } else if self.is_word("IgnoreBaseGlyphs") { self.flags |= 2 }
+            else if self.is_word("IgnoreLigatures") { self.flags |= 4 } else if self.is_word("IgnoreMarks") { self.flags |= 8 }
+            else if self.is_word("MarkAttachmentType") {
+                self.step()
+                let set = glyph_set(self.glyphs(false)?.span())
+                var found = -1
+                for i in 0..<self.attachments.count() { if self.attachments[i] == set { found = i } }
+                if found < 0 {
+                    for a in self.attachments.span() { for g in set.span() { if includes(a.span(), g) { return .err(self.fault("A mark cannot be in two attachment types", token)) } } }
+                    self.attachments.append(set)
+                    found = self.attachments.count() - 1
+                    if found > 254 { return .err(self.fault("The font has too many layout rules", token)) }
+                }
+                self.flags |= (found + 1) << 8
+                continue
+            } else if self.is_word("UseMarkFilteringSet") {
+                self.step()
+                let set = glyph_set(self.glyphs(false)?.span())
+                self.marks = -1
+                for i in 0..<self.mark_sets.count() { if self.mark_sets[i] == set { self.marks = i } }
+                if self.marks < 0 { self.mark_sets.append(set); self.marks = self.mark_sets.count() - 1 }
+                continue
+            } else { return .err(self.fault_here("This lookup flag is not known")) }
+            self.step()
+        }
+        if !any { return .err(self.fault_here("A lookup flag was expected here")) }
+        return self.end_statement()
+    }
+    mutating func lookup_statement() -> Result<(), Problem> {
+        self.step()
+        let token = self.at
+        let name = self.name("The name of a lookup was expected here")?
+        var found = -1
+        for i in 0..<self.names.count() { if self.names[i].name == name { found = i } }
+        if self.is_symbol(";") {
+            self.step()
+            if self.feature == 0 { return .err(self.fault("A lookup can only be used inside a feature", token)) }
+            if found < 0 { return .err(self.fault("There is no lookup with this name", token, .some(name))) }
+            self.current = -1
+            if self.names[found].index >= 0 { self.attach(self.names[found].index) }
+            return .ok(())
+        }
+        if found >= 0 { return .err(self.fault("Another lookup has this name", token, .some(name))) }
+        if self.block >= 0 { return .err(self.fault("A lookup cannot hold another one", token)) }
+        if self.is_word("useExtension") { self.step() }
+        self.names.append(NamedLookup(name: name))
+        self.block = self.names.count() - 1
+        self.current = -1
+        if self.feature == 0 { self.flags = 0; self.marks = -1 }
+        self.body()?
+        self.block = -1
+        self.current = -1
+        if self.feature == 0 { self.flags = 0; self.marks = -1 }
+        return self.closing(token)
+    }
+    mutating func closing(_ opening: Int) -> Result<(), Problem> {
+        if self.kind() != .name || self.word() != self.word_at(opening) { return .err(self.fault("The name after the closing brace differs from the one at the start", self.at, .some(self.word_at(opening)))) }
+        self.step()
+        return self.end_statement()
+    }
+    mutating func feature_statement() -> Result<(), Problem> {
+        let start = self.at
+        self.step()
+        let token = self.at
+        let tag = self.tag()?
+        if tag == ottotext.font_tag("aalt") { self.at = start; return self.leave_out() }
+        if self.is_word("useExtension") { self.step() }
+        self.feature = tag
+        self.vertical = tag == ottotext.font_tag("vkrn") || tag == ottotext.font_tag("vpal") || tag == ottotext.font_tag("vhal") || tag == ottotext.font_tag("valt")
+        while self.next_comment < self.source.automatic.count() && self.source.automatic[self.next_comment] <= start { self.next_comment += 1 }
+        self.script = ottotext.font_tag("DFLT")
+        self.active = if self.systems.count() == 0 { one((self.script, ottotext.font_tag("dflt"))) } else { core.freeze(copy_pairs(self.systems.span())) }
+        self.current = -1
+        self.flags = 0
+        self.marks = -1
+        self.body()?
+        self.feature = 0
+        self.vertical = false
+        self.current = -1
+        self.flags = 0
+        self.marks = -1
+        return self.closing(token)
+    }
+    mutating func body() -> Result<(), Problem> {
+        self.expect("{", "An opening brace was expected here")?
+        let known = self.classes.count()
+        let spots = self.spot_names.count()
+        let values = self.value_names.count()
+        while true {
+            self.pass_comments()
+            if self.is_symbol("}") { break }
+            if self.kind() == .end { return .err(self.fault_here("A closing brace is missing")) }
+            if self.is_symbol(";") { self.step(); continue }
+            if self.kind() == .group { self.define_class()?; continue }
+            if self.is_word("sub") || self.is_word("substitute") { self.substitute()?; continue }
+            if self.is_word("ignore") { self.ignore_statement()?; continue }
+            if self.is_word("rsub") || self.is_word("reversesub") { self.reverse_statement()?; continue }
+            if self.is_word("lookupflag") { self.flag_statement()?; continue }
+            if self.is_word("lookup") { self.lookup_statement()?; continue }
+            if self.is_word("markClass") { self.mark_statement()?; continue }
+            if self.is_word("pos") || self.is_word("position") || self.is_word("enum") || self.is_word("enumerate") { self.position_statement()?; continue }
+            if self.is_word("subtable") { self.break_statement()?; continue }
+            if self.is_word("anchorDef") { self.anchor_definition()?; continue }
+            if self.is_word("valueRecordDef") { self.value_definition()?; continue }
+            if self.is_word("script") || self.is_word("language") {
+                if self.feature == 0 || self.block >= 0 { return .err(self.fault_here("This belongs in a feature, outside of any lookup")) }
+                let is_script = self.is_word("script")
+                let token = self.at
+                self.step()
+                let tag = self.tag()?
+                if is_script {
+                    self.end_statement()?
+                    let usual = ottotext.font_tag("dflt")
+                    if self.active.count() == 1 && self.active[0].0 == tag && self.active[0].1 == usual { continue }
+                    self.script = tag
+                    self.flags = 0
+                    self.marks = -1
+                    self.set_language(usual, true)
+                    continue
+                }
+                var with_default = true
+                if self.is_word("exclude_dflt") { with_default = false; self.step() } else if self.is_word("include_dflt") { self.step() }
+                if self.is_word("required") {
+                    self.step()
+                    for r in self.required.span() { if r.0 == self.script && r.1 == tag { return .err(self.fault("This language has a required feature already", token)) } }
+                    self.required.append((self.script, tag, self.feature))
+                }
+                self.end_statement()?
+                self.set_language(tag, with_default)
+                continue
+            }
+            var known_word = false
+            for w in ["featureNames", "cvParameters", "parameters", "sizemenuname"] { if self.is_word(w) { known_word = true } }
+            if !known_word { return .err(self.fault_here("This statement is not known")) }
+            if self.block < 0 { self.current = -1 }
+            self.leave_out()?
+        }
+        self.step()
+        // Classes from inside a block end with it.
+        self.classes.truncate(count: known)
+        self.spot_names.truncate(count: spots)
+        self.value_names.truncate(count: values)
+        return .ok(())
+    }
+    // OttoFont's own kerning or marks go where the file says "# Automatic Code", the first time in each feature.
+    mutating func pass_comments() {
+        while self.next_comment < self.source.automatic.count() && self.source.automatic[self.next_comment] <= self.at {
+            self.next_comment += 1
+            if self.feature == 0 || self.block >= 0 { continue }
+            var known = false
+            for a in self.automatic.span() { if a.0 == self.feature { known = true } }
+            if known { continue }
+            self.automatic.append((self.feature, self.lookups.count()))
+            self.current = -1
+        }
+    }
+    mutating func table_statement() -> Result<(), Problem> {
+        let start = self.at
+        self.step()
+        let token = self.at
+        if !self.is_word("GDEF") { self.at = start; return self.leave_out() }
+        self.step()
+        self.expect("{", "An opening brace was expected here")?
+        while !self.is_symbol("}") {
+            if self.kind() == .end { return .err(self.fault_here("A closing brace is missing")) }
+            if self.is_symbol(";") { self.step(); continue }
+            if !self.is_word("GlyphClassDef") { self.leave_out()?; continue }
+            self.step()
+            if !self.explicit_classes { for i in 0..<self.glyph_count { self.glyph_classes[i] = 0 } }
+            self.explicit_classes = true
+            var c = 1
+            while !self.is_symbol(";") {
+                if self.is_symbol(",") { c += 1; self.step(); continue }
+                if c > 4 { return .err(self.fault_here("There are only four kinds of glyphs")) }
+                for g in self.glyphs(false)?.span() { self.glyph_classes[g] = c }
+            }
+            self.step()
+        }
+        self.step()
+        return self.closing(token)
+    }
+    mutating func run() -> Result<(), Problem> {
+        if let e = self.source.fault { return .err(e) }
+        while self.kind() != .end {
+            if self.is_symbol(";") { self.step(); continue }
+            if self.kind() == .group { self.define_class()?; continue }
+            if self.is_word("languagesystem") {
+                let token = self.at
+                self.step()
+                let script = self.tag()?
+                let language = self.tag()?
+                self.end_statement()?
+                for s in self.systems.span() { if s.0 == script && s.1 == language { return .err(self.fault("This language system is listed twice", token)) } }
+                self.systems.append((script, language))
+                continue
+            }
+            if self.is_word("feature") { self.feature_statement()?; continue }
+            if self.is_word("lookup") { self.lookup_statement()?; continue }
+            if self.is_word("markClass") { self.mark_statement()?; continue }
+            if self.is_word("anchorDef") { self.anchor_definition()?; continue }
+            if self.is_word("valueRecordDef") { self.value_definition()?; continue }
+            if self.is_word("table") { self.table_statement()?; continue }
+            if self.is_word("anon") || self.is_word("anonymous") || self.is_word("conditionset") || self.is_word("variation") { self.leave_out()?; continue }
+            return .err(self.fault_here("This statement is not known"))
+        }
+        return .ok(())
+    }
+
+    func once(_ all: ReadSpan<Int>, _ alternate: Bool) -> Result<core.Buffer<Int>, Problem> {
+        var rules = core.buffer<Int>(capacity: all.count)
+        for r in all {
+            if rules.count() > 0 {
+                let last = self.rules[rules[rules.count() - 1]]
+                if last.from == self.rules[r].from {
+                    if last.to == self.rules[r].to && !alternate { continue }
+                    return .err(self.fault("Another rule in this lookup already covers these glyphs", self.rules[r].token))
+                }
+            }
+            rules.append(r)
+        }
+        return .ok(consume rules)
+    }
+    func subtables(_ lookup: Int, _ all: ReadSpan<Int>) -> Result<LookupTable, Problem> {
+        let info = self.lookups[lookup]
+        let kind = if info.kind == .alternate { 3 } else if info.ligature { 4 } else if info.several { 2 } else { 1 }
+        let rules = self.once(all, info.kind == .alternate)?
+        var tables = core.buffer<core.Array<u8>>(capacity: 1)
+        if kind == 1 {
+            var at = 0
+            while at < rules.count() {
+                let end = core.min(rules.count(), at + 16000)
+                var w = writer()?
+                w.half(2)
+                w.half(6 + 2 * (end - at))
+                w.half(end - at)
+                var glyphs = core.buffer<Int>(capacity: end - at)
+                for i in at..<end { w.half(self.rules[rules[i]].to[0]); glyphs.append(self.rules[rules[i]].from[0]) }
+                put_coverage(&w, glyphs.span())
+                tables.append(finished(&w)?)
+                at = end
+            }
+            return .ok(LookupTable(kind: kind, flags: info.flags, marks: info.marks, subtables: core.freeze(consume tables)))
+        }
+        var blocks = core.buffer<(Int, core.Array<u8>)>(capacity: rules.count())
+        var at = 0
+        while at < rules.count() {
+            let glyph = self.rules[rules[at]].from[0]
+            var w = writer()?
+            if kind != 4 {
+                let to = self.rules[rules[at]].to
+                w.half(to.count())
+                for g in to.span() { w.half(g) }
+                at += 1
+            } else {
+                var end = at
+                while end < rules.count() && self.rules[rules[end]].from[0] == glyph { end += 1 }
+                w.half(end - at)
+                var place = 2 + 2 * (end - at)
+                for i in at..<end { if place > 65535 { return .err(too_large_rules()) }; w.half(place); place += 2 + 2 * self.rules[rules[i]].from.count() }
+                for i in at..<end {
+                    let r = self.rules[rules[i]]
+                    w.half(r.to[0])
+                    w.half(r.from.count())
+                    for k in 1..<core.max(1, r.from.count()) { w.half(r.from[k]) }
+                }
+                at = end
+            }
+            blocks.append((glyph, finished(&w)?))
+        }
+        return .ok(LookupTable(kind: kind, flags: info.flags, marks: info.marks, subtables: block_tables(blocks.span())?))
+    }
+    // GSUB, and the file's part of GPOS. Each numbers its lookups by itself.
+    func tables() -> Result<(core.Array<u8>?, FilePositions), Problem> {
+        var numbers = core.buffer<Int>(capacity: self.lookups.count())
+        var counts = (0, 0)
+        for l in self.lookups.span() { if moves_glyphs(l.kind) { numbers.append(counts.1); counts.1 += 1 } else { numbers.append(counts.0); counts.0 += 1 } }
+        // By lookup and first glyph. Longer ligatures come first.
+        var order = core.buffer<Int>(capacity: self.rules.count())
+        for i in 0..<self.rules.count() { order.append(i) }
+        let rules = core.freeze(copy_rules(self.rules.span()))
+        var earlier = { [rules] (a: borrowing Int, b: borrowing Int) -> Bool in
+            let x = rules[a]
+            let y = rules[b]
+            if x.lookup != y.lookup { return x.lookup < y.lookup }
+            if x.from[0] != y.from[0] { return x.from[0] < y.from[0] }
+            if x.from.count() != y.from.count() { return x.from.count() > y.from.count() }
+            for i in 1..<core.max(1, x.from.count()) { if x.from[i] != y.from[i] { return x.from[i] < y.from[i] } }
+            return a < b
+        }
+        core.sort(order.mutable_span(), &earlier)
+        let given = core.freeze(copy_glyph_pairs(self.glyph_pairs.span()))
+        var pair_order = core.buffer<Int>(capacity: given.count())
+        for i in 0..<given.count() { pair_order.append(i) }
+        var sooner = { [given] (a: borrowing Int, b: borrowing Int) -> Bool in
+            let x = given[a]
+            let y = given[b]
+            if x.lookup != y.lookup { return x.lookup < y.lookup }
+            if x.first != y.first { return x.first < y.first }
+            return if x.second != y.second { x.second < y.second } else { a < b }
+        }
+        core.sort(pair_order.mutable_span(), &sooner)
+        var pairs = core.buffer<GlyphPair>(capacity: given.count())
+        for i in pair_order.span() { pairs.append(given[i]) }
+
+        var swaps = core.buffer<LookupTable>(capacity: counts.0)
+        var moves = core.buffer<LookupTable>(capacity: counts.1)
+        var later = core.buffer<ContextRule>(capacity: 0)
+        // Lookups follow one another in the file, so these are in order already.
+        let contexts = self.contexts.span()
+        var next = 0
+        var at = 0
+        var pair_at = 0
+        var group_at = 0
+        var join_at = 0
+        var carrier_at = 0
+        for l in 0..<self.lookups.count() {
+            let start = at
+            while at < order.count() && self.rules[order[at]].lookup == l { at += 1 }
+            let first = next
+            while next < contexts.count && contexts[next].lookup == l { next += 1 }
+            let info = self.lookups[l]
+            let all = order.span()
+            var kind = 0
+            var made = empty_array<core.Array<u8>>()
+            switch info.kind {
+                case .plain: { swaps.append(self.subtables(l, all[start..<at])?); continue }
+                case .alternate: { swaps.append(self.subtables(l, all[start..<at])?); continue }
+                case .context: { kind = 6; made = context_tables(numbered(contexts[first..<next], numbers.span()).span())? }
+                case .reverse: { kind = 8; made = reverse_tables(contexts[first..<next])? }
+                case .single: { kind = 1; made = self.single_tables(self.once(all[start..<at], false)?.span())? }
+                case .pair: {
+                    let p = pair_at
+                    let g = group_at
+                    while pair_at < pairs.count() && pairs[pair_at].lookup == l { pair_at += 1 }
+                    while group_at < self.class_pairs.count() && self.class_pairs[group_at].lookup == l { group_at += 1 }
+                    let singles = pairs.span()
+                    let groups = self.class_pairs.span()
+                    kind = 2
+                    made = self.pair_tables_of(singles[p..<pair_at], groups[g..<group_at])?
+                }
+                case .joins: {
+                    let j = join_at
+                    while join_at < self.file_joins.count() && self.file_joins[join_at].lookup == l { join_at += 1 }
+                    let joins = self.file_joins.span()
+                    kind = 3
+                    made = self.join_tables_of(joins[j..<join_at])?
+                }
+                case .move_context: {
+                    kind = 8
+                    for r in contexts[first..<next] { later.append(ContextRule(lookup: numbers[l], back: r.back, input: r.input, ahead: r.ahead, actions: r.actions, swaps: r.swaps)) }
+                }
+                default: {
+                    let c = carrier_at
+                    while carrier_at < self.carriers.count() && self.carriers[carrier_at].lookup == l { carrier_at += 1 }
+                    let carriers = self.carriers.span()
+                    kind = if info.kind == .to_letter { 4 } else if info.kind == .to_ligature { 5 } else { 6 }
+                    made = self.mark_tables_of(carriers[c..<carrier_at], kind == 5)?
+                }
+            }
+            let table = LookupTable(kind: kind, flags: info.flags, marks: info.marks, subtables: made)
+            if moves_glyphs(info.kind) { moves.append(table) } else { swaps.append(table) }
+        }
+        var swap_uses = core.buffer<FeatureUse>(capacity: self.keys.count())
+        var move_uses = core.buffer<FeatureUse>(capacity: self.keys.count())
+        for k in self.keys.span() {
+            var needed = false
+            for r in self.required.span() { if r.0 == k.script && r.1 == k.language && r.2 == k.tag { needed = true } }
+            for turn in [false, true] {
+                var own = core.buffer<Int>(capacity: k.lookups.count())
+                for l in k.lookups.span() { if moves_glyphs(self.lookups[l].kind) == turn { own.append(numbers[l]) } }
+                if own.count() == 0 { continue }
+                let use = FeatureUse(script: k.script, language: k.language, tag: k.tag, lookups: core.freeze(consume own), required: needed)
+                if turn { move_uses.append(use) } else { swap_uses.append(use) }
+            }
+        }
+        let positions = FilePositions(lookups: core.freeze(consume moves), contexts: core.freeze(numbered(later.span(), numbers.span())), uses: core.freeze(consume move_uses), automatic: self.automatic_places(numbers.span(), counts.1))
+        if counts.0 == 0 { return .ok((.none, positions)) }
+        return .ok((.some(layout_table(swap_uses.span(), swaps.span(), 7)?), positions))
+    }
+    func automatic_places(_ numbers: ReadSpan<Int>, _ total: Int) -> core.Array<(Int, Int)> {
+        var out = core.buffer<(Int, Int)>(capacity: self.automatic.count())
+        for a in self.automatic.span() {
+            var place = total
+            var l = a.1
+            while l < numbers.count { if moves_glyphs(self.lookups[l].kind) { place = numbers[l]; break }; l += 1 }
+            out.append((a.0, place))
+        }
+        return core.freeze(consume out)
+    }
+}
+func copy_glyph_pairs(_ list: ReadSpan<GlyphPair>) -> core.Buffer<GlyphPair> {
+    var out = core.buffer<GlyphPair>(capacity: list.count)
+    for r in list { out.append(r) }
+    return consume out
+}
+func as_sets(_ list: core.Array<core.Array<Int>>) -> core.Array<core.Array<Int>> {
+    var out = core.buffer<core.Array<Int>>(capacity: list.count())
+    for s in list.span() { out.append(glyph_set(s.span())) }
+    return core.freeze(consume out)
+}
+func copy_rules(_ list: ReadSpan<GlyphRule>) -> core.Buffer<GlyphRule> {
+    var out = core.buffer<GlyphRule>(capacity: list.count)
+    for r in list { out.append(r) }
+    return consume out
+}
+func copy_pairs(_ list: ReadSpan<(Int, Int)>) -> core.Buffer<(Int, Int)> {
+    var out = core.buffer<(Int, Int)>(capacity: list.count)
+    for r in list { out.append(r) }
+    return consume out
+}
+func glyph_set(_ list: ReadSpan<Int>) -> core.Array<Int> {
+    var all = core.buffer<Int>(capacity: list.count)
+    for g in list { all.append(g) }
+    var earlier = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(all.mutable_span(), &earlier)
+    var out = core.buffer<Int>(capacity: list.count)
+    for g in all.span() { if out.count() == 0 || out[out.count() - 1] != g { out.append(g) } }
+    return core.freeze(consume out)
+}
+// Which glyphs are bases (1), ligatures (2) and marks (3). Rules can skip some of them.
+func definition_table(_ classes: ReadSpan<Int>, _ attachments: ReadSpan<core.Array<Int>>, _ sets: ReadSpan<core.Array<Int>>, _ variations: core.Array<u8>? = nil) -> Result<core.Array<u8>, Problem> {
+    var list = core.buffer<(Int, Int)>(capacity: classes.count)
+    for i in 0..<classes.count { if classes[i] != 0 { list.append((i, classes[i])) } }
+    var types = core.buffer<(Int, Int)>(capacity: 16)
+    for a in 0..<attachments.count { for g in attachments[a].span() { types.append((g, a + 1)) } }
+    var earlier = { [] (a: borrowing (Int, Int), b: borrowing (Int, Int)) -> Bool in return a.0 < b.0 }
+    core.sort(types.mutable_span(), &earlier)
+    var w = writer()?
+    let varied = core.is_some(variations)
+    let header = if varied { 18 } else if sets.count > 0 { 14 } else { 12 }
+    w.word(if varied { 0x10003 } else if sets.count > 0 { 0x10002 } else { 0x10000 })
+    for v in [header, 0, 0, 0] { w.half(v) }
+    if sets.count > 0 || varied { w.half(0) }
+    if varied { w.word(0) }
+    put_classes(&w, list.span())
+    if types.count() > 0 {
+        if w.count() > 65535 { return .err(too_large_rules()) }
+        w.set_half(10, w.count())
+        put_classes(&w, types.span())
+    }
+    if sets.count > 0 {
+        let start = w.count()
+        if start > 65535 { return .err(too_large_rules()) }
+        w.set_half(12, start)
+        w.half(1)
+        w.half(sets.count)
+        for _ in 0..<sets.count { w.word(0) }
+        for i in 0..<sets.count { w.set_word(start + 4 + 4 * i, w.count() - start); put_coverage(&w, sets[i].span()) }
+    }
+    if let v = variations { w.align(); w.set_word(14, w.count()); w.bytes(v.span()) }
+    return finished(&w)
+}
+func name_stem(_ name: text.String) -> text.String {
+    let b = text.bytes(name.view())
+    for i in 1..<core.max(1, b.count) {
+        if b[i] == b'.' { if case .ok(let v) = text.slice(name.view(), range: text.ByteRange(start: 0, end: i)) { return own(v) } }
+    }
+    return name
+}
+public struct PreparedFeatures {
+    let digest: u64
+    let names: core.Array<text.String>
+    let made: CompiledFeatures
+    let map: core.Array<Int>
+    let placed: core.Array<LookupTable>
+}
+func prepare_features(_ d: borrowing Document, _ order: ReadSpan<Int>, _ source: FeatureSource, _ before: PreparedFeatures?) -> Result<PreparedFeatures, Problem> {
+    var names = core.buffer<text.String>(capacity: order.count)
+    for id in order { names.append(if let g = d.glyph(id) { g.name } else { named("") }) }
+    let list = core.freeze(consume names)
+    if let old = before, old.digest == source.digest && old.names == list { return .ok(old) }
+    return .ok(PreparedFeatures(digest: source.digest, names: list, made: compile_features(d, order, source)?, map: empty_array<Int>(), placed: empty_array<LookupTable>()))
+}
+func compile_features(_ d: borrowing Document, _ order: ReadSpan<Int>, _ source: FeatureSource) -> Result<CompiledFeatures, Problem> {
+    var numbers = core.hash_map<text.String, Int>(capacity: order.count + 16)
+    var classes = core.buffer<Int>(capacity: order.count)
+    for i in 0..<order.count { classes.append(0); if let g = d.glyph(order[i]) { _ = numbers.insert(g.name, i) } }
+    if core.is_none(numbers.get(named(".notdef"))) { _ = numbers.insert(named(".notdef"), 0) }
+    var c = FeatureCompiler(source: source, numbers: consume numbers, glyph_count: order.count, classes: core.buffer<NamedClass>(capacity: 16), lookups: core.buffer<RuleLookup>(capacity: 16),
+        rules: core.buffer<GlyphRule>(capacity: 64), contexts: core.buffer<ContextRule>(capacity: 16), helpers: core.buffer<(Int, Int)>(capacity: 4), helper_rules: core.hash_map<Int, Int>(capacity: 16),
+        names: core.buffer<NamedLookup>(capacity: 16), systems: core.buffer<(Int, Int)>(capacity: 4), keys: core.buffer<FeatureKey>(capacity: 16),
+        required: core.buffer<(Int, Int, Int)>(capacity: 0), attachments: core.buffer<core.Array<Int>>(capacity: 0), mark_sets: core.buffer<core.Array<Int>>(capacity: 0),
+        pair_values: core.buffer<(Move, Move)>(capacity: 0), glyph_pairs: core.buffer<GlyphPair>(capacity: 0), class_pairs: core.buffer<ClassPair>(capacity: 0),
+        file_joins: core.buffer<FileJoin>(capacity: 0), carriers: core.buffer<Carrier>(capacity: 0), mark_names: core.buffer<text.String>(capacity: 0), file_marks: core.buffer<FileMark>(capacity: 0),
+        marked: core.hash_map<Int, Int>(capacity: 16), spot_names: core.buffer<NamedSpot>(capacity: 0), value_names: core.buffer<NamedMove>(capacity: 0), automatic: core.buffer<(Int, Int)>(capacity: 0),
+        glyph_classes: consume classes, active: empty_array<(Int, Int)>())
+    c.run()?
+    let (table, positions) = c.tables()?
+    var context = 0
+    if positions.lookups.count() > 0 { context = 2 }
+    if core.is_some(table) || context > 0 {
+        context = core.max(context, 1)
+        for r in c.contexts.span() { context = core.max(context, r.input.count() + r.ahead.count()) }
+        for r in c.rules.span() {
+            context = core.max(context, r.from.count())
+            if !c.explicit_classes && r.from.count() > 1 && c.glyph_classes[r.to[0]] == 0 { c.glyph_classes[r.to[0]] = 2 }
+        }
+    }
+    return .ok(CompiledFeatures(substitutions: table, positions: positions, classes: frozen_list(c.glyph_classes.span()), explicit_classes: c.explicit_classes,
+        attachments: frozen_list(c.attachments.span()), mark_sets: frozen_list(c.mark_sets.span()),
+        left_out: c.left_out, left_out_line: c.left_out_line, context: context))
+}
+func frozen_list<T: Copyable>(_ list: ReadSpan<T>) -> core.Array<T> {
+    var out = core.buffer<T>(capacity: list.count)
+    for x in list { out.append(x) }
+    return core.freeze(consume out)
+}

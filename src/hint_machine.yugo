@@ -1,0 +1,905 @@
+import core
+
+// TrueType lengths use 1/64 pixels, unit vectors use 2.14 and scales use 16.16.
+struct HintState {
+    var minimum: Int = 64
+    var cut_in: Int = 68
+    var single_cut_in: Int = 0
+    var single_width: Int = 0
+    var delta_base: Int = 9
+    var delta_shift: Int = 3
+    var auto_flip: Bool = true
+    var control: Int = 0
+}
+struct HintCode {
+    let start: Int = 0
+    let end: Int = 0
+}
+struct HintFunction {
+    let range: Int = -1
+    let start: Int = 0
+    let end: Int = 0
+}
+struct HintCall {
+    let range: Int
+    let ip: Int
+    let count: Int
+    let function: HintFunction
+}
+struct HintVector: core.Equatable {
+    var x: Int = 16384
+    var y: Int = 0
+}
+const hint_font: Int = 0
+const hint_control: Int = 1
+const hint_glyph: Int = 2
+const hint_on_curve: Int = 1
+const hint_touch_x: Int = 2
+const hint_touch_y: Int = 4
+const hint_call_depth: Int = 32
+const hint_work: Int = 1000000
+
+func hint_word(_ n: Int) -> Int {
+    if n >= -0x80000000 && n <= 0x7FFFFFFF { return n }
+    return ((n + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+}
+// Products round half away from zero.
+func hint_shift(_ product: Int, _ bits: Int) -> Int {
+    return hint_word((product + (1 << (bits - 1)) - (if product < 0 { 1 } else { 0 })) >> bits)
+}
+func hint_size(_ n: Int) -> Int { return if n < 0 { -n } else { n } }
+func hint_scale(_ n: Int, _ scale: Int) -> Int { return hint_shift(n * scale, 16) }
+func hint_ratio(_ a: Int, _ b: Int, _ c: Int, _ rounded: Bool = true) -> Int {
+    let whole = hint_size(c)
+    if whole == 0 { return 0x7FFFFFFF }
+    let n = (hint_size(a) * hint_size(b) + (if rounded { whole / 2 } else { 0 })) / whole
+    let negative = ((a < 0) != (b < 0)) != (c < 0)
+    return hint_word(if negative { -n } else { n })
+}
+func hint_unit(_ x: Int, _ y: Int, _ old: HintVector) -> HintVector {
+    if x == 0 && y == 0 { return old }
+    let length = core.sqrt(f64(x) * f64(x) + f64(y) * f64(y))
+    return HintVector(x: Int(f64(x) / length * 65536.0) / 4, y: Int(f64(y) / length * 65536.0) / 4)
+}
+
+struct HintMachine {
+    // Without this, only vertical moves count, and only until the glyph has settled.
+    let full: Bool
+    let ppem: Int
+    let scale: Int
+    // The glyph's own scale. Points of a composite glyph are already scaled.
+    var unit: Int = 65536
+    let coordinates: core.Array<Int>? = .none
+    var state: HintState = HintState()
+    var kept: HintState = HintState()
+    var code: core.Buffer<u8>
+    var ranges: [HintCode; 3] = [HintCode(); 3]
+    var functions: core.Buffer<HintFunction>
+    var opcodes: core.Buffer<HintFunction>
+    var calls: core.Buffer<HintCall>
+    var stack: core.Buffer<Int>
+    var storage: core.Buffer<Int>
+    var controls: core.Buffer<Int>
+    // Points of the twilight zone come first, then those of the glyph. Two numbers for every point.
+    var original: core.Buffer<Int>
+    var current: core.Buffer<Int>
+    var design: core.Buffer<Int>
+    var tags: core.Buffer<Int>
+    var ends: core.Buffer<Int>
+    // What the control program left behind, restored for every glyph.
+    var kept_storage: core.Buffer<Int>
+    var kept_controls: core.Buffer<Int>
+    var kept_original: core.Buffer<Int>
+    var kept_current: core.Buffer<Int>
+    let twilight: Int
+    let glyphs: Int
+    var points: Int = 0
+    var top: Int = 0
+    var args: Int = 0
+    var ip: Int = 0
+    var length: Int = 0
+    var range: Int = 0
+    var program: Int = 0
+    var work: Int = hint_work
+    var jumps: Int = 0
+    var limit: Int = 0
+    var failed: Bool = false
+    var composite: Bool = false
+    // Zero when every move counts. Otherwise 4, plus 1 and 2 once each axis was interpolated.
+    var settled: Int = 0
+    var zones: [Int; 3] = [1; 3]
+    var refs: [Int; 3] = [0; 3]
+    var loop: Int = 1
+    var projection: HintVector = HintVector()
+    var dual: HintVector = HintVector()
+    var freedom: HintVector = HintVector()
+    // How far a point moves on each axis, in 16.16, for a move of one along the projection.
+    var step: HintVector = HintVector(x: 65536)
+    var rounding: Int = 1
+    var period: Int = 64
+    var phase: Int = 0
+    var threshold: Int = 0
+
+    mutating func fail() { self.failed = true }
+    mutating func spend(_ n: Int) {
+        self.work -= n
+        if self.work < 0 { self.failed = true }
+    }
+    // Take values off the stack. Missing ones are zero.
+    mutating func take(_ n: Int) {
+        if self.top < n {
+            for i in 0..<n { self.stack[i] = 0 }
+            self.top = n
+        }
+        self.args = self.top - n
+        self.top = self.args
+    }
+    func arg(_ i: Int) -> Int { return self.stack[self.args + i] }
+    mutating func push(_ n: Int) {
+        if self.top >= self.stack.count() { self.fail(); return }
+        self.stack[self.top] = hint_word(n)
+        self.top += 1
+    }
+    mutating func looped() -> Int {
+        let n = self.loop
+        self.loop = 1
+        if self.top < n { return 0 }
+        self.top -= n
+        self.spend(n)
+        return n
+    }
+    func place(_ zone: Int, _ point: Int) -> Int {
+        let p = point & 65535
+        if self.zones[zone] == 0 { return if p < self.twilight { p } else { -1 } }
+        return if p < self.points { self.twilight + p } else { -1 }
+    }
+    func twilit() -> Bool { return self.zones[0] == 0 || self.zones[1] == 0 || self.zones[2] == 0 }
+
+    func along(_ v: HintVector, _ x: Int, _ y: Int) -> Int {
+        if v.x == 16384 { return hint_word(x) }
+        if v.y == 16384 { return hint_word(y) }
+        return hint_shift(hint_word(x) * v.x + hint_word(y) * v.y, 14)
+    }
+    func distance(_ a: Int, _ b: Int) -> Int {
+        return self.along(self.projection, self.current[a * 2] - self.current[b * 2],
+            self.current[a * 2 + 1] - self.current[b * 2 + 1])
+    }
+    func old_distance(_ a: Int, _ b: Int) -> Int {
+        return self.along(self.dual, self.original[a * 2] - self.original[b * 2],
+            self.original[a * 2 + 1] - self.original[b * 2 + 1])
+    }
+    func design_distance(_ a: Int, _ b: Int) -> Int {
+        return self.along(self.dual, self.design[a * 2] - self.design[b * 2],
+            self.design[a * 2 + 1] - self.design[b * 2 + 1])
+    }
+    mutating func aim() {
+        let dot = (self.projection.x * self.freedom.x + self.projection.y * self.freedom.y + 0x2000) >> 14
+        if dot >= 0x3FFE { self.step = HintVector(x: self.freedom.x * 4, y: self.freedom.y * 4) }
+        else if dot > -0x400 && dot < 0x400 { self.step = HintVector(x: 0, y: 0) }
+        else { self.step = HintVector(x: self.freedom.x * 65536 / dot, y: self.freedom.y * 65536 / dot) }
+    }
+    mutating func shift(_ p: Int, _ x: Int, _ y: Int, _ on_x: Bool, _ on_y: Bool, _ touch: Bool) {
+        if on_x {
+            if self.settled == 0 { self.current[p * 2] = hint_word(self.current[p * 2] + x) }
+            if touch { self.tags[p] = self.tags[p] | hint_touch_x }
+        }
+        if on_y {
+            if self.settled != 7 { self.current[p * 2 + 1] = hint_word(self.current[p * 2 + 1] + y) }
+            if touch { self.tags[p] = self.tags[p] | hint_touch_y }
+        }
+    }
+    mutating func move(_ p: Int, _ distance: Int) {
+        let n = hint_word(distance)
+        self.shift(p, hint_scale(n, self.step.x), hint_scale(n, self.step.y), self.step.x != 0, self.step.y != 0, true)
+    }
+    mutating func match_original(_ p: Int) {
+        self.current[p * 2] = self.original[p * 2]
+        self.current[p * 2 + 1] = self.original[p * 2 + 1]
+    }
+
+    func round(_ distance: Int) -> Int {
+        let n = hint_size(distance)
+        var out = 0
+        switch self.rounding {
+            case 0: out = (n & ~63) + 32
+            case 1: out = (n + 32) & ~63
+            case 2: out = (n + 16) & ~31
+            case 3: out = n & ~63
+            case 4: out = (n + 63) & ~63
+            case 5: out = n
+            case 6:
+                out = ((n + self.threshold - self.phase) & -self.period) + self.phase
+                if out < 0 { out = self.phase }
+            default:
+                out = (n + self.threshold - self.phase) / self.period * self.period + self.phase
+                if out < 0 { out = self.phase }
+        }
+        return hint_word(if distance < 0 { -out } else { out })
+    }
+    mutating func set_rounding(_ grid: Int, _ selector: Int) {
+        var period = grid
+        if (selector & 0xC0) == 0 { period = grid / 2 }
+        if (selector & 0xC0) == 0x80 { period = grid * 2 }
+        let phase = period * ((selector >> 4) & 3) / 4
+        let threshold = if (selector & 15) == 0 { period - 1 } else { ((selector & 15) - 4) * period / 8 }
+        self.period = period >> 8
+        self.phase = phase >> 8
+        self.threshold = threshold >> 8
+    }
+
+    mutating func skip() -> Int {
+        self.spend(1)
+        self.ip += self.length
+        let end = self.ranges[self.range].end
+        if self.failed || self.ip >= end { self.fail(); return -1 }
+        let op = Int(self.code[self.ip])
+        self.length = 1
+        if op == 0x40 || op == 0x41 {
+            if self.ip + 1 >= end { self.fail(); return -1 }
+            self.length = 2 + Int(self.code[self.ip + 1]) * (op - 0x3F)
+        } else if op >= 0xB0 && op < 0xB8 { self.length = op - 0xB0 + 2 }
+        else if op >= 0xB8 && op < 0xC0 { self.length = (op - 0xB8) * 2 + 3 }
+        return op
+    }
+    mutating func skip_block(_ other: Bool) {
+        var depth = 1
+        while true {
+            let op = self.skip()
+            if op < 0 { return }
+            if op == 0x58 { depth += 1 }
+            if op == 0x59 { depth -= 1 }
+            if depth == 0 || (other && depth == 1 && op == 0x1B) { return }
+        }
+    }
+    mutating func jump(_ offset: Int) {
+        if offset == 0 && self.args == 0 { self.fail(); return }
+        self.ip += offset
+        if self.ip < self.ranges[self.range].start { self.fail(); return }
+        let depth = self.calls.count()
+        if depth > 0 && self.ip > self.calls[depth - 1].function.end { self.fail(); return }
+        self.length = 0
+        if offset < 0 {
+            self.jumps += 1
+            if self.jumps > self.limit { self.fail() }
+        }
+    }
+    mutating func enter(_ function: HintFunction, _ count: Int) {
+        if function.range < 0 || self.calls.count() >= hint_call_depth { self.fail(); return }
+        guard case .ok(_) = append(&self.calls, HintCall(range: self.range, ip: self.ip + 1, count: count, function: function))
+            else { self.fail(); return }
+        self.range = function.range
+        self.ip = function.start
+        self.length = 0
+    }
+    mutating func call(_ number: Int, _ count: Int) {
+        if number < 0 || number >= self.functions.count() { self.fail(); return }
+        let function = self.functions[number]
+        if function.range < 0 { self.fail(); return }
+        if count > 0 { self.enter(function, count) }
+    }
+    mutating func leave() {
+        let depth = self.calls.count()
+        if depth == 0 { self.fail(); return }
+        let last = self.calls[depth - 1]
+        self.calls.truncate(count: depth - 1)
+        self.length = 0
+        if last.count > 1 {
+            guard case .ok(_) = append(&self.calls, HintCall(range: last.range, ip: last.ip, count: last.count - 1, function: last.function))
+                else { self.fail(); return }
+            self.ip = last.function.start
+        } else {
+            self.range = last.range
+            self.ip = last.ip
+        }
+    }
+    mutating func define(_ number: Int, _ opcode: Bool) {
+        if self.program == hint_glyph || number < 0 || number > (if opcode { 255 } else { 65535 }) { self.fail(); return }
+        let start = self.ip + 1
+        while true {
+            let op = self.skip()
+            if op < 0 { return }
+            if op == 0x89 || op == 0x2C { self.fail(); return }
+            if op == 0x2D { break }
+        }
+        let function = HintFunction(range: self.range, start: start, end: self.ip)
+        if opcode { self.opcodes[number] = function; return }
+        while self.functions.count() <= number {
+            guard case .ok(_) = append(&self.functions, HintFunction()) else { self.fail(); return }
+        }
+        self.functions[number] = function
+    }
+    mutating func push_code(_ first: Int, _ count: Int, _ wide: Bool) {
+        let size = if wide { 2 } else { 1 }
+        if first + count * size > self.ranges[self.range].end || self.top + count > self.stack.count() { self.fail(); return }
+        for i in 0..<count {
+            var n = Int(self.code[first + i * size])
+            if wide {
+                n = n * 256 + Int(self.code[first + i * 2 + 1])
+                if n >= 32768 { n -= 65536 }
+            }
+            self.stack[self.top + i] = n
+        }
+        self.top += count
+        self.ip = first + count * size
+        self.length = 0
+    }
+
+    func line(_ old: HintVector, _ across: Bool, _ before: Bool) -> HintVector? {
+        let a = self.place(1, self.arg(0))
+        let b = self.place(2, self.arg(1))
+        if a < 0 || b < 0 { return .none }
+        var x = if before { self.original[a * 2] - self.original[b * 2] } else { self.current[a * 2] - self.current[b * 2] }
+        var y = if before { self.original[a * 2 + 1] - self.original[b * 2 + 1] } else { self.current[a * 2 + 1] - self.current[b * 2 + 1] }
+        x = hint_word(x)
+        y = hint_word(y)
+        if x == 0 && y == 0 { return .some(HintVector()) }
+        return .some(if across { hint_unit(-y, x, old) } else { hint_unit(x, y, old) })
+    }
+    mutating func dual_line(_ across: Bool) {
+        guard let old = self.line(self.dual, across, true) else { return }
+        let a = self.place(1, self.arg(0))
+        let b = self.place(2, self.arg(1))
+        self.dual = old
+        // Points that met in the original outline keep the new direction along the line, not across it.
+        let met = self.original[a * 2] == self.original[b * 2] && self.original[a * 2 + 1] == self.original[b * 2 + 1]
+        if let now = self.line(self.projection, across && !met, false) { self.projection = now }
+        self.aim()
+    }
+    mutating func set_zone(_ which: Int, _ zone: Int) {
+        if zone == 0 || zone == 1 { self.zones[which] = zone }
+    }
+    func displacement(_ op: Int) -> [Int; 3]? {
+        let p = if (op & 1) != 0 { self.place(0, self.refs[1]) } else { self.place(1, self.refs[2]) }
+        if p < 0 { return .none }
+        let d = self.along(self.projection, self.current[p * 2] - self.original[p * 2], self.current[p * 2 + 1] - self.original[p * 2 + 1])
+        return .some([p, hint_scale(d, self.step.x), hint_scale(d, self.step.y)])
+    }
+    mutating func shift_points(_ op: Int) {
+        let n = self.looped()
+        if n == 0 { return }
+        guard let by = self.displacement(op) else { self.loop = n; return }
+        for i in 0..<n {
+            let p = self.place(2, self.stack[self.top + n - 1 - i])
+            if p >= 0 { self.shift(p, by[1], by[2], self.freedom.x != 0, self.freedom.y != 0, true) }
+        }
+    }
+    mutating func shift_range(_ op: Int, _ first: Int, _ end: Int, _ touch: Bool) {
+        guard let by = self.displacement(op) else { return }
+        let base = if self.zones[2] == 0 { 0 } else { self.twilight }
+        self.spend(core.max(0, end - first))
+        for i in first..<core.max(first, end) {
+            if base + i != by[0] { self.shift(base + i, by[1], by[2], self.freedom.x != 0, self.freedom.y != 0, touch) }
+        }
+    }
+    mutating func shift_contour(_ op: Int, _ contour: Int) {
+        let c = contour & 65535
+        if self.zones[2] == 0 {
+            if c == 0 { self.shift_range(op, 0, self.twilight, true) }
+        } else if c < self.ends.count() {
+            self.shift_range(op, if c == 0 { 0 } else { self.ends[c - 1] + 1 }, self.ends[c] + 1, true)
+        }
+    }
+    mutating func shift_zone(_ op: Int, _ zone: Int) {
+        if zone < 0 || zone > 1 { return }
+        let n = self.ends.count()
+        self.shift_range(op, 0, if self.zones[2] == 0 { self.twilight } else if n > 0 { self.ends[n - 1] + 1 } else { 0 }, false)
+    }
+    mutating func shift_pixels(_ amount: Int) {
+        let n = self.looped()
+        let x = hint_shift(amount * self.freedom.x, 14)
+        let y = hint_shift(amount * self.freedom.y, 14)
+        for i in 0..<n {
+            let p = self.place(2, self.stack[self.top + n - 1 - i])
+            if p < 0 { continue }
+            if self.settled == 0 { self.shift(p, x, y, self.freedom.x != 0, self.freedom.y != 0, true) }
+            else if self.twilit() || self.adjustable(p) { self.shift(p, 0, y, self.freedom.x != 0, self.freedom.y != 0, true) }
+        }
+    }
+    // Fine adjustments only count for points already placed on their row.
+    func adjustable(_ p: Int) -> Bool {
+        if self.settled == 0 { return true }
+        return self.settled != 7 && ((self.composite && self.freedom.y != 0) || (self.tags[p] & hint_touch_y) != 0)
+    }
+
+    mutating func place_absolute(_ rounded: Bool, _ point: Int, _ target: Int?) {
+        let p = self.place(0, point)
+        if p < 0 && target == nil { return }
+        self.refs[0] = point & 65535
+        self.refs[1] = point & 65535
+        if p < 0 { return }
+        var goal = 0
+        if let value = target {
+            goal = value
+            if self.zones[0] == 0 {
+                self.original[p * 2] = hint_shift(value * self.freedom.x, 14)
+                self.original[p * 2 + 1] = hint_shift(value * self.freedom.y, 14)
+                self.match_original(p)
+            }
+        }
+        let now = self.along(self.projection, self.current[p * 2], self.current[p * 2 + 1])
+        if let value = target {
+            if rounded && hint_size(value - now) > self.state.cut_in { goal = now }
+        } else { goal = now }
+        if rounded { goal = self.round(goal) }
+        self.move(p, goal - now)
+    }
+    func at_least(_ distance: Int, _ old: Int) -> Int {
+        return if old >= 0 { core.max(distance, self.state.minimum) } else { core.min(distance, -self.state.minimum) }
+    }
+    mutating func finish_relative(_ op: Int, _ point: Int) {
+        self.refs[1] = self.refs[0]
+        self.refs[2] = point & 65535
+        if (op & 16) != 0 { self.refs[0] = point & 65535 }
+    }
+    mutating func place_relative(_ op: Int, _ point: Int) {
+        let p = self.place(1, point)
+        let r = self.place(0, self.refs[0])
+        if p >= 0 && r >= 0 {
+            var old = if self.zones[0] == 0 || self.zones[1] == 0 { self.old_distance(p, r) }
+                else { hint_scale(self.design_distance(p, r), self.unit) }
+            let single = self.state.single_width
+            let cut = self.state.single_cut_in
+            if cut > 0 && old < single + cut && old > single - cut { old = if old >= 0 { single } else { -single } }
+            var goal = if (op & 4) != 0 { self.round(old) } else { old }
+            if (op & 8) != 0 { goal = self.at_least(goal, old) }
+            self.move(p, goal - self.distance(p, r))
+        }
+        self.finish_relative(op, point)
+    }
+    mutating func place_by_control(_ op: Int, _ point: Int, _ entry: Int) {
+        let p = self.place(1, point)
+        let r = self.place(0, self.refs[0])
+        if p >= 0 && r >= 0 && entry >= -1 && entry < self.controls.count() {
+            var goal = if entry < 0 { 0 } else { self.controls[entry] }
+            if hint_size(hint_word(goal - self.state.single_width)) < self.state.single_cut_in {
+                goal = if goal >= 0 { self.state.single_width } else { -self.state.single_width }
+            }
+            if self.zones[1] == 0 {
+                self.original[p * 2] = hint_word(self.original[r * 2] + hint_shift(goal * self.freedom.x, 14))
+                self.original[p * 2 + 1] = hint_word(self.original[r * 2 + 1] + hint_shift(goal * self.freedom.y, 14))
+                self.match_original(p)
+            }
+            let old = self.old_distance(p, r)
+            let now = self.distance(p, r)
+            if self.state.auto_flip && (old < 0) != (goal < 0) { goal = -goal }
+            if (op & 4) != 0 {
+                if self.zones[0] == self.zones[1] && hint_size(goal - old) > self.state.cut_in { goal = old }
+                goal = self.round(goal)
+            }
+            if (op & 8) != 0 { goal = self.at_least(goal, old) }
+            self.move(p, goal - now)
+        }
+        self.finish_relative(op, point)
+    }
+    mutating func place_stack(_ op: Int, _ point: Int, _ goal: Int) {
+        let p = self.place(1, point)
+        let r = self.place(0, self.refs[0])
+        if p < 0 || r < 0 { return }
+        if self.zones[1] == 0 {
+            self.original[p * 2] = hint_word(self.original[r * 2] + hint_scale(goal, self.step.x))
+            self.original[p * 2 + 1] = hint_word(self.original[r * 2 + 1] + hint_scale(goal, self.step.y))
+            self.match_original(p)
+        }
+        self.move(p, goal - self.distance(p, r))
+        self.refs[1] = self.refs[0]
+        self.refs[2] = point & 65535
+        if (op & 1) != 0 { self.refs[0] = point & 65535 }
+    }
+    mutating func align_points() {
+        let n = self.looped()
+        let r = self.place(0, self.refs[0])
+        if r < 0 { return }
+        for i in 0..<n {
+            let p = self.place(1, self.stack[self.top + n - 1 - i])
+            if p >= 0 { self.move(p, -self.distance(p, r)) }
+        }
+    }
+    mutating func interpolate_points() {
+        let n = self.looped()
+        let base = self.place(0, self.refs[1])
+        if base < 0 { return }
+        let old = self.twilit()
+        let far = self.place(1, self.refs[2])
+        var before = 0
+        var after = 0
+        if far >= 0 {
+            before = if old { self.old_distance(far, base) } else { self.design_distance(far, base) }
+            after = self.distance(far, base)
+        }
+        for i in 0..<n {
+            let p = self.place(2, self.stack[self.top + n - 1 - i])
+            if p < 0 { continue }
+            let from = if old { self.old_distance(p, base) } else { self.design_distance(p, base) }
+            var goal = from
+            if from != 0 && before != 0 { goal = hint_ratio(from, after, before) }
+            self.move(p, goal - self.distance(p, base))
+        }
+    }
+    mutating func intersect() {
+        let p = self.place(2, self.arg(0))
+        let a = self.place(1, self.arg(1))
+        let b = self.place(1, self.arg(2))
+        let c = self.place(0, self.arg(3))
+        let d = self.place(0, self.arg(4))
+        if p < 0 || a < 0 || b < 0 || c < 0 || d < 0 { return }
+        let ux = hint_word(self.current[d * 2] - self.current[c * 2])
+        let uy = hint_word(self.current[d * 2 + 1] - self.current[c * 2 + 1])
+        let vx = hint_word(self.current[b * 2] - self.current[a * 2])
+        let vy = hint_word(self.current[b * 2 + 1] - self.current[a * 2 + 1])
+        let wx = hint_word(self.current[c * 2] - self.current[a * 2])
+        let wy = hint_word(self.current[c * 2 + 1] - self.current[a * 2 + 1])
+        let cross = hint_word(hint_ratio(vx, -uy, 64) + hint_ratio(vy, ux, 64))
+        let dot = hint_word(hint_ratio(vx, ux, 64) + hint_ratio(vy, uy, 64))
+        // Lines within about three degrees of each other have no useful crossing.
+        if 19 * hint_size(cross) > hint_size(dot) {
+            let t = hint_word(hint_ratio(wx, -uy, 64) + hint_ratio(wy, ux, 64))
+            self.current[p * 2] = hint_word(self.current[a * 2] + hint_ratio(t, vx, cross))
+            self.current[p * 2 + 1] = hint_word(self.current[a * 2 + 1] + hint_ratio(t, vy, cross))
+        } else {
+            for axis in 0..<2 {
+                self.current[p * 2 + axis] = (self.current[a * 2 + axis] + self.current[b * 2 + axis] +
+                    self.current[c * 2 + axis] + self.current[d * 2 + axis]) / 4
+            }
+        }
+        self.tags[p] = self.tags[p] | hint_touch_x | hint_touch_y
+    }
+
+    mutating func interpolate_untouched(_ axis: Int) {
+        if self.settled == 7 { return }
+        if self.settled != 0 { self.settled = self.settled | (if axis == 0 { 2 } else { 1 }) }
+        self.spend(self.points)
+        let mask = if axis == 0 { hint_touch_x } else { hint_touch_y }
+        var first = 0
+        for c in 0..<self.ends.count() {
+            let end = self.ends[c]
+            var start = -1
+            var last = -1
+            for i in first..<(end + 1) {
+                if (self.tags[self.twilight + i] & mask) == 0 { continue }
+                if start < 0 { start = i } else { self.interpolate_range(axis, last + 1, i, last, i) }
+                last = i
+            }
+            if start >= 0 && start == last {
+                let k = (self.twilight + start) * 2 + axis
+                let by = self.current[k] - self.original[k]
+                for i in first..<(end + 1) {
+                    if i != start { let j = (self.twilight + i) * 2 + axis; self.current[j] = hint_word(self.current[j] + by) }
+                }
+            } else if start >= 0 {
+                self.interpolate_range(axis, last + 1, end + 1, last, start)
+                self.interpolate_range(axis, first, start, last, start)
+            }
+            first = end + 1
+        }
+    }
+    mutating func interpolate_range(_ axis: Int, _ first: Int, _ end: Int, _ left: Int, _ right: Int) {
+        if first >= end { return }
+        var a = (self.twilight + left) * 2 + axis
+        var b = (self.twilight + right) * 2 + axis
+        if self.design[a] > self.design[b] { let other = a; a = b; b = other }
+        let low = self.original[a]
+        let high = self.original[b]
+        let flat = self.current[a] == self.current[b] || self.design[a] == self.design[b]
+        let scale = if flat { 0 } else { hint_ratio(hint_word(self.current[b] - self.current[a]), 65536, hint_word(self.design[b] - self.design[a])) }
+        for i in first..<end {
+            let k = (self.twilight + i) * 2 + axis
+            let x = self.original[k]
+            var out = self.current[a]
+            if x <= low { out += x - low }
+            else if x >= high { out = self.current[b] + x - high }
+            else if !flat { out += hint_scale(hint_word(self.design[k] - self.design[a]), scale) }
+            self.current[k] = hint_word(out)
+        }
+    }
+    // Exceptions for single sizes, given as pairs of a target and the size with its step.
+    mutating func exceptions(_ band: Int, _ controls: Bool) {
+        self.take(1)
+        var n = self.arg(0)
+        if n < 0 || n > self.top / 2 { n = self.top / 2 }
+        self.top -= 2 * n
+        self.spend(n)
+        let size = self.ppem - self.state.delta_base - band * 16
+        if size < 0 || size > 15 { return }
+        for i in 0..<n {
+            let at = self.top + 2 * (n - 1 - i)
+            let value = self.stack[at]
+            let target = self.stack[at + 1]
+            if (value >> 4) & 15 != size { continue }
+            var by = (value & 15) - 8
+            if by >= 0 { by += 1 }
+            by *= 1 << (6 - self.state.delta_shift)
+            if controls {
+                if target >= 0 && target < self.controls.count() { self.controls[target] = hint_word(self.controls[target] + by) }
+            } else {
+                let p = self.place(0, target)
+                if p >= 0 && self.adjustable(p) { self.move(p, by) }
+            }
+        }
+    }
+    func information(_ query: Int) -> Int {
+        var out = 0
+        if (query & 1) != 0 { out = if self.full { 35 } else { 40 } }
+        if (query & 8) != 0, let _ = self.coordinates { out = out | 1024 }
+        // Gray pixels, or for vertical hinting smoothing across the row, symmetrical both ways.
+        if self.full { return if (query & 32) != 0 { out | 4096 } else { out } }
+        if (query & 64) != 0 { out = out | 8192 }
+        if (query & 1024) != 0 { out = out | 131072 }
+        if (query & 2048) != 0 { out = out | 262144 }
+        if (query & 4096) != 0 { out = out | 524288 }
+        return out
+    }
+    mutating func set_control(_ value: Int, _ selector: Int) {
+        if selector < 1 || selector > 3 { return }
+        let bit = 1 << (selector - 1)
+        if value != 0 && value != bit { return }
+        if self.program == hint_control { self.state.control = (self.state.control & ~bit) | value }
+        else if self.program == hint_glyph && selector == 3 && !self.full { self.settled = 4 - value }
+    }
+    mutating func flip(_ low: Int, _ high: Int, _ on: Bool) {
+        let a = low & 65535
+        let b = high & 65535
+        if self.settled == 7 || a >= self.points || b >= self.points { return }
+        self.spend(core.max(0, b - a))
+        for i in a..<core.max(a, b + 1) {
+            let k = self.twilight + i
+            self.tags[k] = if on { self.tags[k] | hint_on_curve } else { self.tags[k] & ~hint_on_curve }
+        }
+    }
+
+    mutating func run(_ program: Int) -> Bool {
+        self.program = program
+        self.range = program
+        self.ip = self.ranges[program].start
+        self.length = 0
+        self.failed = false
+        self.top = 0
+        self.calls.truncate(count: 0)
+        self.state = self.kept
+        self.zones = [1; 3]
+        self.refs = [0; 3]
+        self.loop = 1
+        self.projection = HintVector()
+        self.dual = HintVector()
+        self.freedom = HintVector()
+        self.rounding = 1
+        self.settled = self.settled & ~3
+        self.jumps = 0
+        self.limit = if self.points > 0 { core.max(50, 10 * self.points) + core.max(50, self.controls.count() / 10) }
+            else { 300 + 22 * self.controls.count() }
+        self.limit = core.min(self.limit, 100 * self.glyphs)
+        var loops = 0
+        self.aim()
+        while !self.failed {
+            if self.ip >= self.ranges[self.range].end { return self.calls.count() == 0 }
+            self.spend(1)
+            let op = Int(self.code[self.ip])
+            self.length = 1
+            if op >= 0xE0 { self.take(2); self.place_by_control(op, self.arg(0), self.arg(1)) }
+            else if op >= 0xC0 { self.take(1); self.place_relative(op, self.arg(0)) }
+            else if op >= 0xB8 { self.push_code(self.ip + 1, op - 0xB7, true) }
+            else if op >= 0xB0 { self.push_code(self.ip + 1, op - 0xAF, false) }
+            else if op == 0x2B { self.take(1); self.call(self.arg(0), 1) }
+            else if op == 0x2A {
+                self.take(2)
+                loops += core.max(0, self.arg(0))
+                if loops > self.limit { self.fail() } else { self.call(self.arg(1), self.arg(0)) }
+            } else if op < 0x40 { self.execute_state(op) }
+            else { self.execute_value(op) }
+            self.ip += self.length
+        }
+        return false
+    }
+    mutating func execute_state(_ op: Int) {
+        switch op {
+            case 0x00, 0x01, 0x02, 0x03, 0x04, 0x05:
+                let axis = if (op & 1) != 0 { HintVector() } else { HintVector(x: 0, y: 16384) }
+                if op < 4 { self.projection = axis; self.dual = axis }
+                if (op & 2) == 0 { self.freedom = axis }
+                self.aim()
+            case 0x06, 0x07:
+                self.take(2)
+                if let v = self.line(self.projection, (op & 1) != 0, false) { self.projection = v; self.dual = v; self.aim() }
+            case 0x08, 0x09:
+                self.take(2)
+                if let v = self.line(self.freedom, (op & 1) != 0, false) { self.freedom = v; self.aim() }
+            case 0x0A, 0x0B:
+                self.take(2)
+                let x = ((self.arg(0) + 32768) & 65535) - 32768
+                let y = ((self.arg(1) + 32768) & 65535) - 32768
+                if op == 0x0A { self.projection = hint_unit(x, y, self.projection); self.dual = self.projection }
+                else { self.freedom = hint_unit(x, y, self.freedom) }
+                self.aim()
+            case 0x0C: self.push(self.projection.x); self.push(self.projection.y)
+            case 0x0D: self.push(self.freedom.x); self.push(self.freedom.y)
+            case 0x0E: self.freedom = self.projection; self.aim()
+            case 0x0F: self.take(5); self.intersect()
+            case 0x10, 0x11, 0x12: self.take(1); self.refs[op - 0x10] = self.arg(0) & 65535
+            case 0x13, 0x14, 0x15: self.take(1); self.set_zone(op - 0x13, self.arg(0))
+            case 0x16: self.take(1); for i in 0..<3 { self.set_zone(i, self.arg(0)) }
+            case 0x17:
+                self.take(1)
+                if self.arg(0) < 0 { self.fail() } else { self.loop = core.min(65535, self.arg(0)) }
+            case 0x18: self.rounding = 1
+            case 0x19: self.rounding = 0
+            case 0x1A: self.take(1); self.state.minimum = self.arg(0)
+            case 0x1B: self.skip_block(false)
+            case 0x1C: self.take(1); self.jump(self.arg(0))
+            case 0x1D: self.take(1); self.state.cut_in = self.arg(0)
+            case 0x1E: self.take(1); self.state.single_cut_in = self.arg(0)
+            case 0x1F: self.take(1); self.state.single_width = hint_scale(self.arg(0), self.scale)
+            case 0x20: self.take(1); let n = self.arg(0); self.push(n); self.push(n)
+            case 0x21: self.take(1)
+            case 0x22: self.top = 0
+            case 0x23: self.take(2); let a = self.arg(0); let b = self.arg(1); self.push(b); self.push(a)
+            case 0x24: self.push(self.top)
+            case 0x25: self.take(1); let n = self.arg(0); self.push(if n <= 0 || n > self.args { 0 } else { self.stack[self.args - n] })
+            case 0x26:
+                self.take(1)
+                let n = self.arg(0)
+                if n > 0 && n <= self.args {
+                    self.spend(n)
+                    let value = self.stack[self.args - n]
+                    for i in (self.args - n)..<(self.args - 1) { self.stack[i] = self.stack[i + 1] }
+                    self.stack[self.args - 1] = value
+                }
+            case 0x27:
+                self.take(2)
+                let a = self.place(1, self.arg(0))
+                let b = self.place(0, self.arg(1))
+                if a >= 0 && b >= 0 {
+                    let half = self.distance(b, a) / 2
+                    self.move(a, half)
+                    self.move(b, -half)
+                }
+            case 0x29:
+                self.take(1)
+                let p = self.place(0, self.arg(0))
+                if p >= 0 {
+                    if self.freedom.x != 0 { self.tags[p] = self.tags[p] & ~hint_touch_x }
+                    if self.freedom.y != 0 { self.tags[p] = self.tags[p] & ~hint_touch_y }
+                }
+            case 0x2C: self.take(1); self.define(self.arg(0), false)
+            case 0x2D: self.leave()
+            case 0x2E, 0x2F: self.take(1); self.place_absolute((op & 1) != 0, self.arg(0), .none)
+            case 0x30, 0x31: self.interpolate_untouched(if op == 0x31 { 0 } else { 1 })
+            case 0x32, 0x33: self.shift_points(op)
+            case 0x34, 0x35: self.take(1); self.shift_contour(op, self.arg(0))
+            case 0x36, 0x37: self.take(1); self.shift_zone(op, self.arg(0))
+            case 0x38: self.take(1); self.shift_pixels(self.arg(0))
+            case 0x39: self.interpolate_points()
+            case 0x3A, 0x3B: self.take(2); self.place_stack(op, self.arg(0), self.arg(1))
+            case 0x3C: self.align_points()
+            case 0x3D: self.rounding = 2
+            case 0x3E, 0x3F:
+                self.take(2)
+                let entry = self.arg(1)
+                if entry >= 0 && entry < self.controls.count() {
+                    self.place_absolute((op & 1) != 0, self.arg(0), .some(self.controls[entry]))
+                } else {
+                    self.refs[0] = self.arg(0) & 65535
+                    self.refs[1] = self.refs[0]
+                }
+            default: self.enter(self.opcodes[op], 1)
+        }
+    }
+    mutating func compare(_ op: Int) {
+        self.take(2)
+        let a = self.arg(0)
+        let b = self.arg(1)
+        var yes = false
+        switch op {
+            case 0x50: yes = a < b
+            case 0x51: yes = a <= b
+            case 0x52: yes = a > b
+            case 0x53: yes = a >= b
+            case 0x54: yes = a == b
+            case 0x55: yes = a != b
+            case 0x5A: yes = a != 0 && b != 0
+            default: yes = a != 0 || b != 0
+        }
+        self.push(if yes { 1 } else { 0 })
+    }
+    mutating func execute_value(_ op: Int) {
+        switch op {
+            case 0x40, 0x41:
+                if self.ip + 1 >= self.ranges[self.range].end { self.fail(); return }
+                self.push_code(self.ip + 2, Int(self.code[self.ip + 1]), op == 0x41)
+            case 0x42:
+                self.take(2)
+                let at = self.arg(0)
+                if at >= 0 && at < self.storage.count() { self.storage[at] = self.arg(1) }
+            case 0x43: self.take(1); let at = self.arg(0); self.push(if at >= 0 && at < self.storage.count() { self.storage[at] } else { 0 })
+            case 0x44, 0x70:
+                self.take(2)
+                let at = self.arg(0)
+                if at >= 0 && at < self.controls.count() {
+                    self.controls[at] = if op == 0x44 { self.arg(1) } else { hint_scale(self.arg(1), self.scale) }
+                }
+            case 0x45: self.take(1); let at = self.arg(0); self.push(if at >= 0 && at < self.controls.count() { self.controls[at] } else { 0 })
+            case 0x46, 0x47:
+                self.take(1)
+                let p = self.place(2, self.arg(0))
+                if p < 0 { self.push(0) }
+                else if op == 0x47 { self.push(self.along(self.dual, self.original[p * 2], self.original[p * 2 + 1])) }
+                else { self.push(self.along(self.projection, self.current[p * 2], self.current[p * 2 + 1])) }
+            case 0x48:
+                self.take(2)
+                let p = self.place(2, self.arg(0))
+                if p >= 0 {
+                    self.move(p, self.arg(1) - self.along(self.projection, self.current[p * 2], self.current[p * 2 + 1]))
+                    if self.zones[2] == 0 {
+                        self.original[p * 2] = self.current[p * 2]
+                        self.original[p * 2 + 1] = self.current[p * 2 + 1]
+                    }
+                }
+            case 0x49, 0x4A:
+                self.take(2)
+                let a = self.place(0, self.arg(0))
+                let b = self.place(1, self.arg(1))
+                if a < 0 || b < 0 { self.push(0) }
+                else if op == 0x49 { self.push(self.distance(a, b)) }
+                else if self.zones[0] == 0 || self.zones[1] == 0 { self.push(self.old_distance(a, b)) }
+                else { self.push(hint_scale(self.design_distance(a, b), self.unit)) }
+            case 0x4B: self.push(self.ppem)
+            case 0x4C: self.push(if self.full { self.ppem } else { self.ppem * 64 })
+            case 0x4D: self.state.auto_flip = true
+            case 0x4E: self.state.auto_flip = false
+            case 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x5A, 0x5B: self.compare(op)
+            case 0x56, 0x57: self.take(1); self.push(if ((self.round(self.arg(0)) & 127) == 64) == (op == 0x56) { 1 } else { 0 })
+            case 0x58: self.take(1); if self.arg(0) == 0 { self.skip_block(true) }
+            case 0x59: return
+            case 0x5C: self.take(1); self.push(if self.arg(0) == 0 { 1 } else { 0 })
+            case 0x5D, 0x71, 0x72: self.exceptions(if op == 0x5D { 0 } else { op - 0x70 }, false)
+            case 0x5E: self.take(1); self.state.delta_base = self.arg(0) & 65535
+            case 0x5F: self.take(1); if self.arg(0) < 0 || self.arg(0) > 6 { self.fail() } else { self.state.delta_shift = self.arg(0) }
+            case 0x60: self.take(2); self.push(self.arg(0) + self.arg(1))
+            case 0x61: self.take(2); self.push(self.arg(0) - self.arg(1))
+            case 0x62: self.take(2); if self.arg(1) == 0 { self.fail() } else { self.push(hint_ratio(self.arg(0), 64, self.arg(1), false)) }
+            case 0x63: self.take(2); self.push(hint_ratio(self.arg(0), self.arg(1), 64))
+            case 0x64: self.take(1); self.push(hint_size(self.arg(0)))
+            case 0x65: self.take(1); self.push(-self.arg(0))
+            case 0x66: self.take(1); self.push(self.arg(0) & ~63)
+            case 0x67: self.take(1); self.push((self.arg(0) + 63) & ~63)
+            case 0x68, 0x69, 0x6A, 0x6B: self.take(1); self.push(self.round(self.arg(0)))
+            case 0x6C, 0x6D, 0x6E, 0x6F: self.take(1); self.push(self.arg(0))
+            case 0x73, 0x74, 0x75: self.exceptions(op - 0x73, true)
+            case 0x76, 0x77: self.take(1); self.set_rounding(if op == 0x76 { 0x4000 } else { 0x2D41 }, self.arg(0)); self.rounding = op - 0x70
+            case 0x78, 0x79:
+                self.take(2)
+                if (self.arg(1) != 0) == (op == 0x78) { self.jump(self.arg(0)) }
+            case 0x7A: self.rounding = 5
+            case 0x7C: self.rounding = 4
+            case 0x7D: self.rounding = 3
+            // Settings for smoothing and for scan conversion that this renderer doesn't need.
+            case 0x7E, 0x7F, 0x85, 0x8D: self.take(1)
+            case 0x80:
+                let n = self.looped()
+                if self.settled != 7 {
+                    for i in 0..<n {
+                        let p = self.stack[self.top + i] & 65535
+                        if p < self.points { self.tags[self.twilight + p] = self.tags[self.twilight + p] ^ hint_on_curve }
+                    }
+                }
+            case 0x81, 0x82: self.take(2); self.flip(self.arg(0), self.arg(1), op == 0x81)
+            case 0x86, 0x87: self.take(2); self.dual_line((op & 1) != 0)
+            case 0x88: self.take(1); self.push(self.information(self.arg(0)))
+            case 0x89: self.take(1); self.define(self.arg(0), true)
+            case 0x8A:
+                self.take(3)
+                let a = self.arg(0)
+                let b = self.arg(1)
+                let c = self.arg(2)
+                self.push(b)
+                self.push(c)
+                self.push(a)
+            case 0x8B: self.take(2); self.push(core.max(self.arg(0), self.arg(1)))
+            case 0x8C: self.take(2); self.push(core.min(self.arg(0), self.arg(1)))
+            case 0x8E: self.take(2); self.set_control(self.arg(0), self.arg(1))
+            case 0x91:
+                if let axes = self.coordinates { for n in axes.span() { self.push(n) } } else { self.enter(self.opcodes[op], 1) }
+            case 0x92: if let _ = self.coordinates { self.push(17) } else { self.enter(self.opcodes[op], 1) }
+            // Opcodes without a meaning, including the one for debugging, unless the font defines them.
+            default: self.enter(self.opcodes[op], 1)
+        }
+    }
+}

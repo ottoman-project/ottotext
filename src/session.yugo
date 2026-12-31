@@ -1,0 +1,382 @@
+import core
+import text
+
+public struct LayoutStats {
+    public var itemized_bytes: Int = 0
+    public var shaped_runs: Int = 0
+    public var reused_runs: Int = 0
+    public var reused_lines: Int = 0
+}
+struct RunRecord {
+    var unit: Unit
+    var end: Int
+    let shape: ShapedRun
+}
+struct LayoutCache {
+    let units: core.Array<Unit>
+    let measures: core.Array<RunRecord>
+    let fragments: core.Array<RunRecord>
+    let stats: LayoutStats
+    let plans: core.Array<SavedPlan>? = .none
+    let readings: core.Array<Reading>? = .none
+}
+struct LayoutEdit {
+    let before: Paragraph
+    let cache: LayoutCache
+    let start: Int
+    let old_end: Int
+    let delta: Int
+    let reusable: Bool
+}
+
+func moved(_ r: text.ByteRange, _ delta: Int) -> text.ByteRange {
+    return text.ByteRange(start: r.start + delta, end: r.end + delta)
+}
+func moved_unit(_ u: Unit, _ delta: Int) -> Unit {
+    var copy = u
+    copy.start += delta
+    copy.end += delta
+    return copy
+}
+func record_index(_ records: ReadSpan<RunRecord>, _ at: Int) -> Int {
+    var lo = 0
+    var hi = records.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if records[mid].unit.start < at { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+func previous_shape(_ edit: borrowing LayoutEdit, _ u: Unit, _ end: Int, _ line: Bool) -> ShapedRun? {
+    if !edit.reusable { return .none }
+    let delta = if end <= edit.start { 0 } else { edit.delta }
+    if end > edit.start && u.start < edit.old_end + edit.delta { return .none }
+    let records = if line { edit.cache.fragments } else { edit.cache.measures }
+    return recorded_shape(records.span(), u, end, delta)
+}
+// The shape of the same text in a list ordered by place, which lies delta bytes before.
+func recorded_shape(_ records: ReadSpan<RunRecord>, _ u: Unit, _ end: Int, _ delta: Int) -> ShapedRun? {
+    let i = record_index(records, u.start - delta)
+    if i < records.count {
+        let entry = records[i]
+        let old = entry.unit
+        if old.start + delta == u.start && entry.end + delta == end && old.upright == u.upright &&
+            (old.combined > 0.0) == (u.combined > 0.0) &&
+            old.level == u.level && old.script == u.script && old.face == u.face &&
+            old.language == u.language && old.liga == u.liga { return .some(entry.shape) }
+    }
+    return .none
+}
+
+// UAX #9 restarts at paragraph separators. Revisit the separator on either side
+// when the replacement can form or split a CRLF grapheme.
+func itemize_edit(_ input: text.View, _ fonts: ReadSpan<FontFace>, _ styles: ReadSpan<StyleSpan>,
+    _ dir: BaseDirection, _ mode: WritingMode, _ edit: borrowing LayoutEdit, _ units: inout core.Buffer<Unit>)
+    -> Result<text.ByteRange, ShapeError> {
+    let old = edit.cache.units.span()
+    var first = unit_at(old, 0, old.count, edit.start)
+    while first > 0 {
+        let prev = old[first - 1]
+        if prev.bidi == bidi_b && prev.hard && (prev.end < edit.start || prev.code != 13) { break }
+        first -= 1
+    }
+    var last = unit_at(old, first, old.count, edit.old_end)
+    while last < old.count {
+        let u = old[last]
+        last += 1
+        if u.start >= edit.old_end && u.hard && u.bidi == bidi_b { break }
+    }
+    let lo = if first == 0 { 0 } else { old[first - 1].end }
+    let hi = if last == old.count { text.byte_count(input) } else { old[last].start + edit.delta }
+    var local = allocate<StyleSpan>(styles.count, units.allocator())?
+    for span in styles {
+        let a = core.max(span.range.start, lo)
+        let b = core.min(span.range.end, hi)
+        if a < b {
+            var copy = span
+            copy.range = text.ByteRange(start: a - lo, end: b - lo)
+            append(&local, copy)?
+        }
+    }
+    var affected = allocate<Unit>(last - first, units.allocator())?
+    itemize(split_text(input, lo, hi)?, fonts, local.span(), dir, mode, edit.before.size, &affected, true)?
+    for i in 0..<first { append(&units, old[i])? }
+    for u in affected.span() { append(&units, moved_unit(u, lo))? }
+    for i in last..<old.count { append(&units, moved_unit(old[i], edit.delta))? }
+    return .ok(text.ByteRange(start: lo, end: hi))
+}
+
+func equal_unit(_ a: Unit, _ b: Unit, _ delta: Int) -> Bool {
+    return a.start == b.start + delta && a.end == b.end + delta && a.code == b.code &&
+        a.width == b.width && a.size == b.size && a.line_size == b.line_size && a.raise == b.raise && a.letter_spacing == b.letter_spacing &&
+        a.word_spacing == b.word_spacing && a.script == b.script && a.level == b.level && a.base == b.base &&
+        a.bidi == b.bidi && a.hard == b.hard && a.skip == b.skip && a.can_break == b.can_break && a.hyphen == b.hyphen &&
+        a.side == b.side && a.trimmed == b.trimmed && a.gap == b.gap && a.ruby == b.ruby && a.pad == b.pad && a.lead == b.lead &&
+        a.language == b.language && a.preferred == b.preferred && a.liga == b.liga &&
+        a.face == b.face && a.combined == b.combined && same_object(a.object, b.object) && a.emphasis == b.emphasis && a.upright == b.upright && a.style_boundary == b.style_boundary
+}
+func stable_limits(_ edit: borrowing LayoutEdit, _ units: ReadSpan<Unit>, _ length: Int) -> text.ByteRange {
+    let old = edit.cache.units.span()
+    var prefix = 0
+    var suffix = length
+    if edit.reusable {
+        let n = core.min(units.count, old.count)
+        for i in 0..<n {
+            if units[i].end > edit.start || !equal_unit(units[i], old[i], 0) { break }
+            prefix = units[i].end
+        }
+        for j in 0..<n {
+            let u = units[units.count - 1 - j]
+            if u.start < edit.old_end + edit.delta || !equal_unit(u, old[old.count - 1 - j], edit.delta) { break }
+            suffix = u.start
+        }
+    }
+    return text.ByteRange(start: prefix, end: suffix)
+}
+func reuse_line(_ work: inout LayoutWork, _ first: Int, _ edit: borrowing LayoutEdit, _ stable: text.ByteRange,
+    until: Int = -1) -> Result<Int, ShapeError> {
+    let offset = work.units[first].start
+    let prefix = offset < stable.start
+    // A justified word can extend across a line boundary. Rebuild its first
+    // suffix line when the immediately preceding grapheme may have changed.
+    if !prefix {
+        if offset < stable.end { return .ok(first) }
+        if offset == stable.end && opening_changed(work, first, edit.cache.units.span(), offset - edit.delta) { return .ok(first) }
+        if offset == stable.end && work.justification != .none && arabic_word_unit(work.units[first]) {
+            let old = edit.cache.units.span()
+            let i = unit_at(old, 0, old.count, offset - edit.delta)
+            let joined = first > 0 && arabic_word_unit(work.units[first - 1])
+            if joined != (i > 0 && arabic_word_unit(old[i - 1])) { return .ok(first) }
+        }
+    }
+    let delta = if prefix { 0 } else { edit.delta }
+    let lines = edit.before.lines.span()
+    var lo = 0
+    var hi = lines.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lines[mid].source.start < offset - delta { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == lines.count { return .ok(first) }
+    let line = lines[lo]
+    // A line cut for an ellipsis no longer matches its source units.
+    if line.elided || line.source.start + delta != offset || line.source.end == line.source.start ||
+        (prefix && line.examined > stable.start) { return .ok(first) }
+    if prefix && line.examined == stable.start {
+        let prior = unit_at(work.units.span(), first, work.units.count(), line.source.end - 1)
+        if !work.units[prior].hard { return .ok(first) }
+    }
+    if until >= 0 && line.source.end + delta != until { return .ok(first) }
+    let num = work.lines.count()
+    let top = line_top(work, first, line.ascent + line.descent)
+    let start_run = work.runs.count()
+    for i in line.runs.start..<line.runs.end {
+        var run = edit.before.runs[i]
+        run.source = moved(run.source, delta)
+        if run.generated() { run.paint_at += delta }
+        if let base = run.ruby { run.ruby = .some(moved(base, delta)) }
+        if work.mode != .horizontal_tb { run.x = run.y }
+        run.y = run.shift
+        append(&work.runs, run)?
+    }
+    let records = edit.cache.fragments.span()
+    var index = record_index(records, line.source.start)
+    while index < records.count && records[index].unit.start < line.source.end {
+        var record = records[index]
+        record.unit = moved_unit(record.unit, delta)
+        record.end += delta
+        append(&work.fragments, record)?
+        index += 1
+    }
+    let old = edit.cache.units.span()
+    let begin = unit_at(old, 0, old.count, line.source.start)
+    let end = unit_at(old, begin, old.count, line.source.end)
+    for i in begin..<end {
+        var cell = edit.before.cells[i]
+        cell.start += delta
+        cell.end += delta
+        cell.line = num
+        append(&work.cells, cell)?
+    }
+    append(&work.lines, Line(examined: line.examined + delta, ascent: line.ascent, descent: line.descent,
+        inset: line.inset, source: moved(line.source, delta), runs: text.ByteRange(start: start_run, end: work.runs.count()),
+        top: top, baseline: top + line.ascent, bottom: top + line.ascent + line.descent, advance: line.advance))?
+    work.stats.reused_lines += 1
+    return .ok(first + end - begin)
+}
+
+// Edits inherit the byte immediately preceding the insertion (the first byte
+// at offset zero). A deletion can remove a range completely.
+func edited_range(_ r: text.ByteRange, _ cut: text.ByteRange, _ inserted: Int) -> text.ByteRange? {
+    let delta = inserted - (cut.end - cut.start)
+    var lo = max_text_bytes
+    var hi = 0
+    if r.start < core.min(r.end, cut.start) { lo = r.start; hi = core.min(r.end, cut.start) }
+    let inherits = core.max(0, cut.start - 1)
+    if inserted > 0 && r.start <= inherits && inherits < r.end {
+        lo = core.min(lo, cut.start); hi = core.max(hi, cut.start + inserted)
+    }
+    if core.max(r.start, cut.end) < r.end {
+        lo = core.min(lo, core.max(r.start, cut.end) + delta); hi = core.max(hi, r.end + delta)
+    }
+    if lo >= hi { return .none }
+    return .some(text.ByteRange(start: lo, end: hi))
+}
+func grapheme_ceiling(_ units: ReadSpan<Unit>, _ byte: Int) -> Int {
+    let i = unit_at(units, 0, units.count, byte)
+    if i < units.count && units[i].start < byte { return units[i].end }
+    return byte
+}
+
+public struct LayoutSession {
+    private var source_: text.String
+    private let fonts_: core.Array<FontFace>
+    private var styles_: core.Array<StyleSpan>
+    private var features_: core.Array<FeatureSetting>?
+    private let extent_: f64
+    private let mode_: WritingMode
+    private let size_: f64
+    private let alignment_: TextAlignment
+    private let direction_: BaseDirection
+    private let shaping_: ShapingMode
+    private let justification_: Justification
+    private let line_spacing_: f64
+    private let max_lines_: Int
+    private let overflow_: TextOverflow
+    private let hyphenation_: core.Array<Hyphenation>?
+    private let punctuation_: PunctuationSpacing
+    private let autospace_: Bool
+    private let line_breaks_: LineBreaking
+    private var ruby_: core.Array<Ruby>?
+    private let tab_width_: f64
+    private let tab_stops_: core.Array<f64>?
+    private let indent_: f64
+    private let paragraph_spacing_: f64
+    private var snapshot_: Paragraph
+
+    public func source() -> text.String { return self.source_ }
+    public func paragraph() -> Paragraph {
+        var snapshot = self.snapshot_
+        snapshot.cache = .none
+        return snapshot
+    }
+    public func styles() -> core.Array<StyleSpan> { return self.styles_ }
+    public func ruby() -> core.Array<Ruby>? { return self.ruby_ }
+    public func features() -> core.Array<FeatureSetting>? { return self.features_ }
+    public func stats() -> LayoutStats {
+        if let cache = self.snapshot_.cache { return cache.stats }
+        return LayoutStats()
+    }
+
+    public func edited_caret(_ caret: Caret, range: text.ByteRange, inserted: Int) -> Caret {
+        var at = caret.offset
+        if at > range.end { at += inserted - (range.end - range.start) }
+        else if at >= range.start {
+            at = if at == range.start && caret.affinity == .upstream { range.start } else { range.start + inserted }
+        }
+        if let cache = self.snapshot_.cache {
+            let units = cache.units.span()
+            let i = unit_at(units, 0, units.count, at)
+            if i < units.count && units[i].start < at {
+                at = if caret.affinity == .upstream { units[i].start } else { units[i].end }
+            }
+        }
+        return Caret(offset: at, affinity: caret.affinity)
+    }
+
+    public mutating func replace(_ range: text.ByteRange, _ replacement: text.View) -> Result<Paragraph, ShapeError> {
+        let old = self.source_.view()
+        if range.start < 0 || range.end < range.start || range.end > text.byte_count(old) ||
+            !text.is_scalar_boundary(old, at: range.start) || !text.is_scalar_boundary(old, at: range.end) {
+            return .err(failure(.unsupported_run, range.start))
+        }
+        let inserted = text.byte_count(replacement)
+        let kept = text.byte_count(old) - (range.end - range.start)
+        if inserted > max_text_bytes - kept { return .err(failure(.limit, range.start)) }
+        let alloc = core.system_allocator()
+        var buffer = core.map_error(text.make_mutable(capacity: kept + inserted, allocator: alloc), text_error)?
+        core.map_error(buffer.append(split_text(old, 0, range.start)?), text_error)?
+        core.map_error(buffer.append(replacement), text_error)?
+        core.map_error(buffer.append(split_text(old, range.end, text.byte_count(old))?), text_error)?
+        let source = core.map_error(text.share(consume buffer), text_error)?
+        var styles = allocate<StyleSpan>(self.styles_.count(), alloc)?
+        for style in self.styles_.span() {
+            if let r = edited_range(style.range, range, inserted) {
+                var copy = style
+                copy.range = r
+                append(&styles, copy)?
+            }
+        }
+        var features: core.Array<FeatureSetting>? = .none
+        var reusable = true
+        if let list = self.features_ {
+            var entries = allocate<FeatureSetting>(list.count(), alloc)?
+            for entry in list.span() {
+                var copy = entry
+                if let old_range = entry.range {
+                    guard let r = edited_range(old_range, range, inserted) else { reusable = false; continue }
+                    copy.range = .some(r)
+                }
+                append(&entries, copy)?
+            }
+            features = .some(freeze(consume entries)?)
+        }
+        var ruby: core.Array<Ruby>? = .none
+        if let list = self.ruby_ {
+            var kept = allocate<Ruby>(list.count(), alloc)?
+            for entry in list.span() {
+                if let moved = edited_ruby(entry, range, inserted) { append(&kept, moved)? }
+            }
+            ruby = .some(freeze(consume kept)?)
+        }
+        guard let cache = self.snapshot_.cache else { return .err(failure(.unsupported_run, 0)) }
+        let change = LayoutEdit(before: self.snapshot_, cache: cache, start: range.start, old_end: range.end,
+            delta: inserted - (range.end - range.start), reusable: reusable)
+        var none = paragraph_cache(max_plans: 0)?
+        let next = build_layout(&none, source.view(), fonts: self.fonts_.span(), styles: styles.span(), inline_extent: self.extent_,
+            writing_mode: self.mode_, size: self.size_, alignment: self.alignment_, direction: self.direction_, shaping: self.shaping_,
+            features: features, justification: self.justification_, line_spacing: self.line_spacing_,
+            max_lines: self.max_lines_, overflow: self.overflow_, hyphenation: self.hyphenation_,
+            punctuation: self.punctuation_, autospace: self.autospace_, line_breaks: self.line_breaks_, ruby: ruby,
+            tab_width: self.tab_width_, tab_stops: self.tab_stops_, indent: self.indent_, paragraph_spacing: self.paragraph_spacing_, capture: true, edit: .some(change))?
+        guard let saved = next.cache else { return .err(failure(.unsupported_run, 0)) }
+        var normalized = allocate<StyleSpan>(styles.count(), alloc)?
+        for style in styles.span() {
+            let a = grapheme_ceiling(saved.units.span(), style.range.start)
+            let b = grapheme_ceiling(saved.units.span(), style.range.end)
+            if a < b {
+                var copy = style
+                copy.range = text.ByteRange(start: a, end: b)
+                append(&normalized, copy)?
+            }
+        }
+        let canonical = freeze(consume normalized)?
+        self.styles_ = canonical
+        self.source_ = source
+        self.features_ = features
+        self.ruby_ = ruby
+        self.snapshot_ = next
+        return .ok(self.paragraph())
+    }
+}
+public func layout_session(_ input: text.View, fonts: ReadSpan<FontFace>, styles: ReadSpan<StyleSpan>,
+    inline_extent: f64, writing_mode: WritingMode = .horizontal_tb, size: f64, alignment: TextAlignment = .natural, direction: BaseDirection = .auto,
+    shaping: ShapingMode = .cpu, features: core.Array<FeatureSetting>? = .none, justification: Justification = .none,
+    line_spacing: f64 = 0.0, max_lines: Int = 0, overflow: TextOverflow = .ellipsis,
+    hyphenation: core.Array<Hyphenation>? = .none, punctuation: PunctuationSpacing = .full, autospace: Bool = false,
+    line_breaks: LineBreaking = .greedy, ruby: core.Array<Ruby>? = .none,
+    tab_width: f64 = 0.0, tab_stops: core.Array<f64>? = .none, indent: f64 = 0.0, paragraph_spacing: f64 = 0.0)
+    -> Result<LayoutSession, ShapeError> {
+    var none = paragraph_cache(max_plans: 0)?
+    let p = build_layout(&none, input, fonts: fonts, styles: styles, inline_extent: inline_extent, writing_mode: writing_mode,
+        size: size, alignment: alignment, direction: direction, shaping: shaping, features: features, justification: justification,
+        line_spacing: line_spacing, max_lines: max_lines, overflow: overflow, hyphenation: hyphenation,
+        punctuation: punctuation, autospace: autospace, line_breaks: line_breaks, ruby: ruby,
+        tab_width: tab_width, tab_stops: tab_stops, indent: indent, paragraph_spacing: paragraph_spacing, capture: true)?
+    let source = core.map_error(text.share(core.map_error(text.copy(input, allocator: core.system_allocator()), text_error)?), text_error)?
+    return .ok(LayoutSession(source_: source, fonts_: freeze_copy(fonts)?, styles_: freeze_copy(styles)?, features_: features,
+        extent_: inline_extent, mode_: writing_mode, size_: size, alignment_: alignment, direction_: direction, shaping_: shaping,
+        justification_: justification, line_spacing_: line_spacing, max_lines_: max_lines, overflow_: overflow, hyphenation_: hyphenation,
+        punctuation_: punctuation, autospace_: autospace, line_breaks_: line_breaks, ruby_: ruby,
+        tab_width_: tab_width, tab_stops_: tab_stops, indent_: indent, paragraph_spacing_: paragraph_spacing, snapshot_: p))
+}

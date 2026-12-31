@@ -1,0 +1,115 @@
+import core
+import text
+import unicode
+
+// One font must cover all components even when a shaping syllable spans
+// several editing graphemes. A grapheme that overlaps two syllables links them.
+func resolve_indic_faces(
+    _ input: text.View,
+    _ fonts: ReadSpan<FontFace>,
+    _ units: inout core.Buffer<Unit>
+) -> Result<(), ShapeError> {
+    var faces = allocate<Int>(0, units.allocator())?
+    var checked: Script = .latin
+    var first = 0
+    while first < units.count() {
+        let unit = units[first]
+        if !indic_script(unit.script) || unit.skip {
+            first += 1
+            continue
+        }
+        if checked != unit.script {
+            faces.clear()
+            for i in 0..<fonts.count {
+                if supports_indic(fonts[i], unit.script)? {
+                    append(&faces, i)?
+                }
+            }
+            checked = unit.script
+        }
+        if faces.count() == 0 {
+            return .err(failure(.unsupported_font, unit.start))
+        }
+        var end = first + 1
+        while end < units.count() && same_run(unit, units[end]) && units[end].preferred ==
+            unit.preferred {
+            end += 1
+        }
+        var cats = allocate<u8>(end - first, units.allocator())?
+        var ends = allocate<Int>(end - first, units.allocator())?
+        var p = unit.start
+        while p < units[end - 1].end {
+            let c = core.map_error(text.scalar_at(input, at: p), text_error)?
+            append(&cats, u8(syllable_property(unit.script, Int(c.value))))?
+            append(&ends, c.next)?
+            p = c.next
+        }
+        var at = 0
+        var cursor = IndicCursor(input: cats.span(), script: unit.script, whole: southeast_script(unit.script) || universal_script(unit.script))
+        var group = first
+        var last = first
+        while at < cats.count() {
+            let syl = cursor.syllable(at)
+            if syl.end - at > max_cluster_scalars {
+                return .err(failure(.limit, units[group].start))
+            }
+            at = syl.end
+            let boundary = ends[at - 1]
+            while units[last].end < boundary {
+                last += 1
+            }
+            if units[last].end != boundary {
+                continue
+            }
+            let part = split_text(input, units[group].start, boundary)?
+            let face = indic_face(fonts, faces.span(), unit.preferred, part)?
+            for i in group..<(last + 1) {
+                units[i].face = face
+            }
+            last += 1
+            group = last
+        }
+        first = end
+    }
+    return .ok(())
+}
+
+func indic_face(
+    _ fonts: ReadSpan<FontFace>,
+    _ faces: ReadSpan<Int>,
+    _ preferred: Int,
+    _ part: text.View
+) -> Result<Int, ShapeError> {
+    var fallback = faces[0]
+    for id in faces {
+        if id == preferred {
+            fallback = id
+            break
+        }
+    }
+    if indic_covers(fonts[fallback], part)? {
+        return .ok(fallback)
+    }
+    for id in faces {
+        if id != fallback && indic_covers(fonts[id], part)? {
+            return .ok(id)
+        }
+    }
+    return .ok(fallback)
+}
+
+func indic_covers(_ face: borrowing FontFace, _ part: text.View) -> Result<Bool, ShapeError> {
+    if covers(face, part)? {
+        return .ok(true)
+    }
+    let normalized = core.map_error(
+        unicode.normalize(
+            part,
+            form: .nfd,
+            max_bytes: max_normalized_bytes,
+            allocator: core.system_allocator()
+        ),
+        text_error
+    )?
+    return covers(face, normalized.view())
+}

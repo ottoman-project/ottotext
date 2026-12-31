@@ -1,0 +1,219 @@
+import core
+import text
+
+public func parse_ink(_ value: text.View) -> Ink? {
+    let bytes = text.bytes(value)
+    if bytes.count != 6 && bytes.count != 8 { return .none }
+    var channels = [u8(255); 4]
+    for i in 0..<bytes.count {
+        let c = bytes[i]
+        let digit: u8
+        if c >= 48 && c <= 57 { digit = c - 48 }
+        else if c >= 65 && c <= 70 { digit = c - 55 }
+        else if c >= 97 && c <= 102 { digit = c - 87 }
+        else { return .none }
+        if i % 2 == 0 { channels[i / 2] = digit * 16 }
+        else { channels[i / 2] += digit }
+    }
+    return .some(Ink(red: channels[0], green: channels[1], blue: channels[2], alpha: channels[3]))
+}
+
+public func parse_gradient(_ value: text.View) -> Gradient? {
+    let bytes = text.bytes(value)
+    var inks = [Ink(); 8]
+    var count = 0
+    var at = 0
+    while at <= bytes.count {
+        let first = at
+        while at < bytes.count && bytes[at] != 44 { at += 1 }
+        guard count < 8, case .ok(let field) = text.validate(bytes[first..<at]), let ink = parse_ink(field) else { return .none }
+        inks[count] = ink
+        count += 1
+        at += 1
+    }
+    let list = core.read_span(inks)
+    guard case .ok(let g) = gradient(list[0..<count]) else { return .none }
+    return .some(g)
+}
+func parse_padding(_ value: text.View) -> [f64; 2]? {
+    let bytes = text.bytes(value)
+    var at = 0
+    while at < bytes.count && bytes[at] != 44 { at += 1 }
+    guard let x = core.parse_float64(bytes[0..<at]) else { return .none }
+    var y = x
+    if at < bytes.count {
+        guard let second = core.parse_float64(bytes[(at + 1)..<bytes.count]) else { return .none }
+        y = second
+    }
+    if !(x >= 0.0 && x <= 4096.0 && y >= 0.0 && y <= 4096.0) { return .none }
+    return .some([x, y])
+}
+public func parse_shadow(_ value: text.View) -> Shadow? {
+    let bytes = text.bytes(value)
+    var parts = [0; 3]
+    var at = 0
+    for i in 0..<3 {
+        let first = at
+        while at < bytes.count && bytes[at] != 44 { at += 1 }
+        guard case .ok(let field) = text.validate(bytes[first..<at]),
+            case .ok(let n) = text.parse_integer<Int>(field), n >= -65536 && n <= 65536 else { return .none }
+        parts[i] = n
+        if i < 2 {
+            if at == bytes.count { return .none }
+            at += 1
+        }
+    }
+    if at != bytes.count || parts[2] < 0 || parts[2] > 64 { return .none }
+    return .some(Shadow(x: parts[0], y: parts[1], blur: parts[2]))
+}
+
+public func parse_anchor(_ value: text.View) -> OverlayAnchor? {
+    let names = ["top-left", "top-center", "top-right", "middle-left", "center", "middle-right",
+        "bottom-left", "bottom-center", "bottom-right"]
+    let options = [OverlayAnchor.top_left, .top_center, .top_right, .middle_left, .center,
+        .middle_right, .bottom_left, .bottom_center, .bottom_right]
+    for i in 0..<9 {
+        if text.equal(value, text.literal(names[i])) { return .some(options[i]) }
+    }
+    return .none
+}
+
+public struct WordOptions {
+    public var progress: f64 = -1.0
+    public var mode: HighlightMode = .fill
+    public var ink: Ink? = .none
+
+    public mutating func set(_ flag: text.View, _ value: text.View) -> Bool {
+        if text.equal(flag, text.literal("--highlight")) {
+            guard let c = parse_ink(value) else { return false }
+            self.ink = .some(c)
+        } else if text.equal(flag, text.literal("--highlight-mode")) {
+            guard let choice = parse_highlight_mode(value) else { return false }
+            self.mode = choice
+        } else {
+            guard let n = core.parse_float64(text.bytes(value)), n >= 0.0 && n <= 65536.0 else { return false }
+            self.progress = n
+        }
+        return true
+    }
+    // Progress needs a color, except when words only appear.
+    public func valid() -> Bool {
+        if self.progress < 0.0 { if let _ = self.ink { return false }; return self.mode == .fill }
+        if let _ = self.ink { return true }
+        return self.mode == .reveal
+    }
+    public func changes_words() -> Bool {
+        if let _ = self.ink { return true }
+        return self.mode == .reveal
+    }
+    public func highlights(_ input: text.View) -> core.Array<Highlight>? {
+        if self.progress < 0.0 { return .none }
+        guard case .ok(let words) = word_ranges(input),
+            case .ok(let list) = highlight_words(words.span(), progress: self.progress, mode: self.mode, ink: self.ink)
+            else { return .none }
+        return .some(list)
+    }
+}
+public func word_flag(_ arg: text.View) -> Bool {
+    return text.equal(arg, text.literal("--highlight")) || text.equal(arg, text.literal("--highlight-mode")) ||
+        text.equal(arg, text.literal("--progress"))
+}
+
+public func marked_text(_ input: text.View, _ ruby: Bool) -> RubyText? {
+    if ruby {
+        guard case .ok(let marked) = parse_ruby(input) else { return .none }
+        return .some(marked)
+    }
+    guard case .ok(let copy) = text.copy(input, allocator: core.system_allocator()), case .ok(let source) = text.share(consume copy)
+        else { return .none }
+    return .some(RubyText(source: source, ruby: core.freeze(core.buffer<Ruby>(capacity: 0))))
+}
+
+public struct EffectOptions {
+    public var anchor: OverlayAnchor = .origin
+    public var effects: Effects = Effects()
+    public var shadow_color: Ink = Ink(alpha: 160)
+    public var ink: Ink = Ink()
+    public var margin: Int = 0
+    public var degrees: f64 = 90.0
+    public var glow_ink: Ink = Ink(red: 255, green: 255, blue: 255)
+    public var panel: Panel = Panel()
+    public var transform: Transform = Transform()
+    public var hinting: Hinting = .none
+
+    public mutating func set(_ flag: text.View, _ v: text.View) -> Bool {
+        if text.equal(flag, text.literal("--anchor")) {
+            guard let a = parse_anchor(v) else { return false }
+            self.anchor = a
+        } else if text.equal(flag, text.literal("--margin")) {
+            guard case .ok(let m) = text.parse_integer<Int>(v), m >= 0 && m <= max_surface_pixels else { return false }
+            self.margin = m
+        } else if text.equal(flag, text.literal("--shadow")) {
+            guard let shadow = parse_shadow(v) else { return false }
+            self.effects.shadow = .some(shadow)
+        } else if text.equal(flag, text.literal("--blur")) {
+            guard case .ok(let n) = text.parse_integer<Int>(v), n >= 0 && n <= 64 else { return false }
+            self.effects.blur = n
+        } else if text.equal(flag, text.literal("--gradient")) {
+            guard let g = parse_gradient(v) else { return false }
+            self.effects.gradient = .some(g)
+        } else if text.equal(flag, text.literal("--gradient-angle")) {
+            guard let n = core.parse_float64(text.bytes(v)), core.abs(n) <= 36000.0 else { return false }
+            self.degrees = n
+        } else if text.equal(flag, text.literal("--glow")) {
+            guard case .ok(let n) = text.parse_integer<Int>(v), n >= 1 && n <= 48 else { return false }
+            self.effects.glow = .some(Glow(size: n))
+        } else if text.equal(flag, text.literal("--box")) {
+            guard let c = parse_ink(v) else { return false }
+            self.panel.ink = c
+            self.effects.panel = .some(self.panel)
+        } else if text.equal(flag, text.literal("--box-padding")) {
+            guard let pad = parse_padding(v) else { return false }
+            self.panel.pad_x = pad[0]
+            self.panel.pad_y = pad[1]
+        } else if text.equal(flag, text.literal("--box-radius")) {
+            guard let n = core.parse_float64(text.bytes(v)), n >= 0.0 && n <= 4096.0 else { return false }
+            self.panel.radius = n
+        } else if text.equal(flag, text.literal("--box-fit")) {
+            self.panel.each_line = text.equal(v, text.literal("lines"))
+            if !self.panel.each_line && !text.equal(v, text.literal("block")) { return false }
+        } else if text.equal(flag, text.literal("--outline")) {
+            guard let n = core.parse_float64(text.bytes(v)), n >= 0.0 && n <= 32.0 else { return false }
+            self.effects.outline = n
+        } else if text.equal(flag, text.literal("--hinting")) {
+            if text.equal(v, text.literal("none")) { self.hinting = .none }
+            else if text.equal(v, text.literal("vertical")) { self.hinting = .vertical }
+            else if text.equal(v, text.literal("full")) { self.hinting = .full }
+            else { return false }
+        } else if text.equal(flag, text.literal("--rotate")) {
+            guard let n = core.parse_float64(text.bytes(v)), core.abs(n) <= 36000.0 else { return false }
+            self.transform = rotation(n * 0.017453292519943295)
+        } else {
+            guard let c = parse_ink(v) else { return false }
+            if text.equal(flag, text.literal("--color")) { self.ink = c }
+            else if text.equal(flag, text.literal("--glow-color")) { self.glow_ink = c }
+            else if text.equal(flag, text.literal("--outline-color")) { self.effects.outline_ink = c }
+            else { self.shadow_color = c }
+        }
+        return true
+    }
+    public func split() -> Bool { return if let _ = self.effects.gradient { true } else { false } }
+    public func finished() -> Effects {
+        var out = self.effects
+        if var shadow = out.shadow { shadow.ink = self.shadow_color; out.shadow = .some(shadow) }
+        if var g = out.gradient { g.degrees = self.degrees; out.gradient = .some(g) }
+        if var g = out.glow { g.ink = self.glow_ink; out.glow = .some(g) }
+        if let _ = out.panel { out.panel = .some(self.panel) }
+        return out
+    }
+}
+public func effect_flag(_ arg: text.View) -> Bool {
+    for name in ["--gradient", "--gradient-angle", "--glow", "--glow-color", "--box", "--box-padding", "--box-radius", "--box-fit", "--hinting"] {
+        if text.equal(arg, text.literal(name)) { return true }
+    }
+    return text.equal(arg, text.literal("--color")) || text.equal(arg, text.literal("--outline")) ||
+        text.equal(arg, text.literal("--blur")) || text.equal(arg, text.literal("--outline-color")) ||
+        text.equal(arg, text.literal("--shadow")) || text.equal(arg, text.literal("--shadow-color")) ||
+        text.equal(arg, text.literal("--rotate")) || text.equal(arg, text.literal("--anchor")) ||
+        text.equal(arg, text.literal("--margin"))
+}

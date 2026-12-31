@@ -1,0 +1,50 @@
+import core
+
+// Check offsets before adding them. Integer arithmetic can wrap in release builds.
+scoped struct Reader {
+    let data: ReadSpan<u8>
+    let memo: *mut MemoEntry
+    let table_id: Int = 0
+
+    @inline(.always)
+    func contains(_ offset: Int, _ count: Int) -> Bool {
+        return offset >= 0 && count >= 0 && offset <= self.data.count && count <= self.data.count -
+            offset
+    }
+
+    @inline(.always)
+    func u16(_ offset: Int) -> Result<Int, ShapeError> {
+        if !self.contains(offset, 2) {
+            return .err(failure(.invalid_font, offset))
+        }
+        return .ok(Int(self.data[offset]) * 256 + Int(self.data[offset + 1]))
+    }
+
+    @inline(.always)
+    func u32(_ offset: Int) -> Result<Int, ShapeError> {
+        if !self.contains(offset, 4) {
+            return .err(failure(.invalid_font, offset))
+        }
+        return .ok(
+            (Int(self.data[offset]) << 24) | (Int(self.data[offset + 1]) << 16) |
+                (Int(self.data[offset + 2]) << 8) | Int(self.data[offset + 3])
+        )
+    }
+
+    func i16(_ offset: Int) -> Result<Int, ShapeError> {
+        let value = self.u16(offset)?
+        if value >= 32768 {
+            return .ok(value - 65536)
+        }
+        return .ok(value)
+    }
+
+    func slice(_ offset: Int, _ count: Int) -> Result<Reader, ShapeError> from self {
+        switch core.slice_read(self.data, start: offset, count: count) {
+            case .some(let bytes):
+                return .ok(Reader(data: bytes, memo: nil))
+            case .none:
+                return .err(failure(.invalid_font, offset))
+        }
+    }
+}

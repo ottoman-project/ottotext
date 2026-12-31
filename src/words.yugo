@@ -1,0 +1,176 @@
+import core
+import text
+
+// Thai, Khmer, Burmese and Lao put spaces between phrases, not words. Dictionaries find the words.
+enum WordLanguage: core.Equatable {
+    case thai
+    case khmer
+    case burmese
+    case lao
+}
+// Letters count from the first code of their block. Burmese letters in other blocks are in no dictionary.
+const other_letter: Int = 255
+const other_mark: Int = 254
+
+func word_language(_ code: Int) -> WordLanguage? {
+    if code < 0xe00 { return .none }
+    if code < 0xe80 { return if (code > 0xe00 && code <= 0xe3a) || (code >= 0xe40 && code <= 0xe4e) { .some(.thai) } else { .none } }
+    if code < 0xf00 {
+        return if (code > 0xe80 && code <= 0xec6) || (code >= 0xec8 && code <= 0xece) || (code >= 0xedc && code <= 0xedf) { .some(.lao) } else { .none }
+    }
+    if code >= 0x1000 && code < 0x10a0 {
+        return if code < 0x1040 || (code >= 0x1050 && code < 0x1090) || code >= 0x109a { .some(.burmese) } else { .none }
+    }
+    if code >= 0x1780 && code < 0x1800 {
+        return if code <= 0x17d3 || code == 0x17d7 || code == 0x17dc || code == 0x17dd { .some(.khmer) } else { .none }
+    }
+    if (code >= 0xa9e0 && code <= 0xa9ef) || (code >= 0xa9fa && code <= 0xa9fe) || (code >= 0xaa60 && code < 0xaa80) { return .some(.burmese) }
+    return .none
+}
+func word_letter(_ language: WordLanguage, _ code: Int) -> Int {
+    if code >= 0xa000 { return if (properties(code).flags & 1) != 0 { other_mark } else { other_letter } }
+    return code - word_block(language)
+}
+func word_block(_ language: WordLanguage) -> Int {
+    return switch language {
+        case .thai: 0xe00
+        case .khmer: 0x1780
+        case .burmese: 0x1000
+        case .lao: 0xe80
+    }
+}
+func word_mark(_ language: WordLanguage, _ letter: Int) -> Bool {
+    return letter == other_mark || (letter != other_letter && (properties(word_block(language) + letter).flags & 1) != 0)
+}
+func starts_word(_ language: WordLanguage, _ letter: Int) -> Bool {
+    return switch language {
+        case .thai: (letter >= 0x40 && letter <= 0x44) || (letter >= 1 && letter <= 0x2e)
+        case .khmer: letter <= 0x33
+        case .burmese: letter <= 0x2a
+        case .lao: (letter >= 0x40 && letter <= 0x44) || (letter >= 1 && letter <= 0x2e) || letter == 0x5c || letter == 0x5d
+    }
+}
+func ends_word(_ language: WordLanguage, _ letter: Int) -> Bool {
+    return switch language {
+        case .thai: letter != 0x31 && !(letter >= 0x40 && letter <= 0x44)
+        case .khmer: letter != 0x52
+        case .burmese: true
+        case .lao: !(letter >= 0x40 && letter <= 0x44)
+    }
+}
+
+struct WordMatches {
+    var count: Int = 0
+    var reach: Int = 0
+    var lengths: [u8; 20] = [0; 20]
+    func longest() -> Int { return if self.count == 0 { 0 } else { Int(self.lengths[self.count - 1]) } }
+}
+func word_matches(_ language: WordLanguage, _ letters: ReadSpan<u8>, _ at: Int) -> WordMatches {
+    let edges = switch language {
+        case .thai: core.static_bytes(#embed_bytes("assets/thai_words.bin"))
+        case .khmer: core.static_bytes(#embed_bytes("assets/khmer_words.bin"))
+        case .burmese: core.static_bytes(#embed_bytes("assets/burmese_words.bin"))
+        case .lao: core.static_bytes(#embed_bytes("assets/lao_words.bin"))
+    }
+    var result = WordMatches()
+    var edge = little32(edges, 0)
+    var p = at
+    while p < letters.count && edge != 0 && p - at < 255 {
+        result.reach += 1
+        let letter = Int(letters[p])
+        var value = little32(edges, edge * 4)
+        while (value & 127) < letter && (value & 256) == 0 {
+            edge += 1
+            value = little32(edges, edge * 4)
+        }
+        if (value & 127) != letter { break }
+        p += 1
+        if (value & 128) != 0 && result.count < 20 {
+            result.lengths[result.count] = u8(p - at)
+            result.count += 1
+        }
+        edge = value >> 9
+    }
+    return result
+}
+
+// Choose the word that lets the most words follow, looking two ahead.
+func best_word(_ language: WordLanguage, _ letters: ReadSpan<u8>, _ at: Int) -> Int {
+    let first = word_matches(language, letters, at)
+    if first.count < 2 || at + first.longest() >= letters.count { return first.longest() }
+    var chosen = first.longest()
+    for i in 0..<first.count {
+        let length = Int(first.lengths[first.count - 1 - i])
+        let second = word_matches(language, letters, at + length)
+        if second.count == 0 { continue }
+        chosen = length
+        if at + length + second.longest() >= letters.count { return chosen }
+        for j in 0..<second.count {
+            if word_matches(language, letters, at + length + Int(second.lengths[second.count - 1 - j])).count > 0 { return chosen }
+        }
+    }
+    return chosen
+}
+
+// Append the ends of all words but the last. The rules for unknown text follow ICU's.
+func divide_words(_ language: WordLanguage, _ letters: ReadSpan<u8>, _ ends: inout core.Buffer<Int>) -> Result<(), ShapeError> {
+    if letters.count <= (if language == .thai { 4 } else { 3 }) { return .ok(()) }
+    var at = 0
+    while at < letters.count {
+        let known = best_word(language, letters, at)
+        var p = at + known
+        if p < letters.count && known < 3 {
+            // Join unknown letters to a short word, up to the next plausible start of a known one.
+            let next = word_matches(language, letters, p)
+            if next.count == 0 && (known == 0 || next.reach < 3) {
+                while true {
+                    let last = Int(letters[p])
+                    p += 1
+                    if p >= letters.count { break }
+                    if ends_word(language, last) && starts_word(language, Int(letters[p])) &&
+                        word_matches(language, letters, p).count > 0 { break }
+                }
+            }
+        }
+        while p < letters.count && word_mark(language, Int(letters[p])) { p += 1 }
+        // The Thai abbreviation and repetition signs stay with the word before them.
+        if language == .thai && p < letters.count && word_matches(language, letters, p).count == 0 {
+            if letters[p] == 0x2f && letters[p - 1] != 0x2f && letters[p - 1] != 0x46 { p += 1 }
+            if p < letters.count && letters[p] == 0x46 && letters[p - 1] != 0x46 { p += 1 }
+        }
+        if p < letters.count { append(&ends, p)? }
+        at = p
+    }
+    return .ok(())
+}
+
+func word_breaks(_ input: text.View, _ allocator: borrowing Allocator) -> Result<core.Buffer<Int>, ShapeError> {
+    var result = allocate<Int>(0, allocator)?
+    var letters = allocate<u8>(0, allocator)?
+    var ends = allocate<Int>(0, allocator)?
+    let bytes = text.bytes(input)
+    var at = 0
+    while at < bytes.count {
+        guard let language = word_language(three_bytes(bytes, at)) else { at += 1; continue }
+        let start = at
+        letters.clear()
+        while true {
+            let code = three_bytes(bytes, at)
+            guard let same = word_language(code), same == language else { break }
+            append(&letters, u8(word_letter(language, code)))?
+            at += 3
+        }
+        ends.clear()
+        divide_words(language, letters.span(), &ends)?
+        for end in ends.span() { append(&result, start + end * 3)? }
+    }
+    return .ok(consume result)
+}
+// Every letter in these languages takes three bytes. Zero stands for anything else.
+@inline(.always)
+func three_bytes(_ bytes: ReadSpan<u8>, _ at: Int) -> Int {
+    if at + 2 >= bytes.count { return 0 }
+    let first = bytes[at]
+    if first != 0xe0 && first != 0xe1 && first != 0xea { return 0 }
+    return ((Int(first) & 15) << 12) | ((Int(bytes[at + 1]) & 63) << 6) | (Int(bytes[at + 2]) & 63)
+}

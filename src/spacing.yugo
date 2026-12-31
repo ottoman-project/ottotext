@@ -1,0 +1,76 @@
+import core
+import text
+
+// Add spacing to the last glyph of each cluster because earlier advances affect mark offsets.
+// Word spacing applies to both U+0020 and U+00A0.
+func add_spacing(_ work: borrowing LayoutWork, _ a: Int, _ b: Int, _ input: text.View, _ shape: ShapedRun)
+    -> Result<ShapedRun, ShapeError> {
+    let u = work.units[a]
+    var marks = false
+    for k in a..<b {
+        if work.units[k].side != side_none || work.units[k].gap != 0 || work.units[k].pad != 0 { marks = true; break }
+    }
+    if !marks && u.letter_spacing == 0.0 && u.word_spacing == 0.0 { return .ok(shape) }
+    let scale = u.size / f64(shape.face.units_per_em())
+    let letter = Int(core.floor(u.letter_spacing / scale + 0.5))
+    let word = Int(core.floor(u.word_spacing / scale + 0.5))
+    let bytes = text.bytes(input)
+    var glyphs = allocate<Glyph>(shape.glyphs.count(), core.system_allocator())?
+    var added = 0
+    var i = 0
+    while i < shape.glyphs.count() {
+        let cluster = shape.glyphs[i].cluster
+        var advance = 0
+        var end = i
+        var after = cluster.end
+        while end < shape.glyphs.count() && shape.glyphs[end].cluster.start == cluster.start {
+            after = core.max(after, shape.glyphs[end].cluster.end)
+            advance += if u.upright { -shape.glyphs[end].y_advance } else { shape.glyphs[end].x_advance }
+            end += 1
+        }
+        let at = u.start + cluster.start
+        var extra = 0
+        if advance > 0 {
+            extra = letter
+            if bytes[at] == 32 || (bytes[at] == 0xc2 && bytes[at + 1] == 0xa0) { extra += word }
+            // Carets and hit testing need clusters that never run backwards.
+            extra = core.max(extra, -advance)
+        }
+        var shift = 0
+        if marks {
+            let k = unit_at(work.units.span(), a, b, u.start + after - 1)
+            let v = work.units[k]
+            let last = k + 1 == work.line_end
+            if trims(work, v, k == work.line_start, last, work.squeeze) {
+                let half = shape.face.units_per_em() / 2
+                extra -= half
+                if v.side == side_opening { shift = half }
+            }
+            if !last { extra += v.gap }
+            for j in unit_at(work.units.span(), a, b, at)..<(k + 1) {
+                extra += work.units[j].pad
+                shift -= work.units[j].lead
+            }
+        }
+        for j in i..<end {
+            var glyph = shape.glyphs[j]
+            if u.upright { glyph.y_offset += shift } else { glyph.x_offset -= shift }
+            if j + 1 == end {
+                if u.upright { glyph.y_advance -= extra } else { glyph.x_advance += extra }
+            }
+            append(&glyphs, glyph)?
+        }
+        added += extra
+        i = end
+    }
+    return .ok(ShapedRun(backend: shape.backend, face: shape.face, glyphs: freeze(consume glyphs)?,
+        advance: shape.advance + added))
+}
+
+// Tight spacing may overlap lines, but line order and the block's far edge must stay monotonic.
+func next_line_top(_ lines: ReadSpan<Line>, _ spacing: f64, _ height: f64) -> f64 {
+    if lines.count == 0 { return 0.0 }
+    let prior = lines[lines.count - 1]
+    if spacing == 0.0 { return prior.bottom }
+    return core.max(prior.bottom + spacing, core.max(prior.top + 1.0, prior.bottom - height))
+}

@@ -1,0 +1,91 @@
+import core
+import test
+import text
+
+@test
+func edits_at_paragraph_starts_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let source = "one two three four\nfive six سلام عليكم seven\n\neight nine ten eleven"
+    let edits = [(18, 19, " "), (0, 0, "a\n"), (6, 6, "\n"), (6, 7, ""), (0, 2, ""), (3, 3, "\u{2028}")]
+    for indent in [24.0, -24.0] {
+        let breaks = if indent > 0.0 { LineBreaking.greedy } else { LineBreaking.optimal }
+        let justify = if indent > 0.0 { Justification.none } else { Justification.full }
+        let styles = [StyleSpan(range: text.ByteRange(start: 4, end: 7), position: .raised)]
+        var editor = test.expect_ok(layout_session(text.literal(source), fonts: core.read_span(fonts), styles: core.read_span(styles),
+            inline_extent: 130.0, size: 20.0, justification: justify, line_breaks: breaks, indent: indent, paragraph_spacing: 7.0))
+        for edit in edits {
+            let p = test.expect_ok(editor.replace(text.ByteRange(start: edit.0, end: edit.1), text.literal(edit.2)))
+            let kept = editor.styles()
+            let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts), styles: kept.span(),
+                inline_extent: 130.0, size: 20.0, justification: justify, line_breaks: breaks, indent: indent, paragraph_spacing: 7.0))
+            expect_layout(p, cold)
+        }
+    }
+}
+
+@test
+func indents_move_carets_and_must_fit() {
+    let fonts = [variable_latin_face()]
+    let none = core.buffer<StyleSpan>(capacity: 0)
+    let p = test.expect_ok(layout_paragraph(text.literal("A\n"), fonts: core.read_span(fonts), styles: none.span(),
+        width: 100.0, size: 20.0, indent: 30.0, paragraph_spacing: 11.0))
+    assert(test.expect_some(caret_rect(p, Caret(offset: 0, affinity: .downstream))).x == 30.0)
+    let last = test.expect_some(caret_rect(p, Caret(offset: 2, affinity: .downstream)))
+    assert(last.x == 30.0 && core.abs(last.y - p.lines[0].bottom - 11.0) < 0.001)
+    for bad in [100.0, -100.0, f64.infinity] {
+        test.expect_equal(test.expect_err(layout_paragraph(text.literal("A"), fonts: core.read_span(fonts), styles: none.span(),
+            width: 100.0, size: 20.0, indent: bad)).kind, ErrorKind.limit)
+    }
+    test.expect_equal(test.expect_err(layout_paragraph(text.literal("A"), fonts: core.read_span(fonts), styles: none.span(),
+        width: 100.0, size: 20.0, paragraph_spacing: -1.0)).kind, ErrorKind.limit)
+}
+
+func stroke_coverage(_ stroke: LineStroke, _ from: f64, _ to: f64, _ vertical: Bool) -> Int {
+    let mask = test.expect_ok(stroke_mask(stroke, from, to, vertical, Transform()))
+    var sum = 0
+    for v in mask.coverage.span() { sum += Int(v) }
+    return sum
+}
+@test
+func line_patterns_continue_between_clusters() {
+    for style in [LineStyle.solid, LineStyle.double, LineStyle.dotted, LineStyle.dashed, LineStyle.wavy] {
+        for thickness in [1.0, 4.0] {
+            for vertical in [false, true] {
+                let stroke = LineStroke(style: style, origin: 3.0, cross: 5.0, thickness: thickness)
+                let whole = stroke_coverage(stroke, 3.0, 103.0, vertical)
+                assert(whole > 0)
+                var parts = 0
+                let stops = [3.0, 4.0, 11.0, 30.0, 31.0, 77.0, 103.0]
+                for i in 0..<6 { parts += stroke_coverage(stroke, stops[i], stops[i + 1], vertical) }
+                // Each edge pixel may round by a level.
+                assert(core.abs(f64(whole - parts)) <= f64(whole) * 0.01)
+            }
+        }
+    }
+}
+
+@test
+func raised_text_keeps_one_underline() {
+    let fonts = [variable_latin_face()]
+    let line = StyleSpan(range: text.ByteRange(start: 0, end: 1), underline: true, underline_style: .dashed, underline_ink: .some(Ink(red: 200)))
+    var above = line
+    above.range = text.ByteRange(start: 1, end: 2)
+    above.position = .raised
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl] {
+        let styles = [line, above]
+        let p = test.expect_ok(layout_paragraph(text.literal("AA"), fonts: core.read_span(fonts), styles: core.read_span(styles),
+            inline_extent: 300.0, writing_mode: mode, size: 32.0))
+        assert(p.runs.count() == 2 && p.runs[1].size < 32.0 && p.runs[1].raise > 0.0)
+        let across = mode == .horizontal_tb
+        assert(if across { p.runs[1].y < p.runs[0].y } else { p.runs[1].x > p.runs[0].x })
+        let a = line_across(p.runs[0], !across, false)
+        let b = line_across(p.runs[1], !across, false)
+        assert(a.0 == b.0 && a.1 == b.1)
+        assert(line_across(p.runs[0], !across, true).0 != line_across(p.runs[1], !across, true).0)
+        var cache = test.expect_ok(renderer())
+        var colored = 0
+        let drawn = test.expect_ok(cache.display(p))
+        for stamp in drawn.stamps.span() { if let ink = stamp.ink, ink.red == 200 { colored += 1 } }
+        assert(colored == 2)
+    }
+}

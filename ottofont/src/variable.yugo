@@ -1,0 +1,387 @@
+import core
+import ottotext
+import text
+
+// A value in a layout table that varies carries the number of its row in the variation store above its 16 bits.
+const varying: Int = 65536
+func varying_value(_ usual: Int, _ row: Int) -> f64 { return f64((row + 1) * varying + usual + 32768) }
+func layout_metric(_ v: f64) -> Int { return if v >= f64(varying) { Int(v) } else { metric(v) } }
+func varies(_ v: Int) -> Bool { return v >= varying }
+func usual_value(_ v: Int) -> Int { return if v >= varying { (v & 65535) - 32768 } else { v } }
+func put_variation(_ w: inout ottotext.TableWriter, _ v: Int) {
+    if !varies(v) { w.half(0); w.half(0); w.half(0); return }
+    let row = v / varying - 1
+    w.half(row / 65535)
+    w.half(row % 65535)
+    w.half(0x8000)
+}
+struct VariationRows {
+    var rows: core.Buffer<core.Array<Int>>
+    var known: core.HashMap<Int, core.Buffer<Int>>
+}
+extension VariationRows {
+    mutating func value(_ b: borrowing Blend, _ values: ReadSpan<f64>) -> f64 {
+        let parts = rounded_differences(b, values)
+        var some = false
+        var hash = 17
+        for i in 1..<parts.count() { if parts[i] != 0 { some = true }; hash = (hash * 31 + parts[i] + 40000) & 0xFFFFFFFFFF }
+        if !some { return f64(parts[0]) }
+        var row = core.buffer<Int>(capacity: parts.count())
+        for i in 1..<parts.count() { row.append(parts[i]) }
+        let made = core.freeze(consume row)
+        if let list = self.known.get(hash) { for i in list.pointee.span() { if self.rows[i] == made { return varying_value(parts[0], i) } } }
+        let at = self.rows.count()
+        self.rows.append(made)
+        var list = core.buffer<Int>(capacity: 1)
+        if let old = self.known.get(hash) { for i in old.pointee.span() { list.append(i) } }
+        list.append(at)
+        _ = self.known.insert(hash, consume list)
+        return varying_value(parts[0], at)
+    }
+    mutating func store(_ regions: ReadSpan<core.Array<Reach>>) -> Result<core.Array<u8>, Problem> {
+        var w = writer()?
+        let axes = regions[0].count()
+        let n = regions.count - 1
+        let parts = (self.rows.count() + 65534) / 65535
+        w.half(1)
+        w.word(8 + 4 * parts)
+        w.half(parts)
+        let list_size = 4 + 6 * axes * n
+        var place = 8 + 4 * parts + list_size
+        for p in 0..<parts { w.word(place); place += 6 + 2 * n + 2 * n * core.min(65535, self.rows.count() - p * 65535) }
+        w.half(axes)
+        w.half(n)
+        for i in 1..<regions.count { for r in regions[i].span() { w.half(short_fraction(r.lower)); w.half(short_fraction(r.peak)); w.half(short_fraction(r.upper)) } }
+        for p in 0..<parts {
+            let last = core.min(self.rows.count(), (p + 1) * 65535)
+            w.half(last - p * 65535)
+            w.half(n)
+            w.half(n)
+            for i in 0..<n { w.half(i) }
+            for r in (p * 65535)..<last { for v in self.rows[r].span() { w.half(v) } }
+        }
+        return finished(&w)
+    }
+}
+func short_fraction(_ v: f64) -> Int { return rounded(v * 16384.0) }
+// Each difference is taken from the rounded ones before it, so that errors do not add up.
+func rounded_differences(_ b: borrowing Blend, _ values: ReadSpan<f64>) -> core.Buffer<Int> {
+    var out = core.buffer<Int>(capacity: values.count)
+    for i in 0..<b.order.count() {
+        var v = f64(metric(values[b.order[i]]))
+        for k in 0..<i { v -= f64(out[k]) * b.shares[i][k] }
+        out.append(metric(v))
+    }
+    return consume out
+}
+struct VaryingShape {
+    let shape: Shape
+    let places: core.Array<core.Array<(Int, Int)>>
+}
+public struct VariableFont {
+    public let font: Compiled
+    public let unmatched: Int
+}
+public func compile_family(_ states: ReadSpan<MasterState>, _ space: Designspace, _ all_details: Details) -> Result<VariableFont, Problem> {
+    var normal = core.buffer<core.Array<f64>>(capacity: states.count)
+    for m in space.masters.span() { normal.append(space.normal(m.place.span())) }
+    let places = core.freeze(consume normal)
+    let main = space.main
+    guard let whole = blend(places.span()) else { return .err(problem(.invalid, "No master is at the default of every axis")) }
+    var docs = core.buffer<Document>(capacity: states.count)
+    var unmatched = 0
+    for m in 0..<states.count {
+        let Between(document: document, unmatched: some) = family_at(states, places.span(), main, places[m].span())?
+        docs.append(consume document)
+        unmatched = some
+    }
+    let same = matches(states, main)
+    var details = all_details
+    var names = core.buffer<text.String>(capacity: 8)
+    for a in space.axes.span() { names.append(a.name) }
+    for i in space.instances.span() { names.append(i.name) }
+    details.more_names = .some(core.freeze(consume names))
+
+    var rows = VariationRows(rows: core.buffer<core.Array<Int>>(capacity: 64), known: core.hash_map<Int, core.Buffer<Int>>(capacity: 256))
+    var values = core.buffer_repeating<f64>(0.0, count: states.count)
+    var info = docs[main].info()
+    if let k = info.kerning {
+        var lists = core.buffer<core.Array<KernPair>>(capacity: states.count)
+        for m in 0..<states.count { lists.append(docs[m].info().kern().pairs) }
+        var pairs = core.buffer<KernPair>(capacity: k.pairs.count())
+        for i in 0..<k.pairs.count() {
+            for m in 0..<states.count { values[m] = lists[m][i].value }
+            pairs.append(KernPair(first: k.pairs[i].first, second: k.pairs[i].second, value: rows.value(whole, values.span())))
+        }
+        info.kerning = .some(Kerning(pairs: core.freeze(consume pairs), first_groups: k.first_groups, second_groups: k.second_groups))
+    }
+    let n = states[main].glyphs.count()
+    var glyphs = core.buffer<Glyph>(capacity: n)
+    for i in 0..<n {
+        guard let base = docs[main].glyph(i) else { return .err(problem(.invalid, "A glyph is missing")) }
+        var g = base
+        var anchors = core.copy_to_buffer(g.anchors)
+        for a in 0..<anchors.count() {
+            var xs = core.buffer<f64>(capacity: states.count)
+            var ys = core.buffer<f64>(capacity: states.count)
+            for m in 0..<states.count { if let other = docs[m].glyph(i) { if a < other.anchors.count() { xs.append(other.anchors[a].x); ys.append(other.anchors[a].y) } } }
+            if xs.count() < states.count { continue }
+            anchors[a].x = rows.value(whole, xs.span())
+            anchors[a].y = rows.value(whole, ys.span())
+        }
+        g.anchors = core.freeze(consume anchors)
+        glyphs.append(g)
+    }
+    let layout = new_document(consume glyphs, info: info)?
+    if rows.rows.count() > 0 { details.variations = .some(rows.store(whole.regions.span())?) }
+
+    var order = core.buffer<Int>(capacity: n + 1)
+    order.append(layout.find(named(".notdef")) ?? -1)
+    for i in 0..<n { if i != order[0] { order.append(i) } }
+    if order.count() > max_font_glyphs { return .err(problem(.limit, "A font holds at most 65,535 glyphs")) }
+    var numbers = core.hash_map<text.String, Int>(capacity: order.count() + 16)
+    var cubic = false
+    for i in 0..<order.count() {
+        guard let g = layout.glyph(order[i]) else { continue }
+        _ = numbers.insert(g.name, i)
+        for c in g.contours.span() { for p in c.nodes.span() { if p.kind == .curve { cubic = true } } }
+    }
+    let list = core.freeze(consume order)
+    var c = Compiler(numbers: consume numbers, order: list, tolerance: info.units * curve_tolerance, reversed: cubic)
+    var shapes = core.buffer<Shape>(capacity: list.count())
+    var data = core.buffer<core.Array<u8>>(capacity: list.count())
+    for i in 0..<list.count() {
+        let id = list[i]
+        if id < 0 { shapes.append(missing_shape(info)); data.append(empty_array<u8>()); continue }
+        let made = switch c.varying_shape(docs.span(), main, id) { case .ok(let s): s; case .err(let e): return .err(about(e, glyph_name(layout, id).view())) }
+        shapes.append(made.shape)
+        // Glyphs that some masters lack vary between those that have them.
+        var used = core.buffer<Int>(capacity: states.count)
+        for m in 0..<states.count { if same.places[m][id] >= 0 { used.append(m) } }
+        var own = core.buffer<core.Array<f64>>(capacity: used.count())
+        for m in used.span() { own.append(places[m]) }
+        var advances = core.buffer<Int>(capacity: states.count)
+        for m in 0..<states.count { if let g = docs[m].glyph(id) { advances.append(rounded(g.width)) } }
+        guard let b = blend(own.span()) else { data.append(empty_array<u8>()); continue }
+        data.append(switch glyph_variations(b, used.span(), made.places, advances.span()) { case .ok(let v): v; case .err(let e): return .err(about(e, glyph_name(layout, id).view())) })
+    }
+    var tables = core.buffer<ottotext.FontTable>(capacity: 20)
+    var limits = Limits()
+    outline_tables(&tables, layout, list, shapes.span(), info, &limits)?
+    let pairs = mappings(layout, list.span())
+    tables.append(ottotext.FontTable(tag: ottotext.font_tag("cmap"), bytes: shaped(ottotext.character_map(pairs.span()))?))
+    let left = add_layout(&tables, layout, details, list.span(), pairs.span(), &limits)?
+    metric_tables(&tables, info, details, limits, list.count(), pairs.span())?
+    name_table(&tables, info, details)?
+    post_table(&tables, layout, list.span(), info, details)?
+    axis_tables(&tables, space)?
+    variation_table(&tables, space.axes.count(), data.span())?
+    switch ottotext.font_file(tables.span()) {
+        case .ok(let file): return .ok(VariableFont(font: Compiled(file: consume file, glyphs: list, missing_parts: c.missing, left_out: left.left_out, left_out_line: left.left_out_line,
+            prepared: left.prepared, replaced: replaced_note(left.replaced), passed: left.passed), unmatched: unmatched))
+        case .err(_): return .err(problem(.limit, "The font became too large"))
+    }
+}
+extension Compiler {
+    mutating func varying_shape(_ docs: ReadSpan<Document>, _ main: Int, _ id: Int) -> Result<VaryingShape, Problem> {
+        guard let base = docs[main].glyph(id) else { return .err(problem(.invalid, "A glyph is missing")) }
+        // Outlines with components drawn into them. For a composite, they only give the box.
+        var flat = core.buffer<core.Array<Contour>>(capacity: docs.count)
+        for m in 0..<docs.count {
+            var list = core.buffer<Contour>(capacity: 8)
+            if let g = docs[m].glyph(id) { flattened(docs[m], g, Placement(), &list) }
+            flat.append(core.freeze(consume list))
+        }
+        var points = core.buffer<core.Buffer<ottotext.QuadraticPoint>>(capacity: docs.count)
+        for _ in 0..<docs.count { points.append(core.buffer<ottotext.QuadraticPoint>(capacity: 32)) }
+        for k in 0..<flat[main].count() {
+            // Curves are cut into as many parts as the hardest master needs.
+            var cuts = core.buffer<Int>(capacity: 8)
+            for m in 0..<docs.count {
+                let own = curve_cuts(flat[m][k].nodes.span(), self.tolerance)
+                if m == 0 { cuts = consume own } else { for i in 0..<core.min(cuts.count(), own.count()) { cuts[i] = core.max(cuts[i], own[i]) } }
+            }
+            let plan = core.freeze(consume cuts)
+            for m in 0..<docs.count { quadratic_contour(flat[m][k].nodes.span(), Placement(), self.tolerance, self.reversed, &points[m], exact: true, plan: .some(plan)) }
+        }
+        for m in 0..<docs.count { if points[m].count() != points[main].count() { return .err(problem(.invalid, "The masters of this glyph have different points")) } }
+        if points[main].count() > max_font_glyphs { return .err(problem(.limit, "This glyph has too many points")) }
+        let box = bounds(points[main].span())
+        // Components can move along an axis, but not change their size.
+        var composite = base.contours.count() == 0 && base.components.count() > 0
+        var parts = core.buffer<ottotext.GlyphPart>(capacity: base.components.count())
+        var places = core.buffer<core.Array<(Int, Int)>>(capacity: docs.count)
+        for m in 0..<docs.count {
+            guard let g = docs[m].glyph(id) else { continue }
+            var row = core.buffer<(Int, Int)>(capacity: g.components.count())
+            for i in 0..<g.components.count() {
+                guard let number = self.numbers.get(g.components[i].base) else { if m == main { self.missing += 1 }; continue }
+                let p = g.components[i].place
+                let q = base.components[i].place
+                let part = ottotext.GlyphPart(glyph: number.pointee, dx: rounded(p.dx), dy: rounded(p.dy), xx: p.xx, xy: p.xy, yx: p.yx, yy: p.yy)
+                if !part.fits() || core.abs(p.xx - q.xx) + core.abs(p.xy - q.xy) + core.abs(p.yx - q.yx) + core.abs(p.yy - q.yy) > 0.00006 { composite = false }
+                row.append((part.dx, part.dy))
+                if m == main { parts.append(part) }
+            }
+            places.append(core.freeze(consume row))
+        }
+        var depth = 0
+        if composite && parts.count() > 0 {
+            part_depth(docs[main], base, 0, &depth)?
+            return .ok(VaryingShape(shape: Shape(points: core.freeze(core.replace(&points[main], core.buffer<ottotext.QuadraticPoint>(capacity: 0))), parts: core.freeze(consume parts), box: box, depth: depth), places: core.freeze(consume places)))
+        }
+        places.clear()
+        for m in 0..<docs.count {
+            var row = core.buffer<(Int, Int)>(capacity: points[m].count())
+            for p in points[m].span() { row.append((p.x, p.y)) }
+            places.append(core.freeze(consume row))
+        }
+        return .ok(VaryingShape(shape: Shape(points: core.freeze(core.replace(&points[main], core.buffer<ottotext.QuadraticPoint>(capacity: 0))), parts: empty_array<ottotext.GlyphPart>(), box: box, depth: 0), places: core.freeze(consume places)))
+    }
+}
+func part_depth(_ d: borrowing Document, _ g: borrowing Glyph, _ level: Int, _ depth: inout Int) -> Result<(), Problem> {
+    if level > max_part_depth { return .err(problem(.invalid, "The components of this glyph contain each other")) }
+    depth = core.max(depth, level)
+    for p in g.components.span() { if let id = d.find(p.base), let base = d.glyph(id) { part_depth(d, base, level + 1, &depth)? } }
+    return .ok(())
+}
+func glyph_variations(_ b: borrowing Blend, _ used: ReadSpan<Int>, _ places: core.Array<core.Array<(Int, Int)>>, _ advances: ReadSpan<Int>) -> Result<core.Array<u8>, Problem> {
+    let n = places[used[0]].count()
+    // Four more points stand for the edges of the glyph. The second one is the advance width.
+    let total = n + 4
+    var columns = core.buffer<core.Buffer<Int>>(capacity: 2 * b.order.count())
+    for _ in 0..<(2 * b.order.count()) { columns.append(core.buffer<Int>(capacity: total)) }
+    var values = core.buffer_repeating<f64>(0.0, count: used.count)
+    for axis in 0..<2 {
+        for i in 0..<total {
+            for m in 0..<used.count {
+                let p = places[used[m]]
+                values[m] = f64(if i < n { if axis == 0 { p[i].0 } else { p[i].1 } } else if i == n + 1 && axis == 0 { advances[used[m]] } else { 0 })
+            }
+            let parts = rounded_differences(b, values.span())
+            for k in 0..<parts.count() { columns[2 * k + axis].append(parts[k]) }
+        }
+    }
+    var headers = writer()?
+    var body = writer()?
+    var count = 0
+    for k in 1..<b.order.count() {
+        var some = false
+        for axis in 0..<2 { for v in columns[2 * k + axis].span() { if v != 0 { some = true } } }
+        if !some { continue }
+        let start = body.count()
+        body.byte(0)
+        for axis in 0..<2 { put_deltas(&body, columns[2 * k + axis].span()) }
+        if body.count() - start > 65535 { return .err(problem(.limit, "This glyph has too many points")) }
+        // Without its own ends, a region runs from the default to its peak.
+        var ends = false
+        for r in b.regions[k].span() { if r.peak != 0.0 && (r.lower != core.min(0.0, r.peak) || r.upper != core.max(0.0, r.peak)) { ends = true } }
+        headers.half(body.count() - start)
+        headers.half(0x8000 | 0x2000 | (if ends { 0x4000 } else { 0 }))
+        for r in b.regions[k].span() { headers.half(short_fraction(r.peak)) }
+        if ends { for r in b.regions[k].span() { headers.half(short_fraction(r.lower)) }; for r in b.regions[k].span() { headers.half(short_fraction(r.upper)) } }
+        count += 1
+    }
+    if count == 0 { return .ok(empty_array<u8>()) }
+    if count > 4095 || headers.count() > 65000 { return .err(problem(.limit, "The font has too many masters")) }
+    var w = writer()?
+    w.half(count)
+    w.half(4 + headers.count())
+    w.bytes(finished(&headers)?.span())
+    w.bytes(finished(&body)?.span())
+    w.align()
+    return finished(&w)
+}
+func put_deltas(_ w: inout ottotext.TableWriter, _ list: ReadSpan<Int>) {
+    var at = 0
+    while at < list.count {
+        let small = list[at] >= -128 && list[at] < 128
+        var end = at + 1
+        if list[at] == 0 {
+            while end < list.count && end - at < 64 && list[end] == 0 { end += 1 }
+            w.byte(0x80 | (end - at - 1))
+        } else {
+            // A single zero costs less inside a run than a run of its own.
+            while end < list.count && end - at < 64 && (list[end] >= -128 && list[end] < 128) == small && !(list[end] == 0 && (end + 1 == list.count || list[end + 1] == 0)) { end += 1 }
+            w.byte((if small { 0 } else { 0x40 }) | (end - at - 1))
+            for v in list[at..<end] { if small { w.byte(v) } else { w.half(v) } }
+        }
+        at = end
+    }
+}
+func variation_table(_ tables: inout core.Buffer<ottotext.FontTable>, _ axes: Int, _ glyphs: ReadSpan<core.Array<u8>>) -> Result<(), Problem> {
+    var w = writer()?
+    let data = 20 + 4 * (glyphs.count + 1)
+    w.word(0x10000)
+    w.half(axes)
+    w.half(0)
+    w.word(data)
+    w.half(glyphs.count)
+    w.half(1)
+    w.word(data)
+    var place = 0
+    for g in glyphs { w.word(place); place += g.count() }
+    w.word(place)
+    for g in glyphs { w.bytes(g.span()) }
+    return add_table(&tables, "gvar", &w)
+}
+func put_fixed(_ w: inout ottotext.TableWriter, _ v: f64) { w.word(rounded(v * 65536.0)) }
+func axis_tag(_ a: Axis) -> Int {
+    let b = text.bytes(a.tag.view())
+    return (Int(b[0]) << 24) | (Int(b[1]) << 16) | (Int(b[2]) << 8) | Int(b[3])
+}
+func axis_tables(_ tables: inout core.Buffer<ottotext.FontTable>, _ space: Designspace) -> Result<(), Problem> {
+    let n = space.axes.count()
+    var w = writer()?
+    w.word(0x10000)
+    for v in [16, 2, n, 20, space.instances.count(), 4 + 4 * n] { w.half(v) }
+    for i in 0..<n {
+        let a = space.axes[i]
+        w.word(axis_tag(a))
+        for v in [a.minimum, a.usual, a.maximum] { put_fixed(&w, v) }
+        w.half(0)
+        w.half(first_own_name + i)
+    }
+    for i in 0..<space.instances.count() {
+        w.half(first_own_name + n + i)
+        w.half(0)
+        for k in 0..<n { put_fixed(&w, core.max(space.axes[k].minimum, core.min(space.axes[k].maximum, space.axes[k].user(space.instances[i].place[k])))) }
+    }
+    add_table(&tables, "fvar", &w)?
+
+    var bent = false
+    var spread = writer()?
+    spread.word(0x10000)
+    spread.half(0)
+    spread.half(n)
+    for a in space.axes.span() {
+        var points = core.buffer<(Int, Int)>(capacity: 8)
+        points.append((-16384, -16384))
+        for step in 0..<2 {
+            for m in a.map.span() {
+                if m.0 <= a.minimum || m.0 >= a.maximum || m.0 == a.usual || (m.0 > a.usual) != (step == 1) { continue }
+                let from = (m.0 - a.usual) / (if step == 0 { a.usual - a.minimum } else { a.maximum - a.usual })
+                let point = (short_fraction(from), short_fraction(a.normal(m.1)))
+                if point.0 <= points[points.count() - 1].0 || point.0 >= 16384 { continue }
+                points.append(point)
+                if point.0 != point.1 { bent = true }
+            }
+            points.append(if step == 0 { (0, 0) } else { (16384, 16384) })
+        }
+        spread.half(points.count())
+        for p in points.span() { spread.half(p.0); spread.half(p.1) }
+    }
+    if bent { add_table(&tables, "avar", &spread)? }
+
+    var style = writer()?
+    style.word(0x10001)
+    style.half(8)
+    style.half(n)
+    style.word(20)
+    style.half(0)
+    style.word(0)
+    // Without an axis value to name, the style is the one in the names of the font.
+    style.half(2)
+    for i in 0..<n { style.word(axis_tag(space.axes[i])); style.half(first_own_name + i); style.half(i) }
+    return add_table(&tables, "STAT", &style)
+}

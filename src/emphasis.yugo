@@ -1,0 +1,117 @@
+import core
+import text
+
+public enum EmphasisMark: core.Equatable {
+    case dot
+    case circle
+    case double_circle
+    case triangle
+    case sesame
+}
+// A small mark beside each character: above lines, to the right of columns, and below lines of Chinese.
+public struct Emphasis: core.Equatable {
+    public var mark: EmphasisMark = .dot
+    public var open: Bool = false
+    // Without its own color, a mark takes the color of the text.
+    public var ink: Ink? = .none
+}
+public func parse_emphasis(_ name: text.View) -> Emphasis? {
+    let bytes = text.bytes(name)
+    let open = bytes.count > 5 && core.bytes_equal(bytes[0..<5], core.string_bytes("open-"))
+    guard case .ok(let rest) = text.validate(if open { bytes[5..<bytes.count] } else { bytes }) else { return .none }
+    if text.equal(rest, text.literal("dot")) { return .some(Emphasis(mark: .dot, open: open)) }
+    if text.equal(rest, text.literal("circle")) { return .some(Emphasis(mark: .circle, open: open)) }
+    if text.equal(rest, text.literal("double-circle")) { return .some(Emphasis(mark: .double_circle, open: open)) }
+    if text.equal(rest, text.literal("triangle")) { return .some(Emphasis(mark: .triangle, open: open)) }
+    if text.equal(rest, text.literal("sesame")) { return .some(Emphasis(mark: .sesame, open: open)) }
+    return .none
+}
+func emphasis_text(_ code: Int) -> StaticString {
+    switch code {
+        case 0x25e6: return "◦"
+        case 0x25cf: return "●"
+        case 0x25cb: return "○"
+        case 0x25c9: return "◉"
+        case 0x25ce: return "◎"
+        case 0x25b2: return "▲"
+        case 0x25b3: return "△"
+        case 0xfe45: return "﹅"
+        case 0xfe46: return "﹆"
+        default: return "•"
+    }
+}
+extension Emphasis {
+    func code() -> Int {
+        switch self.mark {
+            case .dot: return if self.open { 0x25e6 } else { 0x2022 }
+            case .circle: return if self.open { 0x25cb } else { 0x25cf }
+            case .double_circle: return if self.open { 0x25ce } else { 0x25c9 }
+            case .triangle: return if self.open { 0x25b3 } else { 0x25b2 }
+            case .sesame: return if self.open { 0xfe46 } else { 0xfe45 }
+        }
+    }
+}
+
+func takes_emphasis(_ u: Unit) -> Bool {
+    return u.emphasis != 0 && !u.skip && !u.hard && u.bidi != bidi_ws && (properties(u.code).flags & flag_unemphasized) == 0
+}
+
+// Lay out marks as readings of one character each. Text with its own reading keeps only that.
+func mark_emphasis(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>) -> Result<(), ShapeError> {
+    var wanted = false
+    for u in work.units.span() { if u.emphasis != 0 { wanted = true; break } }
+    if !wanted { return .ok(()) }
+    let alloc = core.system_allocator()
+    var all = allocate<Reading>(work.units.count(), alloc)?
+    var made = allocate<Reading>(1, alloc)?
+    var codes = allocate<Int>(1, alloc)?
+    var next = 0
+    var k = 0
+    while k < work.units.count() {
+        if next < work.readings.count() && work.readings[next].first == k {
+            append(&all, work.readings[next])?
+            k = work.readings[next].end
+            next += 1
+            continue
+        }
+        let u = work.units[k]
+        if takes_emphasis(u) {
+            let size = core.max(u.size, u.combined) * 0.5
+            var found = -1
+            for i in 0..<made.count() {
+                if codes[i] == u.emphasis && made[i].size == size && made[i].language == u.language &&
+                    made[i].preferred == u.preferred { found = i; break }
+            }
+            if found < 0 {
+                let mark = text.literal(emphasis_text(u.emphasis))
+                let styles = [StyleSpan(range: text.ByteRange(start: 0, end: text.byte_count(mark)),
+                    language_tag: u.language, preferred_face: u.preferred)]
+                var none = paragraph_cache(max_plans: 0)?
+                let layout = build_layout(&none, mark, fonts: fonts, styles: core.read_span(styles),
+                    inline_extent: f64(max_surface_pixels), writing_mode: work.mode, size: size)?
+                found = made.count()
+                append(&codes, u.emphasis)?
+                append(&made, Reading(
+                    source: core.map_error(text.share(core.map_error(text.copy(mark, allocator: alloc), text_error)?), text_error)?,
+                    layout: layout, size: size, language: u.language, preferred: u.preferred, mark: true,
+                    below: work.mode == .horizontal_tb && (u.language == tag("ZHS ") || u.language == tag("ZHT ")), first: k, end: k + 1))?
+            }
+            var reading = made[found]
+            reading.first = k
+            reading.end = k + 1
+            append(&all, reading)?
+        }
+        k += 1
+    }
+    work.readings = consume all
+    return .ok(())
+}
+func painted_style(_ p: borrowing Paragraph, _ run: borrowing VisualRun, _ cluster: Int) -> StyleSpan {
+    var style = style_at(p, if run.generated() { run.paint_at } else { run.source.start + cluster })
+    if run.mark, let emphasis = style.emphasis {
+        style.bold = false
+        style.italic = false
+        if let own = emphasis.ink { style.ink = .some(own) }
+    }
+    return style
+}

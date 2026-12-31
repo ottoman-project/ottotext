@@ -1,0 +1,32 @@
+// The interpreter cannot embed a font this large, so only the native test modes include this file.
+import core
+import test
+import text
+
+@test
+func punctuation_edits_match_cold_layout() {
+    let data = core.static_bytes(#embed_bytes("fonts/source-han/SourceHanSansSC-Regular.otf"))
+    let bytes = test.expect_some(core.try_copy_span_to_buffer(data, allocator: core.system_allocator()))
+    let fonts = [test.expect_ok(load_face(consume bytes))]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var reused = 0
+    for choice in [PunctuationSpacing.adjacent, .edges] {
+        let base = test.expect_ok(layout_session(text.literal("漢漢漢。「漢」\n漢A漢、「漢」漢。漢"), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 70.0, size: 20.0, punctuation: choice, autospace: true))
+        for n in 0..<4 {
+            let value = text.literal(["」", "\n", "A", ""][n])
+            let source = base.source()
+            var at = 0
+            while at < source.byte_count() {
+                let next = test.expect_ok(text.scalar_at(source.view(), at: at)).next
+                var editor = base
+                let p = test.expect_ok(editor.replace(text.ByteRange(start: at, end: if n == 3 { next } else { at }), value))
+                expect_layout(p, test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+                    styles: styles.span(), inline_extent: 70.0, size: 20.0, punctuation: choice, autospace: true)))
+                reused += editor.stats().reused_lines
+                at = next
+            }
+        }
+    }
+    assert(reused > 0)
+}

@@ -1,0 +1,162 @@
+import core
+import text
+
+public enum PunctuationSpacing: core.Equatable {
+    case full
+    // Remove the blank half between neighboring marks. A closing mark that would not fit
+    // at the end of a line loses its blank half too.
+    case adjacent
+    // Also remove the blank halves at both edges of every line.
+    case edges
+}
+public func parse_punctuation_spacing(_ name: text.View) -> PunctuationSpacing? {
+    if text.equal(name, text.literal("full")) { return .some(.full) }
+    if text.equal(name, text.literal("adjacent")) { return .some(.adjacent) }
+    if text.equal(name, text.literal("edges")) { return .some(.edges) }
+    return .none
+}
+
+const side_none: Int = 0
+const side_closing: Int = 1
+const side_opening: Int = 2
+const side_middle: Int = 3
+const side_space: Int = 4
+
+struct SideRecord {
+    let unit: Unit
+    let side: Int
+}
+
+func punctuation_candidate(_ u: Unit) -> Bool {
+    if u.skip || u.level % 2 == 1 { return false }
+    if u.code == 0x3000 { return true }
+    let line = scalar_props(u.code).line
+    return line == lb_op || line == lb_cl || line == lb_cp || line == lb_qu || u.code == 0xff1a || u.code == 0xff1b ||
+        u.code == 0x30fb || u.code == 0xb7 || u.code == 0x2027
+}
+
+// Regional designs place the same comma at a corner or in the center, so look at the ink.
+func punctuation_side(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ u: Unit)
+    -> Result<Int, ShapeError> {
+    let index = worker_index(&work, fonts, u)?
+    let shape = work.plans[index].worker.shape_with_cache(split_text(input, u.start, u.end)?, allow_gpu: false,
+        source_offset: u.start)?
+    let em = shape.face.units_per_em()
+    if shape.glyphs.count() != 1 || shape.advance != em || shape.glyphs[0].missing { return .ok(side_none) }
+    if u.code == 0x3000 { return .ok(side_space) }
+    let glyph = shape.glyphs[0]
+    var outline = Outline(keep_all: true, edges: allocate<Edge>(32, core.system_allocator())?, tolerance: f64(em) / 256.0)
+    if shape.face.has_table(tag("glyf")) { tt_outline(shape.face, glyph.id, &outline)? }
+    else { cff_outline(shape.face, glyph.id, &outline)? }
+    if outline.edges.count() == 0 { return .ok(side_none) }
+    var low = f64(em) * 4.0
+    var high = -low
+    for edge in outline.edges.span() {
+        // The first contour starts by closing an empty one at the origin.
+        if edge.a[0] == edge.b[0] && edge.a[1] == edge.b[1] { continue }
+        for end in 0..<2 {
+            let p = if end == 0 { edge.a } else { edge.b }
+            let along = if u.upright { -(p[1] + f64(glyph.y_offset)) } else { p[0] + f64(glyph.x_offset) }
+            low = core.min(low, along)
+            high = core.max(high, along)
+        }
+    }
+    let half = f64(em / 2)
+    let line = scalar_props(u.code).line
+    if low >= 0.0 && high <= half { return .ok(if line == lb_op { side_none } else { side_closing }) }
+    if low >= half && high <= f64(em) { return .ok(if line == lb_op || line == lb_qu { side_opening } else { side_none }) }
+    return .ok(if low >= half * 0.5 && high <= half * 1.5 { side_middle } else { side_none })
+}
+
+func ideograph(_ u: Unit) -> Bool {
+    let script = scalar_props(u.code).script
+    if u.skip || (scalar_props(u.code).flags & flag_east) == 0 { return false }
+    return script == script_han || script == script_hiragana || script == script_katakana || u.code == 0x30fc
+}
+func letter_or_digit(_ u: Unit) -> Bool {
+    let props = scalar_props(u.code)
+    if u.skip || u.upright || (props.flags & flag_east) != 0 { return false }
+    if (properties(u.code).flags & 32) != 0 { return true }
+    return (props.line == lb_al || props.line == lb_hl || props.line == lb_sa) && props.script != script_common &&
+        props.script != script_inherited && props.script != script_han && props.script != script_hiragana &&
+        props.script != script_katakana && props.script != script_hangul
+}
+
+func space_punctuation(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>,
+    _ dirty: text.ByteRange) -> Result<(), ShapeError> {
+    if work.punctuation == .full && !work.autospace { return .ok(()) }
+    var trimming = work.punctuation != .full
+    if let entries = work.features {
+        // These features already space neighboring marks.
+        for entry in entries.span() {
+            if (entry.tag == tag("chws") || entry.tag == tag("vchw")) && entry.value != 0 { trimming = false }
+        }
+    }
+    if trimming {
+        var known = allocate<SideRecord>(8, work.units.allocator())?
+        for k in 0..<work.units.count() {
+            let u = work.units[k]
+            if let change = work.edit, change.reusable && (u.start < dirty.start || u.start >= dirty.end) { continue }
+            work.units[k].side = side_none
+            if !punctuation_candidate(u) { continue }
+            var side = -1
+            for entry in known.span() {
+                if entry.unit.code == u.code && u.end - u.start == entry.unit.end - entry.unit.start &&
+                    same_run(entry.unit, u) { side = entry.side; break }
+            }
+            if side < 0 {
+                side = punctuation_side(&work, input, fonts, u)?
+                // A feature range can give the same mark another shape elsewhere.
+                if let _ = work.features {} else { append(&known, SideRecord(unit: u, side: side))? }
+            }
+            work.units[k].side = side
+        }
+    }
+    for k in 0..<work.units.count() {
+        work.units[k].trimmed = false
+        work.units[k].gap = 0
+        let u = work.units[k]
+        if u.level % 2 == 1 { continue }
+        if trimming && u.side == side_opening && k > 0 {
+            let v = work.units[k - 1]
+            // The larger square keeps its blank half when a closing mark meets an opening one.
+            work.units[k].trimmed = v.level == u.level && v.side != side_none && (v.side != side_closing || u.size <= v.size)
+        }
+        if k + 1 == work.units.count() { continue }
+        let v = work.units[k + 1]
+        if v.level != u.level { continue }
+        if trimming && u.side == side_closing {
+            work.units[k].trimmed = v.side == side_closing || v.side == side_middle || v.side == side_space ||
+                (v.side == side_opening && v.size > u.size)
+        }
+        if work.autospace && ((ideograph(u) && letter_or_digit(v)) || (letter_or_digit(u) && ideograph(v))) {
+            // An eighth of the ideograph, in the font units of the glyph that carries it.
+            let em = if ideograph(u) { u.size } else { v.size }
+            work.units[k].gap = Int(core.floor(em / 8.0 * f64(fonts[u.face].units_per_em()) / u.size + 0.5))
+        }
+    }
+    return .ok(())
+}
+
+func trims(_ work: borrowing LayoutWork, _ u: Unit, _ first: Bool, _ last: Bool, _ squeeze: Bool) -> Bool {
+    if u.side == side_opening && first { return work.punctuation == .edges }
+    if u.side == side_closing && last { return squeeze || work.punctuation == .edges }
+    return u.trimmed
+}
+func edge_width(_ work: borrowing LayoutWork, _ fonts: ReadSpan<FontFace>, _ u: Unit, _ first: Bool, _ last: Bool,
+    _ squeeze: Bool) -> f64 {
+    let trim = trims(work, u, first, last, squeeze)
+    if trim == u.trimmed && (!last || u.gap == 0) { return u.width }
+    let em = fonts[u.face].units_per_em()
+    let scale = u.size / f64(em)
+    var width = u.width
+    if last { width -= f64(u.gap) * scale }
+    if trim != u.trimmed { width += (if trim { -1.0 } else { 1.0 }) * f64(em / 2) * scale }
+    return width
+}
+// Line breaks and spaces hang past the last visible unit.
+func content_end(_ units: ReadSpan<Unit>, _ a: Int, _ b: Int) -> Int {
+    var end = b
+    while end > a && (units[end - 1].hard || units[end - 1].skip || units[end - 1].code == 32) { end -= 1 }
+    return end
+}

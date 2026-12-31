@@ -1,0 +1,29 @@
+import core
+
+// A new paragraph starts after a line break of bidi class B. A line separator stays inside its paragraph.
+func opens_paragraph(_ units: ReadSpan<Unit>, _ at: Int) -> Bool {
+    return at == 0 || (units[at - 1].hard && units[at - 1].bidi == bidi_b)
+}
+// Set the room for the line that starts at this unit. A negative indent moves every line but the first.
+func begin_line(_ work: inout LayoutWork, _ start: Int) {
+    if work.indent == 0.0 { return }
+    let opens = opens_paragraph(work.units.span(), start)
+    work.line_indent = if opens { core.max(0.0, work.indent) } else { core.max(0.0, -work.indent) }
+    work.extent = work.full_extent - work.line_indent
+}
+// The left or upper edge of the current line. In right-to-left text the indent is on the other side.
+func line_offset(_ work: borrowing LayoutWork, _ a: Int) -> f64 {
+    if work.line_indent == 0.0 { return 0.0 }
+    let count = work.units.count()
+    let base = if a < count { work.units[a].base } else if count > 0 { work.units[count - 1].base } else { 0 }
+    return if base % 2 == 1 { 0.0 } else { work.line_indent }
+}
+func line_top(_ work: borrowing LayoutWork, _ start: Int, _ height: f64) -> f64 {
+    let top = next_line_top(work.lines.span(), work.line_spacing, height)
+    return if work.lines.count() > 0 && opens_paragraph(work.units.span(), start) { top + work.paragraph_spacing } else { top }
+}
+// Lines after an edit can be reused only if they still open, or still continue, a paragraph.
+func opening_changed(_ work: borrowing LayoutWork, _ first: Int, _ old: ReadSpan<Unit>, _ at: Int) -> Bool {
+    if work.indent == 0.0 { return false }
+    return opens_paragraph(work.units.span(), first) != opens_paragraph(old, unit_at(old, 0, old.count, at))
+}

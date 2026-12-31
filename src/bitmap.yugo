@@ -1,0 +1,248 @@
+import core
+
+const corner_low: Int = 0 // y is the bottom of the image.
+const corner_centered: Int = 1 // The font gives no y.
+const corner_high: Int = 2 // y is the top of the image.
+struct BitmapGlyph {
+    let table: Int = 0
+    let corner: Int = 0
+    let offset: Int
+    let length: Int
+    let ppem: Int
+    // A left corner of the image, in strike pixels from the glyph origin.
+    let x: Int
+    let y: Int
+    let mirrored: Bool
+}
+const max_strikes: Int = 256
+const max_image_samples: Int = 16
+const max_index_subtables: Int = 4096
+
+extension FontFace {
+    public func has_bitmaps() -> Bool { return self.has_table(tag("sbix")) || self.has_table(tag("CBDT")) }
+    public func has_color() -> Bool { return self.has_color_layers() || self.has_color_paints() || self.has_bitmaps() }
+
+    func bitmap_glyph(_ glyph: Int, _ pixels: f64) -> Result<BitmapGlyph?, ShapeError> {
+        if !self.has_table(tag("sbix")) { return self.stored_bitmap(glyph, pixels) }
+        let sbix = self.table(tag("sbix"))?
+        let count = sbix.u32(4)?
+        if count > max_strikes { return .err(failure(.limit, 4)) }
+        var best = -1
+        var size = 0
+        for i in 0..<count {
+            let strike = sbix.u32(8 + i * 4)?
+            let ppem = sbix.u16(strike)?
+            if ppem == 0 || glyph >= self.glyph_count() { return .err(failure(.invalid_font, strike)) }
+            if sbix.u32(strike + 4 + glyph * 4)? == sbix.u32(strike + 8 + glyph * 4)? { continue }
+            let enough = f64(ppem) >= pixels
+            if best < 0 || (if f64(size) >= pixels { enough && ppem < size } else { ppem > size }) {
+                best = strike
+                size = ppem
+            }
+        }
+        if best < 0 { return .ok(.none) }
+        var id = glyph
+        var mirrored = false
+        // Follow at most one borrowed image reference to bound cycles between glyphs.
+        for step in 0..<2 {
+            let start = sbix.u32(best + 4 + id * 4)?
+            let end = sbix.u32(best + 8 + id * 4)?
+            if end < start + 8 || !sbix.contains(best + start, end - start) { return .err(failure(.invalid_font, best)) }
+            let kind = sbix.u32(best + start + 4)?
+            if kind == tag("png ") {
+                let y = sbix.i16(best + start + 2)?
+                return .ok(.some(BitmapGlyph(table: tag("sbix"), corner: if y == 0 { corner_centered } else { corner_low },
+                    offset: best + start + 8, length: end - start - 8, ppem: size, x: sbix.i16(best + start)?, y: y, mirrored: mirrored)))
+            }
+            if (kind != tag("flip") && kind != tag("dupe")) || step == 1 { break }
+            mirrored = kind == tag("flip")
+            id = sbix.u16(best + start + 8)?
+            if id >= self.glyph_count() { return .err(failure(.invalid_font, best + start + 8)) }
+        }
+        return .err(failure(.unsupported_font, best))
+    }
+
+    // CBLC finds the images of a CBDT table. Each strike lists ranges of glyphs, and each range has its own layout.
+    func stored_bitmap(_ glyph: Int, _ pixels: f64) -> Result<BitmapGlyph?, ShapeError> {
+        let cblc = self.table(tag("CBLC"))?
+        let count = cblc.u32(4)?
+        if count > max_strikes { return .err(failure(.limit, 4)) }
+        var best: BitmapGlyph? = .none
+        for i in 0..<count {
+            let p = 8 + i * 48
+            let ppem = read_byte(cblc, p + 45)?
+            if ppem == 0 { return .err(failure(.invalid_font, p)) }
+            if glyph < cblc.u16(p + 40)? || glyph > cblc.u16(p + 42)? { continue }
+            if let known = best {
+                let enough = f64(ppem) >= pixels
+                if !(if f64(known.ppem) >= pixels { enough && ppem < known.ppem } else { ppem > known.ppem }) { continue }
+            }
+            if let found = self.strike_bitmap(cblc, p, glyph, ppem)? { best = .some(found) }
+        }
+        return .ok(best)
+    }
+    func strike_bitmap(_ cblc: Reader, _ strike: Int, _ glyph: Int, _ ppem: Int) -> Result<BitmapGlyph?, ShapeError> {
+        let list = cblc.u32(strike)?
+        let count = cblc.u32(strike + 8)?
+        if count > max_index_subtables { return .err(failure(.limit, strike + 8)) }
+        for i in 0..<count {
+            let first = cblc.u16(list + i * 8)?
+            if glyph < first || glyph > cblc.u16(list + i * 8 + 2)? { continue }
+            let p = list + cblc.u32(list + i * 8 + 4)?
+            let kind = cblc.u16(p)?
+            var at = 0
+            var end = 0
+            if kind == 1 || kind == 3 {
+                let q = p + 8 + (glyph - first) * (if kind == 1 { 4 } else { 2 })
+                at = if kind == 1 { cblc.u32(q)? } else { cblc.u16(q)? }
+                end = if kind == 1 { cblc.u32(q + 4)? } else { cblc.u16(q + 2)? }
+            } else if kind == 2 {
+                let size = cblc.u32(p + 8)?
+                at = (glyph - first) * size
+                end = at + size
+            } else if kind == 4 || kind == 5 {
+                let start = if kind == 4 { p + 12 } else { p + 24 }
+                let stride = if kind == 4 { 4 } else { 2 }
+                let listed = cblc.u32(start - 4)?
+                if !cblc.contains(start, listed * stride) { return .err(failure(.invalid_font, p)) }
+                var lo = 0
+                var hi = listed
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if cblc.u16(start + mid * stride)? < glyph { lo = mid + 1 } else { hi = mid }
+                }
+                if lo == listed || cblc.u16(start + lo * stride)? != glyph { continue }
+                if kind == 4 {
+                    at = cblc.u16(start + lo * 4 + 2)?
+                    end = cblc.u16(start + lo * 4 + 6)?
+                } else {
+                    let size = cblc.u32(p + 8)?
+                    at = lo * size
+                    end = at + size
+                }
+            } else { return .err(failure(.unsupported_font, p)) }
+            if end < at { return .err(failure(.invalid_font, p)) }
+            if end == at { continue }
+            let form = cblc.u16(p + 2)?
+            if form < 17 || form > 19 || (form == 19 && kind != 2 && kind != 5) { return .err(failure(.unsupported_font, p + 2)) }
+            let cbdt = self.table(tag("CBDT"))?
+            let place = cblc.u32(p + 4)? + at
+            if !cbdt.contains(place, end - at) { return .err(failure(.invalid_font, p + 4)) }
+            // Both sizes of metrics begin with the height, the width and the upper left corner.
+            let head = if form == 17 { 5 } else if form == 18 { 8 } else { 0 }
+            let size = cbdt.u32(place + head)?
+            if size > end - at - head - 4 { return .err(failure(.invalid_font, place)) }
+            let x = if form == 19 { read_byte(cblc, p + 14)? } else { read_byte(cbdt, place + 2)? }
+            let y = if form == 19 { read_byte(cblc, p + 15)? } else { read_byte(cbdt, place + 3)? }
+            return .ok(.some(BitmapGlyph(table: tag("CBDT"), corner: corner_high, offset: place + head + 4, length: size, ppem: ppem,
+                x: if x > 127 { x - 256 } else { x }, y: if y > 127 { y - 256 } else { y }, mirrored: false)))
+        }
+        return .ok(.none)
+    }
+}
+
+func image_channel(_ image: borrowing PixelImage, _ x: Int, _ y: Int, _ mirrored: Bool, _ c: Int) -> f64 {
+    if x < 0 || y < 0 || x >= image.width || y >= image.height { return 0.0 }
+    let column = if mirrored { image.width - 1 - x } else { x }
+    return f64(image.rgba[(y * image.width + column) * 4 + c])
+}
+
+func bitmap_corner(_ face: borrowing FontFace, _ glyph: BitmapGlyph, _ size: f64, _ height: Int) -> Result<Point, ShapeError> {
+    let scale = size / f64(glyph.ppem)
+    var y = -f64(glyph.y + height) * scale
+    if glyph.corner == corner_high { y = -f64(glyph.y) * scale }
+    if glyph.corner == corner_centered {
+        // Apple's emoji store no offset. Center their square between the line's ascent and descent.
+        let hhea = face.table(tag("hhea"))?
+        let middle = f64(hhea.i16(4)? + hhea.i16(6)?) * 0.5 / f64(face.units_per_em())
+        y = -middle * size - f64(height) * scale * 0.5
+    }
+    return .ok([f64(glyph.x) * scale, y])
+}
+
+// Draw one image as a mask that carries its own pixels. Upright text snaps images to whole
+// pixels, so a strike drawn at its own size stays sharp.
+func bitmap_mask(_ face: borrowing FontFace, _ glyph: BitmapGlyph, _ size: f64, _ phase: Point, _ linear: Transform,
+    _ snap: Bool) -> Result<GlyphMask, ShapeError> {
+    let image = decode_png(face.table(glyph.table)?.slice(glyph.offset, glyph.length)?)?
+    let corner = bitmap_corner(face, glyph, size, image.height)?
+    let scale = size / f64(glyph.ppem)
+    var x = corner[0]
+    var y = corner[1]
+    if snap {
+        x = core.floor(x + 0.5)
+        y = core.floor(y + 0.5)
+    }
+    return image_mask(image, Transform(xx: scale, yy: scale, tx: x, ty: y).then(linear)
+        .then(Transform(tx: phase[0], ty: phase[1])), glyph.mirrored)
+}
+// Without sharp edges, an enlarged image fades out around its border.
+func image_mask(_ image: borrowing PixelImage, _ place: Transform, _ mirrored: Bool, sharp: Bool = false) -> Result<GlyphMask, ShapeError> {
+    let determinant = place.xx * place.yy - place.xy * place.yx
+    if !(core.abs(determinant) > 1.0e-9) {
+        return .ok(GlyphMask(left: 0, top: 0, width: 0, height: 0, coverage: freeze(blank_mask(0, 0)?)?))
+    }
+    var low: Point = place.apply([0.0, 0.0])
+    var high = low
+    for n in 1..<4 {
+        let p = place.apply([if n == 2 { 0.0 } else { f64(image.width) }, if n == 1 { 0.0 } else { f64(image.height) }])
+        for axis in 0..<2 {
+            low[axis] = core.min(low[axis], p[axis])
+            high[axis] = core.max(high[axis], p[axis])
+        }
+    }
+    if !(core.abs(low[0]) < f64(max_mask_pixels) && core.abs(low[1]) < f64(max_mask_pixels) &&
+        high[0] - low[0] < f64(max_mask_pixels) && high[1] - low[1] < f64(max_mask_pixels)) { return .err(failure(.limit, 0)) }
+    // Absorb rounding noise that would add an empty row or column.
+    let left = Int(core.floor(low[0] + 1.0e-6))
+    let top = Int(core.floor(low[1] + 1.0e-6))
+    let width = Int(core.ceil(high[0] - 1.0e-6)) - left
+    let height = Int(core.ceil(high[1] - 1.0e-6)) - top
+    var coverage = blank_mask(width, height)?
+    if width * height > max_mask_pixels / 4 { return .err(failure(.limit, 0)) }
+    var pixels = blank_mask(width * 4, height)?
+    let inverse = Transform(xx: place.yy / determinant, xy: -place.xy / determinant,
+        yx: -place.yx / determinant, yy: place.xx / determinant)
+    // Average several samples per pixel when shrinking, so thin details survive.
+    let shrink = core.max(core.abs(inverse.xx) + core.abs(inverse.xy), core.abs(inverse.yx) + core.abs(inverse.yy))
+    let samples = core.max(if sharp { 4 } else { 1 }, core.min(max_image_samples, Int(core.ceil(shrink - 1.0e-6))))
+    if width * height > max_raster_work / (samples * samples) { return .err(failure(.limit, 0)) }
+    let share = 1.0 / f64(samples * samples)
+    for row in 0..<height {
+        for column in 0..<width {
+            var sum = [0.0; 4]
+            for j in 0..<samples {
+                for i in 0..<samples {
+                    let dx = f64(left + column) + (f64(i) + 0.5) / f64(samples) - place.tx
+                    let dy = f64(top + row) + (f64(j) + 0.5) / f64(samples) - place.ty
+                    let u = inverse.xx * dx + inverse.xy * dy - 0.5
+                    let v = inverse.yx * dx + inverse.yy * dy - 0.5
+                    if sharp && !(u >= -0.5 && v >= -0.5 && u < f64(image.width) - 0.5 && v < f64(image.height) - 0.5) { continue }
+                    let iu = core.floor(u)
+                    let iv = core.floor(v)
+                    let fu = u - iu
+                    let fv = v - iv
+                    let px = Int(iu)
+                    let py = Int(iv)
+                    if px < -1 || py < -1 || px >= image.width || py >= image.height { continue }
+                    let x0 = if sharp { core.max(px, 0) } else { px }
+                    let y0 = if sharp { core.max(py, 0) } else { py }
+                    let x1 = if sharp { core.min(px + 1, image.width - 1) } else { px + 1 }
+                    let y1 = if sharp { core.min(py + 1, image.height - 1) } else { py + 1 }
+                    for c in 0..<4 {
+                        let upper = image_channel(image, x0, y0, mirrored, c) * (1.0 - fu) +
+                            image_channel(image, x1, y0, mirrored, c) * fu
+                        let lower = image_channel(image, x0, y1, mirrored, c) * (1.0 - fu) +
+                            image_channel(image, x1, y1, mirrored, c) * fu
+                        sum[c] += upper * (1.0 - fv) + lower * fv
+                    }
+                }
+            }
+            let at = row * width + column
+            for c in 0..<4 { pixels[at * 4 + c] = u8(core.min(255, Int(sum[c] * share + 0.5))) }
+            coverage[at] = pixels[at * 4 + 3]
+        }
+    }
+    return .ok(GlyphMask(left: left, top: top, width: width, height: height, coverage: freeze(consume coverage)?,
+        color: .some(freeze(consume pixels)?)))
+}

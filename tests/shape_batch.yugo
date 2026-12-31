@@ -1,0 +1,125 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+func same(_ a: borrowing ottotext.ShapedRun, _ b: borrowing ottotext.ShapedRun) -> Bool {
+    if a.advance != b.advance || a.glyphs.count() != b.glyphs.count() {
+        return false
+    }
+    for i in 0..<a.glyphs.count() {
+        if a.glyphs[i] != b.glyphs[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func all_printable_pairs(
+    _ cpu: inout ottotext.ShapeWorker,
+    _ worker: inout ottotext.ShapeWorker,
+    _ required: Bool
+) -> Bool {
+    var bytes = core.buffer<u8>(capacity: 2 * 95 * 95)
+    var ranges = core.buffer<text.ByteRange>(capacity: 95 * 95)
+    for a in 32..<127 {
+        for b in 32..<127 {
+            let start = bytes.count()
+            bytes.append(u8(a))
+            bytes.append(u8(b))
+            ranges.append(text.ByteRange(start: start, end: start + 2))
+        }
+    }
+    guard case .ok(let source) = text.validate(bytes.span()),
+        case .ok(let results) = worker.shape_batch(source, ranges: ranges.span()),
+        results.count() == ranges.count() else {
+        return false
+    }
+    var gpu_runs = 0
+    for i in 0..<ranges.count() {
+        guard case .ok(let part) = text.slice(source, range: ranges[i]),
+            case .ok(let expected) = cpu.shape(part), same(results[i], expected) else {
+            return false
+        }
+        if results[i].backend != .cpu {
+            gpu_runs += 1
+        }
+    }
+    io.print_line(
+        "GPU shaped \(gpu_runs) of \(results.count()) runs"
+    )
+    return !required || gpu_runs > 0
+}
+
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc), args.count() == 2 ||
+        args.count() == 3, case .ok(let path) = text.validate(args[1].span()),
+        case .ok(let bytes) = io.read_file(
+            path,
+            max_bytes: ottotext.max_font_bytes,
+            allocator: alloc
+        ), case .ok(let face) = ottotext.load_face(consume bytes),
+        case .ok(let cpu_plan) = ottotext.prepare_shape(
+            face,
+            options: ottotext.ShapeOptions(script: .latin, direction: .ltr)
+        ), case .ok(var cpu) = ottotext.shape_worker(cpu_plan),
+        case .ok(let plan) = ottotext.prepare_shape(
+            face,
+            options: ottotext.ShapeOptions(shaping: .gpu, script: .latin, direction: .ltr)
+        ), case .ok(var worker) = ottotext.shape_worker(plan) else {
+        return 1
+    }
+    let required = args.count() == 3
+    if required {
+        guard case .ok(let arg) = text.validate(args[2].span()),
+            text.equal(arg, text.literal("--require-gpu")) else {
+            return 2
+        }
+    }
+    // Kerning across the first range boundary would change A.
+    let source = text.literal("AVToffé")
+    let ranges = [
+        text.ByteRange(start: 0, end: 1),
+        text.ByteRange(start: 1, end: 4),
+        text.ByteRange(start: 2, end: 4),
+        text.ByteRange(start: 0, end: 4),
+        text.ByteRange(start: 4, end: 6),
+        text.ByteRange(start: 6, end: 8),
+        text.ByteRange(start: 8, end: 8),
+        text.ByteRange(start: 0, end: 4)
+    ]
+    let parts = core.read_span(ranges)
+    guard case .ok(let batch) = worker.shape_batch(source, ranges: parts), batch.count() ==
+        parts.count, case .ok(let reference) = cpu.shape_batch(source, ranges: parts),
+        case .ok(let empty) = worker.shape_batch(source, ranges: parts[0..<0]), empty.count() ==
+        0 else {
+        return 1
+    }
+    for i in 0..<parts.count {
+        guard case .ok(let part) = text.slice(source, range: parts[i]),
+            case .ok(let expected) = cpu.shape(part),
+            case .ok(let single) = ottotext.shape_prepared(plan, part), same(batch[i], expected),
+            same(reference[i], expected), same(single, expected), single.backend ==
+            batch[i].backend, reference[i].backend == .cpu else {
+            return 1
+        }
+        let eligible = i < 4 || i == 7
+        if (!eligible && batch[i].backend != .cpu) || (
+            eligible && required && batch[i].backend == .cpu
+        ) {
+            io.eprint_line("Unexpected backend for range \\(i)")
+            return 1
+        }
+    }
+    let invalid = [text.ByteRange(start: 0, end: 7)]
+    guard case .err(_) = worker.shape_batch(source, ranges: core.read_span(invalid)) else {
+        return 1
+    }
+    if !all_printable_pairs(&cpu, &worker, required) {
+        return 1
+    }
+    io.print_line("Batched and individual shaping agree")
+    return 0
+}

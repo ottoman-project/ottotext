@@ -1,0 +1,9 @@
+[package]
+name = "system_fonts"
+version = "0.1.0"
+kind = "library"
+yugo = "0.1"
+description = "Installed font lookup for OttoText. Needs native/system_fonts.m on macOS and native/linux/system_fonts.c on Linux"
+
+[dependencies]
+ottotext = { path = "../.." }

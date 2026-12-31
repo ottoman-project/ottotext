@@ -1,0 +1,55 @@
+import core
+import test
+import text
+
+@test
+func edits_around_objects_match_cold_layout() {
+    let fonts = [variable_latin_face()]
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl] {
+        let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 13), object: .some(InlineObject(width: 30.0, height: 42.0, descent: 9.0)))]
+        var editor = test.expect_ok(layout_session(text.literal("AB \u{FFFC} CD\u{FFFC} E"), fonts: core.read_span(fonts),
+            styles: core.read_span(styles), inline_extent: 70.0, writing_mode: mode, size: 20.0))
+        for edit in [(0, 0, "Q"), (4, 7, ""), (2, 2, "\u{FFFC}"), (0, 1, "")] {
+            let p = test.expect_ok(editor.replace(text.ByteRange(start: edit.0, end: edit.1), text.literal(edit.2)))
+            let kept = editor.styles()
+            let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts), styles: kept.span(),
+                inline_extent: 70.0, writing_mode: mode, size: 20.0))
+            expect_layout(p, cold)
+            let a = test.expect_ok(p.object_boxes())
+            let b = test.expect_ok(cold.object_boxes())
+            assert(a.count() == b.count() && a.count() > 0)
+            for i in 0..<a.count() {
+                assert(a[i].offset == b[i].offset && a[i].bounds.width == 30.0 && a[i].bounds.height == 42.0)
+                assert(core.abs(a[i].bounds.x - b[i].bounds.x) < 0.001 && core.abs(a[i].bounds.y - b[i].bounds.y) < 0.001)
+            }
+        }
+    }
+    let bad = [StyleSpan(range: text.ByteRange(start: 0, end: 3), object: .some(InlineObject(width: 0.0, height: 5.0)))]
+    test.expect_equal(test.expect_err(layout_paragraph(text.literal("\u{FFFC}"), fonts: core.read_span(fonts),
+        styles: core.read_span(bad), width: 70.0, size: 20.0)).kind, ErrorKind.limit)
+}
+
+func expect_length(_ data: StaticString, _ length: f64, _ closed: Bool) {
+    let path = test.expect_ok(parse_text_path(text.literal(data)))
+    assert(core.abs(path.length - length) < length * 0.0005 && path.closed == closed)
+}
+@test
+func paths_read_every_svg_command() {
+    expect_length("M0,0 30 40", 50.0, false)
+    expect_length("m10-10h20v20H10Z", 80.0, true)
+    let half = 314.1592653589793
+    expect_length("M0 100A100 100 0 01200 100", half, false)
+    expect_length("M0 100a50 50 0 0 1 200 0", half, false)
+    expect_length("M100 0a100 100 0 1 0 0 200 100 100 0 1 0 0-200z", half * 2.0, true)
+    expect_length("M0 0C0 55.228 44.772 100 100 100S200 55.228 200 0", half, false)
+    expect_length("M0 0Q50 0 100 0T200 0t1e2 0", 300.0, false)
+    for bad in ["", "M 0 0", "L 0 0 1 1", "M 0 0 L 1", "M 0 0 X 1 1", "M 0 0 L 9 9 M 3 3 L 4 4", "M 0 0 H 9 Z H 3", "M 0 0 L nan 1",
+        "M 0 0 A 1 1 0 2 0 3 3"] {
+        let _ = test.expect_err(parse_text_path(text.literal(bad)))
+    }
+    let ring = test.expect_ok(parse_text_path(text.literal("M100 0a100 100 0 1 1 0 200 100 100 0 1 1 0-200z")))
+    for turns in [0.25, 1.25, -0.75] {
+        let f = ring.frame(ring.length * turns, 3.0)
+        assert(core.abs(f.tx - 200.0) < 0.01 && core.abs(f.ty - 100.0) < 0.05 && core.abs(f.yx - 1.0) < 0.001)
+    }
+}

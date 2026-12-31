@@ -1,0 +1,251 @@
+import core
+import io
+import system
+import text
+import ottofont
+
+const usage_text: StaticString = """
+    Usage: ottofont [FONT]
+           ottofont info FONT
+           ottofont script FILE [FONT]
+    Without a command, the font opens in a window. info lists the glyphs of a font. script runs editing commands, one on each line.
+    """
+
+func words(_ line: text.View) -> core.Array<text.String> {
+    var out = core.buffer<text.String>(capacity: 4)
+    let b = text.bytes(line)
+    var at = 0
+    while at < b.count {
+        while at < b.count && b[at] <= 32 { at += 1 }
+        let first = at
+        while at < b.count && b[at] > 32 { at += 1 }
+        if at > first, case .ok(let word) = text.slice(line, range: text.ByteRange(start: first, end: at)) { out.append(ottofont.own(word)) }
+    }
+    return core.freeze(consume out)
+}
+func is_word(_ value: text.String, _ wanted: StaticString) -> Bool { return text.equal(value.view(), text.literal(wanted)) }
+func number(_ value: text.String) -> Result<f64, ottofont.Problem> {
+    guard let n = core.parse_float64(text.bytes(value.view())) else { return .err(bad("A number was expected")) }
+    return .ok(n)
+}
+extension Session {
+    func find(_ name: text.String) -> Result<Int, ottofont.Problem> {
+        guard let id = self.editor.document.find(name) else { return .err(bad("There is no glyph with this name")) }
+        return .ok(id)
+    }
+    func at(_ kind: ottofont.EventKind, _ x: f64, _ y: f64, _ w: core.Array<text.String>) -> ottofont.Event {
+        let v = self.editor.view
+        var shift = false
+        var clicks = 1
+        for word in w.span() { if is_word(word, "shift") { shift = true }; if is_word(word, "double") { clicks = 2 } }
+        return ottofont.Event(kind: kind, x: v.x + x * v.scale, y: v.y - y * v.scale, shift: shift, clicks: clicks)
+    }
+    mutating func run(_ w: core.Array<text.String>, _ rest: text.View) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        let verb = w[0]
+        let n = w.count()
+        find_image(&self)
+        if is_word(verb, "rename") && n == 3 { return self.editor.document.rename(self.find(w[1])?, w[2]) }
+        if is_word(verb, "delete") && n == 2 { return self.editor.document.remove(self.find(w[1])?) }
+        if is_word(verb, "add") && n == 3 {
+            _ = self.editor.document.add(ottofont.blank_glyph(w[1], width: number(w[2])?))?
+            return .ok(())
+        }
+        if is_word(verb, "width") && n == 3 {
+            let id = self.find(w[1])?
+            guard let old = self.editor.document.glyph(id) else { return .err(bad("There is no such glyph")) }
+            var g = old
+            g.width = number(w[2])?
+            return self.editor.document.replace(id, g)
+        }
+        if is_word(verb, "ascender") && n == 2 {
+            var info = self.editor.document.info()
+            info.ascender = number(w[1])?
+            return self.editor.document.set_info(info)
+        }
+        if is_word(verb, "undo") && n == 1 { return if self.editor.document.undo() { .ok(()) } else { .err(bad("Nothing to undo")) } }
+        if is_word(verb, "redo") && n == 1 { return if self.editor.document.redo() { .ok(()) } else { .err(bad("Nothing to redo")) } }
+        if is_word(verb, "save") && n == 1 { return self.save(false) }
+        if is_word(verb, "overwrite") && n == 1 { return self.save(true) }
+        if is_word(verb, "append-line-to") && n == 2 {
+            guard case .ok(_) = io.write_file(w[1].view(), core.string_bytes("\n"), mode: .append, allocator: core.system_allocator()) else { return .err(bad("The file could not be written")) }
+            return .ok(())
+        }
+        if is_word(verb, "copy-file") && n == 3 {
+            guard case .ok(let bytes) = io.read_file(w[1].view(), max_bytes: 1 << 24, allocator: core.system_allocator()) else { return .err(bad("The file could not be read")) }
+            guard case .ok(_) = io.write_file(w[2].view(), bytes.span(), mode: .truncate, allocator: core.system_allocator()) else { return .err(bad("The file could not be written")) }
+            return .ok(())
+        }
+        if is_word(verb, "reload") && n == 1 {
+            if self.reload() { _ = self.refresh() }
+            return .ok(())
+        }
+        if is_word(verb, "export") && n == 2 { io.eprint_line("\(self.export(w[1].view())?)"); return .ok(()) }
+        if is_word(verb, "export-variable") && n == 2 { io.eprint_line("\(self.export_variable(w[1].view())?)"); return .ok(()) }
+        if is_word(verb, "save-as") && n == 2 { return self.save_as(w[1].view()) }
+        if is_word(verb, "shift-all") && n == 3 {
+            let place = ottofont.Placement(dx: number(w[1])?, dy: number(w[2])?)
+            var list = core.buffer<(Int, ottofont.Glyph)>(capacity: self.editor.document.order().count())
+            for id in self.editor.document.order().span() {
+                guard let old = self.editor.document.glyph(id), old.contours.count() > 0 else { continue }
+                list.append((id, ottofont.placed(old, place)))
+            }
+            return self.editor.document.replace_all(list.span())
+        }
+        if is_word(verb, "open") && n == 2 { self.editor.open(self.find(w[1])?); return .ok(()) }
+        if is_word(verb, "size") && n == 3 { self.editor.resize(number(w[1])?, number(w[2])?); return .ok(()) }
+        if is_word(verb, "view") && n == 4 {
+            self.editor.view = ottofont.View(scale: number(w[1])?, x: number(w[2])?, y: number(w[3])?)
+            return .ok(())
+        }
+        if is_word(verb, "click") && n >= 3 {
+            let x = number(w[1])?
+            let y = number(w[2])?
+            self.editor.handle(self.at(.down, x, y, w))
+            self.editor.handle(self.at(.up, x, y, w))
+            return .ok(())
+        }
+        if (is_word(verb, "drag") || is_word(verb, "hold")) && n >= 5 {
+            let x = number(w[1])?
+            let y = number(w[2])?
+            let dx = number(w[3])? - x
+            let dy = number(w[4])? - y
+            self.editor.handle(self.at(.down, x, y, w))
+            for i in 1...4 { self.editor.handle(self.at(.drag, x + dx * f64(i) / 4.0, y + dy * f64(i) / 4.0, w)) }
+            if is_word(verb, "drag") { self.editor.handle(self.at(.up, x + dx, y + dy, w)) }
+            return .ok(())
+        }
+        if is_word(verb, "menu") && n >= 2 {
+            for item in menu_items().span() { if text.equal(rest, text.literal(item.title)) { self.run_command(item.run); return .ok(()) } }
+            return .err(bad("There is no such menu item"))
+        }
+        if is_word(verb, "refresh") && n == 1 { _ = self.refresh(); return .ok(()) }
+        // Click where the letter with this number and the next one meet, past accents, and drag by a number of points.
+        if is_word(verb, "pair") && (n == 2 || n == 3) {
+            _ = self.refresh()
+            let i = Int(number(w[1])?)
+            if i < 0 || i + 1 >= self.editor.strip.count() { return .err(bad("The sample text has no such pair")) }
+            let right = self.editor.strip[i].right
+            if right >= self.editor.strip.count() { return .err(bad("The sample text has no such pair")) }
+            let x = self.editor.strip_place(right)
+            let by = if n == 3 { number(w[2])? } else { 0.0 }
+            let y = self.editor.height - 50.0
+            self.editor.handle(ottofont.Event(kind: .down, x: x, y: y))
+            if n == 3 { for k in 1...4 { self.editor.handle(ottofont.Event(kind: .drag, x: x + by * f64(k) / 4.0, y: y)); _ = self.refresh() } }
+            self.editor.handle(ottofont.Event(kind: .up, x: x + by, y: y))
+            return if core.is_some(self.editor.pair) { .ok(()) } else { .err(bad("These letters cannot be kerned")) }
+        }
+        if is_word(verb, "arrow") && n >= 2 { self.editor.handle(ottofont.Event(kind: .arrow, shift: n > 2, code: Int(number(w[1])?))); return .ok(()) }
+        if is_word(verb, "location") && n >= 2 {
+            var place = core.buffer<f64>(capacity: n - 1)
+            for i in 1..<n { place.append(number(w[i])?) }
+            if case .some(let f) = borrow self.family, f.pointee.space.axes.count() != n - 1 { return .err(bad("Every axis needs a value")) }
+            return self.show_place(core.freeze(consume place))
+        }
+        if (is_word(verb, "panel-to") || is_word(verb, "panel-from")) && n == 3 {
+            let p: Panel = if is_word(w[1], "features") { .features } else if is_word(w[1], "kerning") { .kerning } else if is_word(w[1], "groups") { .groups } else { .info }
+            let now = self.panel_text(p)?
+            if is_word(verb, "panel-to") {
+                guard case .ok(_) = io.write_file(w[2].view(), text.bytes(now.view()), mode: .truncate, allocator: core.system_allocator()) else { return .err(bad("The file could not be written")) }
+                return .ok(())
+            }
+            guard case .ok(let source) = io.read_text_file(w[2].view(), max_bytes: 1 << 24, allocator: core.system_allocator()) else { return .err(bad("The file could not be read")) }
+            return self.apply_panel(p, source.view(), now.view())
+        }
+        if is_word(verb, "place") && n == 2 { return place_image(&self, w[1].view()) }
+        if is_word(verb, "trace") && n == 1 { return trace_placed(&self) }
+        if is_word(verb, "trace") && n == 2 { return trace_file(&self, w[1].view()) }
+        if is_word(verb, "import-svg") && n == 2 { return self.import_svg(w[1].view()) }
+        if is_word(verb, "export-svg") && n == 2 { return self.export_svg(w[1].view()) }
+        if is_word(verb, "slide") && n == 3 { self.slide(Int(number(w[1])?), number(w[2])?); return .ok(()) }
+        if is_word(verb, "sample") { self.editor.sample = ottofont.own(rest); return .ok(()) }
+        let fields: [(StaticString, ottofont.Field); 17] = [("name", .name), ("unicode", .codes), ("advance", .width), ("left", .left), ("right", .right), ("x", .x), ("y", .y), ("search", .search), ("part", .part), ("kern", .kern), ("first-group", .first_group), ("second-group", .second_group), ("stroke", .stroke), ("offset", .offset), ("corners", .corners), ("slant", .slant), ("layer", .layer)]
+        for f in fields {
+            if !is_word(verb, f.0) { continue }
+            self.editor.handle(ottofont.Event(kind: .field, code: Int(f.1.raw_value()), value: .some(ottofont.own(rest))))
+            return if self.editor.message.byte_count() == 0 { .ok(()) } else { .err(ottofont.Problem(kind: .invalid, detail: "The field refused this", file: .some(self.editor.message))) }
+        }
+        if (is_word(verb, "snapshot") || is_word(verb, "dark-snapshot")) && n == 2 {
+            _ = self.refresh()
+            self.update_others()
+            find_image(&self)
+            return write_snapshot(self.editor.scene(), w[1].view(), self.editor.width, self.editor.height, is_word(verb, "dark-snapshot"))
+        }
+        return .err(bad("This command is not known"))
+    }
+}
+func fail(_ problem: ottofont.Problem) -> Int { io.eprint_line("\(problem.describe())"); return 1 }
+func created(_ path: text.View) -> Result<Session, ottofont.Problem> uses system.Files, system.Entropy {
+    let source = ottofont.create_ufo(path)?
+    var s = new_session()
+    s.source = .ufo(consume source)
+    return .ok(consume s)
+}
+func after_word(_ line: text.View) -> text.View from line {
+    let b = text.bytes(line)
+    var at = 0
+    var end = b.count
+    while at < end && b[at] <= 32 { at += 1 }
+    while at < end && b[at] > 32 { at += 1 }
+    while at < end && b[at] <= 32 { at += 1 }
+    while end > at && b[end - 1] <= 32 { end -= 1 }
+    guard case .ok(let rest) = text.slice(line, range: text.ByteRange(start: at, end: end)) else { return line }
+    return rest
+}
+func run_script(_ file: text.View, _ font: text.View?) -> Int uses system.Files, system.Entropy {
+    guard case .ok(let source) = io.read_text_file(file, max_bytes: 1 << 24, allocator: core.system_allocator()) else { io.eprint_line("The script could not be read"); return 1 }
+    var session: Session? = .none
+    if let path = font {
+        switch open_session(path) { case .err(let e): return fail(e); case .ok(let o): session = .some(consume o) }
+    }
+    let b = text.bytes(source.view())
+    var first = 0
+    var line = 0
+    for i in 0...b.count {
+        if i < b.count && b[i] != 10 { continue }
+        line += 1
+        guard case .ok(let part) = text.slice(source.view(), range: text.ByteRange(start: first, end: i)) else { return 1 }
+        first = i + 1
+        let w = words(part)
+        if w.count() == 0 || text.bytes(w[0].view())[0] == b'#' { continue }
+        var result: Result<(), ottofont.Problem> = .err(bad("Open or create a font first"))
+        if is_word(w[0], "new") && w.count() == 2 {
+            switch created(w[1].view()) { case .err(let e): result = .err(e); case .ok(let s): session = .some(consume s); result = .ok(()) }
+        } else { switch inout session { case .some(let s): result = s.pointee.run(w, after_word(part)); case .none: {} } }
+        if case .err(let e) = result { io.eprint_line("\(file):\(line): \(e.describe())"); return 1 }
+    }
+    return 0
+}
+func show_info(_ path: text.View) -> Int uses system.Files, system.Entropy {
+    if is_foreign(path) { return fail(bad("First open this file in OttoFont, which makes a UFO of it")) }
+    switch open_session(path) {
+        case .err(let e): return fail(e)
+        case .ok(let o):
+            let info = o.editor.document.info()
+            io.print_line("\(info.family) \(info.style), \(o.editor.document.order().count()) glyphs, \(info.units) units per em")
+            for id in o.editor.document.order().span() {
+                guard let g = o.editor.document.glyph(id) else { continue }
+                io.print_line("\(g.name)\t\(g.width)\t\(g.contours.count())\t\(g.components.count())")
+            }
+            return 0
+    }
+}
+func main() -> Int {
+    guard case .ok(let raw) = system.Environment.arguments(allocator: core.system_allocator()) else { return 1 }
+    var arguments = core.buffer<text.String>(capacity: 4)
+    for a in raw.span() {
+        guard case .ok(let view) = text.validate(a.span()) else { io.eprint_line("An argument is not UTF-8"); return 2 }
+        arguments.append(ottofont.own(view))
+    }
+    let n = arguments.count()
+    if n == 1 { return run_window(new_session()) }
+    if n == 2 && arguments[1].byte_count() > 0 && text.bytes(arguments[1].view())[0] != b'-' {
+        switch open_session(arguments[1].view()) { case .err(let e): return fail(e); case .ok(let s): return run_window(consume s) }
+    }
+    if n == 3 && is_word(arguments[1], "info") { return show_info(arguments[2].view()) }
+    if (n == 3 || n == 4) && is_word(arguments[1], "script") {
+        let font = if n == 4 { arguments[3] } else { ottofont.named("") }
+        return run_script(arguments[2].view(), if n == 4 { .some(font.view()) } else { .none })
+    }
+    io.eprint_line("\(usage_text)")
+    return 2
+}

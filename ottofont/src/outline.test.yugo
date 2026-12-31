@@ -1,0 +1,106 @@
+import core
+import math
+import test
+
+func path_nodes(_ list: ReadSpan<(f64, f64, PointKind, Bool)>) -> core.Array<Node> {
+    var out = core.buffer<Node>(capacity: list.count)
+    for n in list { out.append(Node(x: n.0, y: n.1, kind: n.2, smooth: n.3)) }
+    return core.freeze(consume out)
+}
+// A circle-like shape that starts at a curve point, so that its last two control points wrap around.
+func round_shape() -> core.Array<Node> {
+    let list: [(f64, f64, PointKind, Bool); 12] = [(100.0, 0.0, .curve, true), (100.0, 55.0, .control, false), (55.0, 100.0, .control, false), (0.0, 100.0, .curve, true),
+        (-55.0, 100.0, .control, false), (-100.0, 55.0, .control, false), (-100.0, 0.0, .curve, true), (-100.0, -55.0, .control, false), (-55.0, -100.0, .control, false),
+        (0.0, -100.0, .curve, true), (55.0, -100.0, .control, false), (100.0, -55.0, .control, false)]
+    return path_nodes(core.read_span(list))
+}
+func square() -> core.Array<Node> {
+    let list: [(f64, f64, PointKind, Bool); 4] = [(0.0, 0.0, .line, false), (100.0, 0.0, .line, false), (100.0, 100.0, .line, false), (0.0, 100.0, .line, false)]
+    return path_nodes(core.read_span(list))
+}
+func quadratic_shape() -> core.Array<Node> {
+    let list: [(f64, f64, PointKind, Bool); 5] = [(0.0, 0.0, .line, false), (100.0, 0.0, .line, false), (120.0, 50.0, .control, false), (80.0, 90.0, .control, false), (0.0, 100.0, .quadratic, false)]
+    return path_nodes(core.read_span(list))
+}
+func expect_valid(_ nodes: ReadSpan<Node>) { if nodes.count > 0 { assert(core.is_none(contour_fault(nodes))) } }
+func expect_same_shape(_ a: ReadSpan<Node>, _ b: ReadSpan<Node>) {
+    for s in segments(a).span() {
+        for p in pieces(a, s).span() {
+            for i in 0...5 { assert(test.expect_some(nearest(b, p.at(f64(i) / 5.0))).distance < 0.05) }
+        }
+    }
+}
+
+func expect_insertion(_ shape: core.Array<Node>) {
+    for i in 0..<9 {
+        let angle = f64(i) * 0.698
+        let place = Spot(x: 30.0 + 200.0 * math.sin(angle), y: 20.0 + 200.0 * math.cos(angle))
+        let hit = test.expect_some(nearest(shape.span(), place))
+        let made = insert_point(shape.span(), hit)
+        expect_valid(made.0.span())
+        let p = made.0[made.1]
+        assert(p.kind != .control && spot(p).minus(hit.place).length() < 0.001)
+        expect_same_shape(shape.span(), made.0.span())
+        expect_same_shape(made.0.span(), shape.span())
+    }
+}
+@test
+func points_inserted_in_cubic_curves_keep_the_shape() { expect_insertion(round_shape()) }
+@test
+func points_inserted_in_lines_keep_the_shape() { expect_insertion(square()) }
+@test
+func points_inserted_in_quadratic_curves_keep_the_shape() { expect_insertion(quadratic_shape()) }
+
+@test
+func smooth_points_stay_smooth_when_a_handle_moves() {
+    let shape = round_shape()
+    let one_handle = [1]
+    let out = move_points(shape.span(), core.read_span(one_handle), Spot(x: 40.0, y: 0.0))
+    let p = spot(out[0])
+    let a = spot(out[1]).minus(p)
+    let b = spot(out[11]).minus(p)
+    assert(core.abs(a.x * b.y - a.y * b.x) < 60.0 && a.x * b.x + a.y * b.y < 0.0 && core.abs(b.length() - 55.0) < 1.0)
+    let point = [0]
+    let shifted = move_points(shape.span(), core.read_span(point), Spot(x: 7.0, y: 5.0))
+    for i in 0..<12 {
+        let expected = if i == 0 || i == 1 || i == 11 { Spot(x: 7.0, y: 5.0) } else { Spot() }
+        let d = spot(shifted[i]).minus(spot(shape[i]))
+        assert(d.x == expected.x && d.y == expected.y)
+    }
+}
+
+@test
+func deleting_points_joins_their_neighbors() {
+    let shape = round_shape()
+    for i in 0..<12 {
+        let chosen = [i]
+        let out = delete_points(shape.span(), core.read_span(chosen))
+        expect_valid(out.span())
+        test.expect_equal(out.count(), if i % 3 == 0 { 9 } else { 10 })
+    }
+    let everything = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    test.expect_equal(delete_points(shape.span(), core.read_span(everything)).count(), 0)
+    let open: [(f64, f64, PointKind, Bool); 6] = [(0.0, 0.0, .move, false), (10.0, 10.0, .line, false), (20.0, 30.0, .control, false), (40.0, 30.0, .control, false), (50.0, 0.0, .curve, true), (60.0, 0.0, .line, false)]
+    for shape in [path_nodes(core.read_span(open)), quadratic_shape(), square()] {
+        for mask in 1..<(1 << shape.count()) {
+            var chosen = core.buffer<Int>(capacity: 8)
+            for i in 0..<shape.count() { if (mask >> i) & 1 == 1 { chosen.append(i) } }
+            expect_valid(delete_points(shape.span(), chosen.span()).span())
+        }
+    }
+}
+
+@test
+func reversing_twice_changes_nothing() {
+    let open: [(f64, f64, PointKind, Bool); 5] = [(0.0, 0.0, .move, false), (20.0, 30.0, .control, false), (40.0, 30.0, .control, false), (50.0, 0.0, .curve, true), (60.0, 0.0, .line, false)]
+    for shape in [round_shape(), quadratic_shape(), square(), path_nodes(core.read_span(open))] {
+        let back = reverse_contour(shape.span())
+        expect_valid(back.span())
+        expect_same_shape(shape.span(), back.span())
+        assert(reverse_contour(back.span()) == shape)
+    }
+    assert(winding(square().span(), Spot(x: 50.0, y: 50.0)) == -winding(reverse_contour(square().span()).span(), Spot(x: 50.0, y: 50.0)))
+    assert(winding(square().span(), Spot(x: 50.0, y: 50.0)) != 0 && winding(round_shape().span(), Spot(x: 90.0, y: 90.0)) == 0)
+    let e = test.expect_some(contour_extent(round_shape().span(), .none))
+    assert(core.abs(e.left + 100.0) < 0.001 && core.abs(e.top - 100.0) < 0.001)
+}

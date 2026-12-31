@@ -1,0 +1,94 @@
+import core
+import test
+import text
+
+@test
+func spaced_truncated_edits_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let input = text.literal("one two office سلام عليكم five\nsix بسم الله seven eight nine\nten")
+    let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 14), letter_spacing: 2.5, word_spacing: 4.0),
+        StyleSpan(range: text.ByteRange(start: 14, end: 40), letter_spacing: 3.0, word_spacing: -1.0)]
+    for overflow in [TextOverflow.ellipsis, TextOverflow.clip] {
+        for limit in 1..<(if overflow == .ellipsis { 5 } else { 3 }) {
+            var editor = test.expect_ok(layout_session(input, fonts: core.read_span(fonts), styles: core.read_span(styles),
+                inline_extent: 110.0, size: 22.0, justification: .arabic, line_spacing: -4.0, max_lines: limit,
+                overflow: overflow))
+            var seed = 31 + limit
+            for n in 0..<3 {
+                let old = editor.source()
+                seed = (seed * 251 + 97) % 65521
+                var at = seed % (old.byte_count() + 1)
+                while !text.is_scalar_boundary(old.view(), at: at) { at -= 1 }
+                var end = at
+                if n % 2 == 0 && at < old.byte_count() { end = test.expect_ok(text.scalar_at(old.view(), at: at)).next }
+                let choices = ["ab", "بت", "\n", " ", ""]
+                let p = test.expect_ok(editor.replace(text.ByteRange(start: at, end: end), text.literal(choices[(n + limit) % 5])))
+                let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+                    styles: editor.styles().span(), inline_extent: 110.0, size: 22.0, justification: .arabic,
+                    line_spacing: -4.0, max_lines: limit, overflow: overflow))
+                expect_layout(p, cold)
+                assert(p.lines.count() <= limit)
+                if let hidden = p.elided {
+                    test.expect_equal(hidden, test.expect_some(cold.elided))
+                    test.expect_equal(hidden.start, p.lines[p.lines.count() - 1].source.end)
+                } else { test.expect_none(cold.elided) }
+            }
+        }
+    }
+}
+
+@test
+func ellipsis_has_no_source_and_carets_stop_at_the_cut() {
+    let fonts = [variable_latin_face()]
+    let red = Ink(red: 255, green: 0, blue: 0)
+    let input = text.literal("AAAAAAAAAAAAAAAAAAAA")
+    let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 20), ink: .some(red))]
+    let p = test.expect_ok(layout_paragraph(input, fonts: core.read_span(fonts), styles: core.read_span(styles),
+        width: 120.0, size: 24.0, max_lines: 1))
+    let cut = test.expect_some(p.elided).start
+    assert(cut > 0 && cut < 20 && p.lines[0].advance <= 120.0)
+    let mark = p.runs[p.runs.count() - 1]
+    assert(mark.ellipsis && mark.source.start == cut && mark.source.end == cut)
+    test.expect_equal(hit_test(p, x: 1000.0, y: 1.0).offset, cut)
+    test.expect_none(caret_rect(p, Caret(offset: cut + 1, affinity: .downstream)))
+    var cache = test.expect_ok(renderer())
+    let display = test.expect_ok(cache.display(p))
+    for stamp in display.stamps.span() { test.expect_equal(test.expect_some(stamp.ink).red, 255) }
+    let narrow = test.expect_ok(layout_paragraph(input, fonts: core.read_span(fonts), styles: core.read_span(styles),
+        width: 1.0, size: 24.0, max_lines: 1))
+    test.expect_equal(test.expect_some(narrow.elided).start, 0)
+    test.expect_equal(narrow.runs.count(), 1)
+    test.expect_equal(hit_test(narrow, x: 0.0, y: 1.0).offset, 0)
+}
+
+@test
+func overlapping_and_separated_lines_keep_navigation_order() {
+    let fonts = [variable_latin_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    for gap in [-1000.0, -6.0, 14.0] {
+        for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl] {
+            let p = test.expect_ok(layout_paragraph(text.literal("AB\nCD\nEF"), fonts: core.read_span(fonts),
+                styles: styles.span(), inline_extent: 200.0, writing_mode: mode, size: 32.0, line_spacing: gap))
+            for i in 1..<3 { assert(p.lines[i].top > p.lines[i - 1].top && p.lines[i].bottom >= p.lines[i - 1].bottom) }
+            let next: CaretMovement = if mode == .horizontal_tb { .down } else { .left }
+            let a = move_caret_visually(p, Caret(offset: 0, affinity: .downstream), movement: next)
+            test.expect_equal(a.offset, 3)
+            test.expect_equal(move_caret_visually(p, a, movement: next).offset, 6)
+        }
+    }
+}
+
+@test
+func invalid_spacing_and_line_limits_are_rejected() {
+    let fonts = [variable_latin_face()]
+    let input = text.literal("A")
+    for bad in [f64.infinity, 1.0e9] {
+        let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 1), letter_spacing: bad)]
+        test.expect_equal(test.expect_err(layout_paragraph(input, fonts: core.read_span(fonts),
+            styles: core.read_span(styles), width: 50.0, size: 20.0)).kind, ErrorKind.unsupported_run)
+        test.expect_equal(test.expect_err(layout_paragraph(input, fonts: core.read_span(fonts),
+            styles: core.buffer<StyleSpan>(capacity: 0).span(), width: 50.0, size: 20.0, line_spacing: bad)).kind, ErrorKind.limit)
+    }
+    test.expect_equal(test.expect_err(layout_paragraph(input, fonts: core.read_span(fonts),
+        styles: core.buffer<StyleSpan>(capacity: 0).span(), width: 50.0, size: 20.0, max_lines: -1)).kind, ErrorKind.limit)
+}

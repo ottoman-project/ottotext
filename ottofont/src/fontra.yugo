@@ -1,0 +1,333 @@
+import core
+import system
+import text
+
+public func import_fontra(_ path: text.View) -> Result<Converted, Problem> uses system.Files, system.Entropy {
+    let folder = open_folder(path)?
+    var made = read_fontra(folder, path)?
+    made.settle()?
+    return write_imported(made, path)
+}
+func json_file(_ folder: borrowing system.Directory, _ name: text.View) -> Result<Tree?, Problem> {
+    guard let bytes = read_entry(folder, name)? else { return .ok(.none) }
+    switch parse_tree(bytes, json: true) { case .ok(let t): return .ok(.some(t)); case .err(let e): return .err(about(e, name)) }
+}
+func table_rows(_ source: core.Array<u8>) -> Result<core.Array<core.Array<text.String>>, Problem> {
+    let d = source.span()
+    var rows = core.buffer<core.Array<text.String>>(capacity: 256)
+    var row = core.buffer<text.String>(capacity: 4)
+    var cell = core.buffer<u8>(capacity: 32)
+    var quoted = false
+    var line = 1
+    var p = 0
+    while p <= d.count {
+        let end = p == d.count
+        if quoted && !end {
+            if d[p] == b'"' { if p + 1 < d.count && d[p + 1] == b'"' { cell.append(b'"'); p += 1 } else { quoted = false } } else { if d[p] == 10 { line += 1 }; cell.append(d[p]) }
+            p += 1
+            continue
+        }
+        let b = if end { u8(10) } else { d[p] }
+        p += 1
+        if b == b'"' && cell.count() == 0 { quoted = true; continue }
+        if b == 13 { continue }
+        if b != b';' && b != 10 { cell.append(b); continue }
+        guard case .ok(let word) = text.validate(cell.span()) else { return .err(Problem(kind: .malformed, detail: "This table is not UTF-8 text", line: line)) }
+        row.append(own(word))
+        cell.clear()
+        if b == 10 { rows.append(core.freeze(core.replace(&row, core.buffer<text.String>(capacity: 4)))); line += 1 }
+    }
+    return .ok(core.freeze(consume rows))
+}
+func blank_row(_ r: core.Array<text.String>) -> Bool { return r.count() == 0 || r[0].byte_count() == 0 }
+
+struct FontraKerning {
+    var firsts: core.Buffer<(text.String, core.Array<text.String>)>
+    var seconds: core.Buffer<(text.String, core.Array<text.String>)>
+    var sources: core.Array<text.String>
+    var rows: core.Buffer<core.Array<text.String>>
+}
+func read_fontra_kerning(_ source: core.Array<u8>) -> Result<FontraKerning, Problem> {
+    let rows = table_rows(source)?
+    var out = FontraKerning(firsts: core.buffer<(text.String, core.Array<text.String>)>(capacity: 16), seconds: core.buffer<(text.String, core.Array<text.String>)>(capacity: 16), sources: empty_array<text.String>(), rows: core.buffer<core.Array<text.String>>(capacity: 64))
+    var part = named("")
+    // Only horizontal kerning. Older files have one list of groups for both sides.
+    var wanted = true
+    var i = 0
+    while i < rows.count() {
+        let r = rows[i]
+        i += 1
+        if blank_row(r) { part = named(""); continue }
+        if part.byte_count() == 0 {
+            part = r[0]
+            if same(part.view(), "TYPE") { if i < rows.count() && !blank_row(rows[i]) { wanted = same(rows[i][0].view(), "kern"); i += 1 } }
+            else if same(part.view(), "VALUES") {
+                if i >= rows.count() || rows[i].count() < 3 { return .err(Problem(kind: .malformed, detail: "The kerning names no sources", file: .some(named("kerning.csv")), line: i)) }
+                if wanted { out.sources = rows[i] }
+                i += 1
+            }
+            continue
+        }
+        if !wanted { continue }
+        if same(part.view(), "VALUES") { out.rows.append(r); continue }
+        var members = core.buffer<text.String>(capacity: r.count())
+        for k in 1..<r.count() { if r[k].byte_count() > 0 { members.append(r[k]) } }
+        let list = core.freeze(consume members)
+        if same(part.view(), "GROUPS1") { out.firsts.append((r[0], list)) } else if same(part.view(), "GROUPS2") { out.seconds.append((r[0], list)) }
+        else if same(part.view(), "GROUPS") {
+            if let g = after_start(r[0], "public.kern1.") { out.firsts.append((g, list)) } else if let g = after_start(r[0], "@MMK_L_") { out.firsts.append((g, list)) }
+            else if let g = after_start(r[0], "public.kern2.") { out.seconds.append((g, list)) } else if let g = after_start(r[0], "@MMK_R_") { out.seconds.append((g, list)) }
+        }
+    }
+    return .ok(consume out)
+}
+// Older files name groups in pairs as they are, with the side in front.
+func fontra_side(_ name: text.String, _ second: Bool) -> text.String {
+    if let g = after_start(name, if second { "public.kern2." } else { "public.kern1." }) { return at_name(g) }
+    if let g = after_start(name, if second { "@MMK_R_" } else { "@MMK_L_" }) { return at_name(g) }
+    return name
+}
+func fontra_axis(_ t: borrowing Tree, _ at: Int) -> Result<Axis, Problem> {
+    guard let name = t.words(at, "name"), let tag = t.words(at, "tag"), tag.byte_count() == 4 else { return .err(t.fail(at, "An axis needs a name and a tag of four characters")) }
+    let usual = t.amount(at, "defaultValue", 0.0)
+    var map = core.buffer<(f64, f64)>(capacity: 4)
+    var m = t.first(t.get(at, "mapping"))
+    while m >= 0 {
+        guard let from = t.number(t.item(m, 0)), let to = t.number(t.item(m, 1)) else { return .err(t.fail(at, "The map of an axis cannot be read")) }
+        map.append((from, to))
+        m = t.after(m)
+    }
+    var earlier = { [] (a: borrowing (f64, f64), b: borrowing (f64, f64)) -> Bool in return a.0 < b.0 }
+    core.sort(map.mutable_span(), &earlier)
+    for i in 1..<core.max(1, map.count()) { if map[i].0 <= map[i - 1].0 || map[i].1 <= map[i - 1].1 { return .err(t.fail(at, "The map of an axis must rise from each value to the next")) } }
+    // An axis with separate values only has its default here.
+    let steps = t.get(at, "values") >= 0
+    let low = if steps { usual } else { t.amount(at, "minValue", usual) }
+    let high = if steps { usual } else { t.amount(at, "maxValue", usual) }
+    if low > usual || usual > high { return .err(t.fail(at, "The default of an axis must be between its minimum and maximum")) }
+    return .ok(Axis(name: name, tag: tag, minimum: low, usual: usual, maximum: high, map: core.freeze(consume map)))
+}
+// Design values, with the default where the location says nothing.
+func fontra_place(_ t: borrowing Tree, _ location: Int, _ axes: ReadSpan<Axis>, _ base: core.Array<f64>?) -> core.Array<f64> {
+    var out = core.buffer<f64>(capacity: axes.count)
+    for i in 0..<axes.count {
+        var v = if let b = base { b[i] } else { axes[i].design(axes[i].usual) }
+        var at = t.first(location)
+        while at >= 0 { if t.key(at) == axes[i].name, let n = t.number(at) { v = n }; at = t.after(at) }
+        out.append(v)
+    }
+    return core.freeze(consume out)
+}
+func fontra_guides(_ t: borrowing Tree, _ node: Int) -> core.Array<Guide> {
+    var out = core.buffer<Guide>(capacity: 0)
+    var at = t.first(t.get(node, "guidelines"))
+    while at >= 0 {
+        var angle = t.amount(at, "angle", 0.0)
+        while angle < 0.0 { angle += 360.0 }
+        while angle > 360.0 { angle -= 360.0 }
+        out.append(Guide(x: .some(t.amount(at, "x", 0.0)), y: .some(t.amount(at, "y", 0.0)), angle: .some(angle), name: t.words(at, "name")))
+        at = t.after(at)
+    }
+    return core.freeze(consume out)
+}
+func fontra_glyph(_ t: borrowing Tree, _ node: Int, _ name: text.String, _ codes: core.Array<Int>, _ left_out: inout LeftOut) -> Glyph {
+    var g = blank_glyph(name, width: core.min(1.0e6, core.max(0.0, t.amount(node, "xAdvance", 0.0))))
+    g.codes = codes
+    var contours = core.buffer<Contour>(capacity: 4)
+    var at = t.first(t.get(t.get(node, "path"), "contours"))
+    while at >= 0 {
+        let shape = at
+        at = t.after(at)
+        var points = core.buffer<Node>(capacity: 16)
+        var quadratic = core.buffer<Bool>(capacity: 16)
+        var good = true
+        var p = t.first(t.get(shape, "points"))
+        while p >= 0 {
+            guard let x = t.number(t.get(p, "x")), let y = t.number(t.get(p, "y")), core.abs(x) <= 1.0e6, core.abs(y) <= 1.0e6 else { good = false; break }
+            let kind = t.get(p, "type")
+            let control = t.is_word(kind, "cubic") || t.is_word(kind, "quad")
+            points.append(Node(x: x, y: y, kind: if control { .control } else { .line }, smooth: !control && t.yes(p, "smooth")))
+            quadratic.append(t.is_word(kind, "quad"))
+            p = t.after(p)
+        }
+        let n = points.count()
+        if n == 0 && good { continue }
+        let closed = t.yes(shape, "isClosed")
+        // The control points before a point say which kind of curve ends there.
+        for i in 0..<n {
+            if points[i].kind == .control || (i == 0 && !closed) { continue }
+            let before = (i + n - 1) % n
+            if points[before].kind == .control { points[i].kind = if quadratic[before] { .quadratic } else { .curve } }
+        }
+        if good, let c = imported_contour(points.span(), closed) { contours.append(c) } else { left_out.contours += 1 }
+    }
+    var parts = core.buffer<Component>(capacity: 0)
+    at = t.first(t.get(node, "components"))
+    while at >= 0 {
+        let c = at
+        at = t.after(at)
+        guard let base = t.words(c, "name") else { continue }
+        let m = t.get(c, "transformation")
+        let middle = Spot(x: t.amount(m, "tCenterX", 0.0), y: t.amount(m, "tCenterY", 0.0))
+        // Fontra applies the slant before scaling and rotation.
+        var place = Placement(dx: -middle.x, dy: -middle.y)
+        let slant = Spot(x: t.amount(m, "skewX", 0.0), y: t.amount(m, "skewY", 0.0))
+        if slant.x != 0.0 || slant.y != 0.0 { place = place.then(placed_by(Spot(x: 1.0, y: 1.0), 0.0, slant, Spot())) }
+        place = place.then(placed_by(Spot(x: t.amount(m, "scaleX", 1.0), y: t.amount(m, "scaleY", 1.0)), t.amount(m, "rotation", 0.0), Spot(),
+            Spot(x: t.amount(m, "translateX", 0.0), y: t.amount(m, "translateY", 0.0)).plus(middle)))
+        if t.first(t.get(c, "location")) >= 0 { left_out.smart += 1 }
+        parts.append(Component(base: base, place: place))
+    }
+    var anchors = core.buffer<Anchor>(capacity: 0)
+    at = t.first(t.get(node, "anchors"))
+    while at >= 0 { anchors.append(Anchor(x: t.amount(at, "x", 0.0), y: t.amount(at, "y", 0.0), name: t.words(at, "name"))); at = t.after(at) }
+    g.contours = core.freeze(consume contours)
+    g.components = core.freeze(consume parts)
+    g.anchors = core.freeze(consume anchors)
+    g.guides = fontra_guides(t, node)
+    return g
+}
+func read_fontra(_ folder: borrowing system.Directory, _ path: text.View) -> Result<Imported, Problem> {
+    guard let t = json_file(folder, text.literal("font-data.json"))? else { return .err(Problem(kind: .missing, detail: "This Fontra folder has no font-data.json", file: .some(own(path)))) }
+    guard let characters = read_entry(folder, text.literal("glyph-info.csv"))? else { return .err(Problem(kind: .missing, detail: "This Fontra folder has no glyph-info.csv", file: .some(own(path)))) }
+    let facts = t.get(0, "fontInfo")
+    let family = t.words(facts, "familyName") ?? named("Unnamed")
+    let list = t.get(0, "axes")
+    var left_out = LeftOut()
+    var axis_list = core.buffer<Axis>(capacity: 4)
+    var at = t.first(if t.is_kind(list, .list) { list } else { t.get(list, "axes") })
+    while at >= 0 { axis_list.append(fontra_axis(t, at)?); at = t.after(at) }
+    let axes = core.freeze(consume axis_list)
+    at = t.first(t.get(list, "mappings"))
+    while at >= 0 { left_out.rules += 1; at = t.after(at) }
+    at = t.first(t.get(t.get(0, "conditionalSubstitutions"), "rules"))
+    while at >= 0 { left_out.rules += 1; at = t.after(at) }
+
+    let units = core.max(16.0, core.min(16384.0, t.amount(0, "unitsPerEm", 1000.0)))
+    var ids = core.buffer<text.String>(capacity: 4)
+    var places = core.buffer<core.Array<f64>>(capacity: 4)
+    var masters = core.buffer<ImportedMaster>(capacity: 4)
+    var main = -1
+    at = t.first(t.get(0, "sources"))
+    while at >= 0 {
+        let source = at
+        at = t.after(at)
+        let place = fontra_place(t, t.get(source, "location"), axes.span(), .none)
+        var here = !t.yes(source, "isSparse")
+        var usual = true
+        for i in 0..<axes.count() {
+            let middle = axes[i].design(axes[i].usual)
+            if place[i] != middle { usual = false; if axes[i].minimum == axes[i].maximum { here = false } }
+        }
+        if !here { left_out.layers += 1; continue }
+        let name = t.words(source, "name") ?? named("Regular")
+        var info = FontInfo(family: family, style: name, units: units)
+        let lines = t.get(source, "lineMetricsHorizontalLayout")
+        info.ascender = t.amount(t.get(lines, "ascender"), "value", units * 0.8)
+        info.descender = t.amount(t.get(lines, "descender"), "value", units * -0.2)
+        info.x_height = t.amount(t.get(lines, "xHeight"), "value", units * 0.5)
+        info.cap_height = t.amount(t.get(lines, "capHeight"), "value", units * 0.7)
+        info.guides = .some(fontra_guides(t, source))
+        if usual && main < 0 { main = masters.count() }
+        ids.append(t.key(source))
+        places.append(place)
+        masters.append(ImportedMaster(name: name, place: place, info: info, glyphs: empty_array<Glyph>(), slant: t.amount(source, "italicAngle", 0.0)))
+    }
+    if masters.count() == 0 && t.first(t.get(0, "sources")) < 0 {
+        let place = fontra_place(t, -1, axes.span(), .none)
+        ids.append(named(""))
+        places.append(place)
+        masters.append(ImportedMaster(name: named("Regular"), place: place, info: FontInfo(family: family, style: named("Regular"), units: units, ascender: units * 0.8, descender: units * -0.2, x_height: units * 0.5, cap_height: units * 0.7), glyphs: empty_array<Glyph>()))
+        main = 0
+    }
+    if main < 0 { return .err(Problem(kind: .unsupported, detail: "No source is at the default of every axis", file: .some(own(path)))) }
+
+    // The files of the glyphs say their names. Those that the table lacks are left from earlier.
+    var files = core.hash_map<text.String, text.String>(capacity: 256)
+    let glyphs = switch folder.directory(core.string_bytes("glyphs"), allocator: core.system_allocator()) { case .ok(let g): consume g; case .err(let e): return .err(disk_problem(e, text.literal("glyphs"), false)) }
+    var trees = core.buffer<Tree>(capacity: 256)
+    var found = core.hash_map<text.String, Int>(capacity: 256)
+    for file in files_with(glyphs, ".json")?.span() {
+        guard let glyph = json_file(glyphs, file.view())? else { continue }
+        guard let name = glyph.words(0, "name") else { return .err(Problem(kind: .malformed, detail: "This glyph has no name", file: .some(file))) }
+        if let old = files.insert(name, file) { return .err(Problem(kind: .malformed, detail: "Two files have the same glyph", file: .some(old), item: .some(name))) }
+        _ = found.insert(name, trees.count())
+        trees.append(glyph)
+    }
+    var lists = core.buffer<core.Buffer<Glyph>>(capacity: masters.count())
+    for _ in 0..<masters.count() { lists.append(core.buffer<Glyph>(capacity: trees.count())) }
+    let rows = switch table_rows(characters) { case .ok(let r): r; case .err(let e): return .err(about(e, text.literal("glyph-info.csv"))) }
+    for r in 1..<core.max(1, rows.count()) {
+        if blank_row(rows[r]) { continue }
+        let name = rows[r][0]
+        guard let k = found.get(name) else { continue }
+        if !valid_name(name.view()) { return .err(Problem(kind: .malformed, detail: "This glyph name cannot be used", item: .some(name))) }
+        var codes = core.buffer<Int>(capacity: 1)
+        if rows[r].count() > 1 {
+            let b = text.bytes(rows[r][1].view())
+            var start = 0
+            for i in 0...b.count {
+                if i < b.count && b[i] != b',' { continue }
+                var from = start
+                while from < i && b[from] <= 32 { from += 1 }
+                if from + 1 < i && (b[from] == b'U' || b[from] == b'u') && b[from + 1] == b'+' { from += 2 }
+                if from < i, let c = whole_number(b[from..<i], 16) { add_code(&codes, c) }
+                start = i + 1
+            }
+        }
+        let g = trees[k.pointee]
+        fontra_layers(g, name, core.freeze(consume codes), axes.span(), ids.span(), places.span(), &lists, &left_out)
+    }
+    var kerning: FontraKerning? = .none
+    if let bytes = read_entry(folder, text.literal("kerning.csv"))? { kerning = .some(read_fontra_kerning(bytes)?) }
+    for i in 0..<masters.count() {
+        masters[i].glyphs = core.freeze(core.replace(&lists[i], core.buffer<Glyph>(capacity: 0)))
+        guard case .some(let found_kerning) = borrow kerning else { continue }
+        var pairs = core.buffer<(text.String, text.String, f64)>(capacity: found_kerning.pointee.rows.count())
+        for k in 2..<core.max(2, found_kerning.pointee.sources.count()) {
+            if found_kerning.pointee.sources[k] != ids[i] { continue }
+            for r in found_kerning.pointee.rows.span() {
+                if k < r.count(), let v = core.parse_float64(text.bytes(r[k].view())) { pairs.append((fontra_side(r[0], false), fontra_side(r[1], true), v)) }
+            }
+        }
+        masters[i].info.kerning = imported_kerning(core.freeze(consume pairs), core.freeze(copied(found_kerning.pointee.firsts.span())), core.freeze(copied(found_kerning.pointee.seconds.span())), masters[i].glyphs.span())
+    }
+    var features = named("")
+    if let bytes = read_entry(folder, text.literal("features.txt"))? {
+        guard case .ok(let words) = text.validate(bytes.span()) else { return .err(Problem(kind: .malformed, detail: "The feature code is not UTF-8 text", file: .some(named("features.txt")))) }
+        features = own(words)
+    }
+    return .ok(Imported(family: family, axes: axes, masters: core.freeze(consume masters), main: main, instances: empty_array<Instance>(), features: features, copyright: t.words(facts, "copyright"), designer: t.words(facts, "designer"), hidden: empty_array<text.String>(), left_out: left_out))
+}
+// Give each master the layer that the glyph has for its place. A glyph can have axes of its own, which stay at their default.
+func fontra_layers(_ t: borrowing Tree, _ name: text.String, _ codes: core.Array<Int>, _ axes: ReadSpan<Axis>, _ ids: ReadSpan<text.String>, _ places: ReadSpan<core.Array<f64>>, _ lists: inout core.Buffer<core.Buffer<Glyph>>, _ left_out: inout LeftOut) {
+    let layers = t.get(0, "layers")
+    var filled = core.buffer_repeating<Bool>(false, count: ids.count)
+    var at = t.first(t.get(0, "sources"))
+    while at >= 0 {
+        let source = at
+        at = t.after(at)
+        if t.yes(source, "inactive") { continue }
+        let location = t.get(source, "location")
+        var own_place = false
+        var a = t.first(t.get(0, "axes"))
+        while a >= 0 {
+            if let axis = t.words(a, "name"), let v = t.number(tree_key(t, location, axis)), v != t.amount(a, "defaultValue", 0.0) { own_place = true }
+            a = t.after(a)
+        }
+        var base: core.Array<f64>? = .none
+        if let id = t.words(source, "locationBase") { for i in 0..<ids.count { if ids[i] == id { base = .some(places[i]) } } }
+        // Axes of the glyph hide those of the font with the same name.
+        let place = fontra_place(t, if own_place { -1 } else { location }, axes, base)
+        var master = -1
+        for i in 0..<places.count { if !filled[i] && same_place(places[i].span(), place.span()) { master = i; break } }
+        guard !own_place, master >= 0, let layer = t.words(source, "layerName"), t.is_kind(tree_key(t, layers, layer), .dictionary) else { left_out.layers += 1; continue }
+        filled[master] = true
+        lists[master].append(fontra_glyph(t, t.get(tree_key(t, layers, layer), "glyph"), name, codes, &left_out))
+    }
+}
+func tree_key(_ t: borrowing Tree, _ node: Int, _ name: text.String) -> Int {
+    var at = if t.is_kind(node, .dictionary) { t.first(node) } else { -1 }
+    while at >= 0 { if t.key(at) == name { return at }; at = t.after(at) }
+    return -1
+}

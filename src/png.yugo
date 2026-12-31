@@ -1,0 +1,105 @@
+import core
+
+// PNG uses the reflected IEEE CRC-32 polynomial for chunk checksums.
+const crc32_polynomial: u32 = 0xedb88320
+
+func network_word(_ out: inout core.Buffer<u8>, _ v: u32) -> Result<(), ShapeError> {
+    for i in 0..<4 {
+        append(&out, u8((v >> u32(24 - i * 8)) & 255))?
+    }
+    return .ok(())
+}
+func png_chunk(_ out: inout core.Buffer<u8>, _ name: StaticString, _ payload: ReadSpan<u8>)
+    -> Result<(), ShapeError> {
+    network_word(&out, u32(payload.count))?
+    let first = out.count()
+    for b in core.string_bytes(name) {
+        append(&out, b)?
+    }
+    for b in payload {
+        append(&out, b)?
+    }
+    var crc = u32(0xffffffff)
+    for i in first..<out.count() {
+        crc = crc ^ u32(out[i])
+        for _ in 0..<8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ crc32_polynomial } else { crc >> 1 }
+        }
+    }
+    return network_word(&out, crc ^ 0xffffffff)
+}
+// One byte of the filtered rows. Every row starts with a zero, which means no filter.
+func png_byte(_ rgba: ReadSpan<u8>, _ j: Int, _ stride: Int) -> u8 {
+    if j % stride == 0 { return 0 }
+    let offset = j - j / stride - 1
+    let value = rgba[offset]
+    // PNG stores straight color. The public surface is premultiplied.
+    if (offset & 3) != 3 {
+        let alpha = Int(rgba[(offset / 4) * 4 + 3])
+        if alpha > 0 && alpha < 255 { return u8(core.min(255, (Int(value) * 255 + alpha / 2) / alpha)) }
+    }
+    return value
+}
+public func encode_png(_ rgba: ReadSpan<u8>, width: Int, height: Int, compact: Bool = false) -> Result<core.Buffer<u8>,
+    ShapeError> {
+    let allocator = core.system_allocator()
+    if width <= 0 || height <= 0 || width > max_surface_pixels / height || rgba.count != width *
+        height * 4 {
+        return .err(failure(.limit, 0))
+    }
+    var png = allocate<u8>(if compact { 1024 } else { rgba.count }, allocator)?
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for b in signature {
+        append(&png, b)?
+    }
+    var header = allocate<u8>(13, allocator)?
+    network_word(&header, u32(width))?
+    network_word(&header, u32(height))?
+    let format: [u8; 5] = [8, 6, 0, 0, 0]
+    for b in format {
+        append(&header, b)?
+    }
+    png_chunk(&png, "IHDR", header.span())?
+    var stream = allocate<u8>(if compact { 1024 } else { rgba.count + height }, allocator)?
+    append(&stream, 0x78)?
+    append(&stream, 0x01)?
+    var a = 1
+    var b = 0
+    let stride = 4 * width + 1
+    let total = height * stride
+    var pos = 0
+    if compact {
+        var rows = allocate<u8>(total, allocator)?
+        for j in 0..<total {
+            let value = png_byte(rgba, j, stride)
+            append(&rows, value)?
+            a = (a + Int(value)) % adler_modulus
+            b = (b + a) % adler_modulus
+        }
+        stream = deflate(rows.span(), into: consume stream)?
+        pos = total
+    }
+    while pos < total {
+        // RFC 1951 stored-block lengths are unsigned 16-bit values.
+        let n = core.min(max_stored_block, total - pos)
+        append(&stream, if pos + n == total { u8(1) } else { u8(0) })?
+        let inv = max_stored_block - n
+        append(&stream, u8(n & 255))?
+        append(&stream, u8(n >> 8))?
+        append(&stream, u8(inv & 255))?
+        append(&stream, u8(inv >> 8))?
+        for j in pos..<(pos + n) {
+            let value = png_byte(rgba, j, stride)
+            append(&stream, value)?
+            a = (a + Int(value)) % adler_modulus
+            b = (b + a) % adler_modulus
+        }
+        pos += n
+    }
+    network_word(&stream, (u32(b) << 16) | u32(a))?
+    png_chunk(&png, "IDAT", stream.span())?
+    header.truncate(count: 0)
+    png_chunk(&png, "IEND", header.span())?
+    return .ok(consume png)
+}
+public const max_surface_pixels: Int = 16 * 1024 * 1024 // 64 MiB per RGBA surface.

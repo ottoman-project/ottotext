@@ -1,0 +1,187 @@
+import core
+import ottotext
+import text
+
+struct Drawing {
+    let contours: core.Array<Contour>
+    let width: f64
+    let skipped: Int
+}
+// The top of the page goes to the ascender and its bottom to the descender. Without a page, the drawing becomes as high as a capital.
+func read_svg(_ bytes: ReadSpan<u8>, _ info: FontInfo, _ clockwise: Bool) -> Result<Drawing, Problem> {
+    let found = switch ottotext.svg_outlines(bytes) {
+        case .ok(let v): v
+        case .err(let e): return .err(if e.kind == .limit || e.kind == .allocation { problem(.limit, "This drawing is too large") } else { problem(.malformed, "This is not an SVG drawing") })
+    }
+    var scale = (info.ascender - info.descender) / core.max(found.height, 1.0e-9)
+    var left = 0.0
+    var top = 0.0
+    var high = info.ascender
+    if found.width <= 0.0 || found.height <= 0.0 {
+        top = 1.0e9
+        left = 1.0e9
+        var bottom = -1.0e9
+        for s in found.shapes.span() { for c in s.steps.span() { left = core.min(left, c.x); top = core.min(top, c.y); bottom = core.max(bottom, c.y) } }
+        high = if info.cap_height > 0.0 { info.cap_height } else { info.ascender }
+        scale = high / core.max(bottom - top, 1.0e-9)
+        if bottom <= top { scale = 1.0 }
+    }
+    let place = { [left, top, high, scale] (x: f64, y: f64) -> Spot in return Spot(x: (x - left) * scale, y: high - (y - top) * scale) }
+    var out = core.buffer<Contour>(capacity: 16)
+    for s in found.shapes.span() {
+        var lines = core.buffer<Line2>(capacity: 4)
+        var now = core.buffer<Piece2>(capacity: 16)
+        var at = Spot()
+        var start = Spot()
+        for c in s.steps.span() {
+            let to = place(c.x, c.y)
+            switch c.kind {
+                case .move:
+                    if now.count() > 0 { lines.append(Line2(curves: core.freeze(core.replace(&now, core.buffer<Piece2>(capacity: 16))), closed: false)) }
+                    start = to
+                case .line: now.append(.line(at, to))
+                case .curve: now.append(.cubic(at, place(c.ax, c.ay), place(c.bx, c.by), to))
+                case .close:
+                    if start.minus(at).length() > 0.01 { now.append(.line(at, start)) }
+                    if now.count() > 0 { lines.append(Line2(curves: core.freeze(core.replace(&now, core.buffer<Piece2>(capacity: 16))), closed: true)) }
+                    at = start
+                    continue
+            }
+            at = to
+        }
+        if now.count() > 0 { lines.append(Line2(curves: core.freeze(consume now), closed: false)) }
+        if s.filled {
+            var shape = core.buffer<Contour>(capacity: lines.count())
+            for l in lines.span() {
+                var curves = core.copy_to_buffer(l.curves)
+                let first = start_of(curves[0])
+                let last = end_of(curves[curves.count() - 1])
+                if first.minus(last).length() > 0.01 { curves.append(.line(last, first)) }
+                let made = curves_contour(curves.span())
+                if made.nodes.count() > 1 && core.abs(signed_area(made.nodes.span())) > 0.5 { shape.append(made) }
+            }
+            for c in filled_shape(core.freeze(consume shape), s.even_odd, clockwise).span() { out.append(c) }
+        }
+        if s.stroke > 0.0 {
+            var centers = core.buffer<Contour>(capacity: lines.count())
+            for l in lines.span() { centers.append(if l.closed { curves_contour(l.curves.span()) } else { open_contour(l.curves.span()) }) }
+            guard let made = stroked(centers.span(), core.max(1.0, s.stroke * scale), clockwise) else { return .err(problem(.invalid, "A stroke of this drawing could not become an outline")) }
+            for c in made.span() { out.append(c) }
+        }
+        if out.count() > 20000 { return .err(problem(.limit, "This drawing is too large")) }
+    }
+    return .ok(Drawing(contours: with_smooth_points(core.freeze(consume out)), width: if found.height > 0.0 { core.floor(found.width * scale + 0.5) } else { 0.0 }, skipped: found.skipped))
+}
+struct Line2 {
+    let curves: core.Array<Piece2>
+    let closed: Bool
+}
+func open_contour(_ curves: ReadSpan<Piece2>) -> Contour {
+    var out = core.buffer<Node>(capacity: curves.count * 3 + 1)
+    let first = start_of(curves[0])
+    out.append(Node(x: first.x, y: first.y, kind: .move))
+    for p in curves {
+        switch p {
+            case .line(_, let b): out.append(Node(x: b.x, y: b.y))
+            case .quadratic(_, let b, let c): out.append(Node(x: b.x, y: b.y, kind: .control)); out.append(Node(x: c.x, y: c.y, kind: .quadratic))
+            case .cubic(_, let b, let c, let d): out.append(Node(x: b.x, y: b.y, kind: .control)); out.append(Node(x: c.x, y: c.y, kind: .control)); out.append(Node(x: d.x, y: d.y, kind: .curve))
+        }
+    }
+    return Contour(nodes: core.freeze(consume out))
+}
+// Fonts fill by direction, so that shapes that overlap must run the same way around.
+func filled_shape(_ list: core.Array<Contour>, _ even_odd: Bool, _ clockwise: Bool) -> core.Array<Contour> {
+    var used = list
+    if even_odd && list.count() > 1 {
+        // Put one contour after another on top: where two lie over each other, nothing is filled.
+        var whole = one(list[0])
+        var good = true
+        for i in 1..<list.count() {
+            var both = core.copy_to_buffer(whole)
+            var shapes = core.buffer<Int>(capacity: both.count() + 1)
+            for _ in 0..<both.count() { shapes.append(0) }
+            both.append(list[i])
+            shapes.append(1)
+            if both.count() == 1 { whole = core.freeze(consume both); continue }
+            guard let made = combined(both.span(), shapes.span(), two_sets(), .exclude, clockwise) else { good = false; break }
+            whole = made
+        }
+        if good { used = whole }
+    }
+    var area = 0.0
+    for c in used.span() { area += signed_area(c.nodes.span()) }
+    if (area < 0.0) == clockwise { return used }
+    var out = core.buffer<Contour>(capacity: used.count())
+    for c in used.span() { out.append(Contour(nodes: reverse_contour(c.nodes.span()), identifier: c.identifier)) }
+    return core.freeze(consume out)
+}
+
+func put_spot(_ out: inout text.MutableString, _ p: Spot) {
+    put_number(&out, p.x)
+    put_literal(&out, " ")
+    put_number(&out, if p.y == 0.0 { 0.0 } else { -p.y })
+}
+public func svg_text(_ d: borrowing Document, _ g: Glyph) -> text.String {
+    let info = d.info()
+    var out = make_text()
+    put_literal(&out, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 ")
+    put_number(&out, -info.ascender)
+    put_literal(&out, " ")
+    put_number(&out, core.max(1.0, g.width))
+    put_literal(&out, " ")
+    put_number(&out, core.max(1.0, info.ascender - info.descender))
+    put_literal(&out, "\">\n  <path d=\"")
+    var list = core.buffer<Contour>(capacity: 8)
+    flattened(d, g, Placement(), &list)
+    var first = true
+    for c in list.span() {
+        let nodes = c.nodes.span()
+        let all = segments(nodes)
+        if all.count() == 0 { continue }
+        if !first { put_literal(&out, " ") }
+        first = false
+        put_literal(&out, "M")
+        put_spot(&out, spot(nodes[all[0].from]))
+        for i in 0..<all.count() {
+            for p in pieces(nodes, all[i]).span() {
+                switch p {
+                    case .line(_, let b): if c.open() || i + 1 < all.count() { put_literal(&out, " L"); put_spot(&out, b) }
+                    case .quadratic(_, let b, let e): put_literal(&out, " Q"); put_spot(&out, b); put_literal(&out, " "); put_spot(&out, e)
+                    case .cubic(_, let b, let c2, let e): put_literal(&out, " C"); put_spot(&out, b); put_literal(&out, " "); put_spot(&out, c2); put_literal(&out, " "); put_spot(&out, e)
+                }
+            }
+        }
+        if !c.open() { put_literal(&out, " Z") }
+    }
+    put_literal(&out, "\"/>\n</svg>\n")
+    return finish_text(consume out)
+}
+extension Editor {
+    // Add the shapes to the open glyph. An empty glyph also takes the width of the page.
+    public mutating func import_svg(_ bytes: ReadSpan<u8>) -> Result<(), Problem> {
+        guard let g = self.open_glyph() else { return .err(problem(.invalid, "First open the glyph that the drawing is for")) }
+        if let why = self.locked { return .err(Problem(kind: .invalid, detail: "This font cannot be edited", item: .some(why))) }
+        let made = read_svg(bytes, self.document.info(), self.clockwise)?
+        if made.contours.count() == 0 { return .err(problem(.invalid, "This drawing has no shapes that are filled or have a stroke")) }
+        self.add_drawing(g, made)
+        self.message = named(if made.skipped > 0 { "Texts and pictures in the drawing were left out. Turn text into outlines first" } else { "" })
+        return .ok(())
+    }
+    mutating func add_drawing(_ g: Glyph, _ made: Drawing) {
+        var next = g
+        if g.contours.count() + g.components.count() == 0 && made.width > 0.0 { next.width = made.width }
+        var list = core.copy_to_buffer(g.contours)
+        for c in made.contours.span() { list.append(c) }
+        next.contours = core.freeze(consume list)
+        self.group += 1
+        self.change(next)
+        self.selection.clear()
+        for k in g.contours.count()..<next.contours.count() { for i in 0..<next.contours[k].nodes.count() { if next.contours[k].nodes[i].kind != .control { self.selection.append(Item(kind: .node, index: i, contour: k)) } } }
+    }
+    public func export_svg() -> Result<text.String, Problem> {
+        var chosen = self.open_glyph()
+        if core.is_none(chosen) && self.cells.count() == 1 { chosen = self.document.glyph(self.cells[0]) }
+        guard let g = chosen else { return .err(problem(.invalid, "First open or select one glyph")) }
+        return .ok(svg_text(self.document, g))
+    }
+}

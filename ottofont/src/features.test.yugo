@@ -1,0 +1,45 @@
+import core
+import ottotext
+import system
+import test
+import text
+
+func compiled(_ rules: StaticString) -> Result<CompiledFeatures, Problem> uses system.Files {
+    let names: [StaticString; 5] = ["f", "i", "f_i", "a.sc", "beh-ar"]
+    let d = named_document(core.read_span(names))
+    let order = d.order()
+    return compile_features(d, order.span(), read_features(named(rules), folder: named(".")))
+}
+@test
+func rules_become_tables() {
+    let made = test.expect_ok(compiled("languagesystem latn dflt; @x = [f i]; feature liga { sub f i by f_i; sub [@x] by a.sc; } liga; feature calt { sub f' i by i; ignore sub i'; pos f 3; } calt; table OS/2 { Panose 1; } OS/2;"))
+    assert(core.is_some(made.substitutions) && made.classes[2] == 2)
+    assert(made.left_out == 1 && made.left_out_line == 1 && made.context == 2)
+    let empty = test.expect_ok(compiled("# Nothing here"))
+    assert(core.is_none(empty.substitutions))
+}
+@test
+func positions_go_around_kerning_and_anchors() {
+    let made = test.expect_ok(compiled("feature curs { pos cursive f <anchor 1 2> <anchor 3 4>; } curs; feature dist { pos f' 5 i; } dist; feature mark { # Automatic Code\n } mark;"))
+    assert(made.positions.lookups.count() == 3 && made.positions.contexts.count() == 1 && made.positions.automatic.count() == 1)
+    let table = LookupTable(kind: 2, subtables: empty_array<core.Array<u8>>())
+    let given = [MadeFeature(tag: ottotext.font_tag("curs"), from_left: one(0), from_right: one(0)), MadeFeature(tag: ottotext.font_tag("kern"), from_left: one(1), from_right: one(1)),
+        MadeFeature(tag: ottotext.font_tag("mark"), from_left: one(2), from_right: one(2))]
+    let tables = [table, table, table]
+    var kept: PreparedFeatures? = .some(PreparedFeatures(digest: 0, names: empty_array<text.String>(), made: made, map: empty_array<Int>(), placed: empty_array<LookupTable>()))
+    let all = test.expect_ok(place_positions(core.read_span(tables), core.read_span(given), core.read_span([ottotext.font_tag("arab")]), &kept))
+    // The file joins letters itself. Kerning follows that, and marks go where the comment is.
+    assert(all.lookups.count() == 5 && all.replaced.count() == 1 && all.replaced[0] == ottotext.font_tag("curs"))
+    var arabic = 0
+    for u in all.uses.span() {
+        if u.tag == ottotext.font_tag("kern") { assert(u.lookups[0] == 1) }
+        if u.tag == ottotext.font_tag("mark") { assert(u.lookups[0] == 4) }
+        if u.script == ottotext.font_tag("arab") { arabic += 1 }
+    }
+    assert(arabic == 4)
+}
+@test
+func mistakes_name_their_line() {
+    let e = test.expect_err(compiled("feature liga {\n  sub f by beh-arr;\n} liga;"))
+    assert(text.equal(e.describe().view(), text.literal("features.fea:2: The font has no glyph with this name: beh-arr")))
+}

@@ -1,0 +1,126 @@
+import core
+
+const attached_line: Int = 2
+const kern_push: Int = 0x8000
+const kern_reset: Int = 0x2000
+const kern_stack: Int = 8
+
+func kern_machine(_ face: borrowing FontFace, _ r: Reader, _ t: KernSubtable, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let base = t.body
+    let machine = open_machine(r, base, if t.wide { 6 } else { 4 }, old: !t.wide)?
+    if !machine.begins(r, &buffer, if t.wide { .kern } else { .old_kern })? { return .ok(()) }
+    let count = buffer.slots.count()
+    let extra = if t.format == 4 { r.u32(base + 16)? } else if t.wide { base + r.u32(base + 16)? } else { 0 }
+    let reversed = t.backward != buffer.rtl
+    var patience = machine_patience(count)
+    var stack = [0; 8]
+    var depth = 0
+    var mark = -1
+    var state = 0
+    var at = 0
+    while true {
+        spend(&buffer, 1)?
+        let here = if reversed { count - 1 - at } else { at }
+        let entry = machine.entry(r, state, if at < count { machine.class_of(r, buffer.slots[here].glyph)? } else { 0 })?
+        state = machine.next(r, entry)?
+        let flags = r.u16(entry + 2)?
+        if t.format == 4 {
+            let action = r.u16(entry + 4)?
+            if mark >= 0 && action != 0xffff && at < count { attach_apple(face, r, extra, base, action, mark, here, &buffer)? }
+            if (flags & kern_push) != 0 && at < count { mark = here }
+        } else {
+            if t.wide && (flags & kern_reset) != 0 { depth = 0 }
+            if (flags & kern_push) != 0 {
+                if depth < kern_stack { stack[depth] = at; depth += 1 } else { depth = 0 }
+            }
+            var p = 0
+            if t.wide {
+                let action = r.u16(entry + 4)?
+                // This counts numbers, as Apple's engine shows with Kannada MN. HarfBuzz 13 counts bytes.
+                if action != 0xffff { p = extra + action * 2 }
+            } else if (flags & 0x3fff) != 0 { p = base + (flags & 0x3fff) }
+            if p != 0 && depth > 0 {
+                if r.contains(p, depth * 2) { kern_stacked(r, p, t, stack, &depth, reversed, &buffer)? } else { depth = 0 }
+            }
+        }
+        if at >= count { return .ok(()) }
+        if (flags & machine_stay) == 0 || patience <= 0 { at += 1 } else { patience -= 1 }
+    }
+}
+
+// Each number belongs to one glyph of the stack, from the top down. An odd number is the last.
+func kern_stacked(_ r: Reader, _ first: Int, _ t: KernSubtable, _ stack: [Int; 8], _ depth: inout Int, _ reversed: Bool,
+    _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let count = buffer.slots.count()
+    var p = first
+    while depth > 0 {
+        depth -= 1
+        let raw = r.i16(p)?
+        p += 2
+        if stack[depth] >= count { continue }
+        let i = if reversed { count - 1 - stack[depth] } else { stack[depth] }
+        let value = raw - (raw & 1)
+        if t.cross {
+            if value == -0x8000 {
+                buffer.slots[i].parent = -1
+                buffer.slots[i].attachment = 0
+                if buffer.vertical { buffer.slots[i].dx = 0 } else { buffer.slots[i].dy = 0 }
+            } else if buffer.slots[i].attachment != 0 {
+                if buffer.vertical { buffer.slots[i].dx += value } else { buffer.slots[i].dy += value }
+            }
+        } else if feature_value(tag("kern"), 1, buffer.slots[i], buffer.settings, buffer.feature_offset) != 0 {
+            if buffer.vertical {
+                buffer.slots[i].advance -= value
+                buffer.slots[i].dy += value
+            } else {
+                buffer.slots[i].advance += value
+                buffer.slots[i].dx += value
+            }
+        }
+        if (raw & 1) != 0 { return .ok(()) }
+    }
+    return .ok(())
+}
+
+func attach_apple(_ face: borrowing FontFace, _ r: Reader, _ flags: Int, _ base: Int, _ action: Int, _ mark: Int, _ at: Int,
+    _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let kind = flags >> 30
+    let p = base + (flags & 0xffffff) + action * (if kind == 2 { 8 } else { 4 })
+    if kind > 2 || !r.contains(p, if kind == 2 { 8 } else { 4 }) { return .ok(()) }
+    var to: [Int; 2] = [0, 0]
+    var from: [Int; 2] = [0, 0]
+    if kind == 2 {
+        to = [r.i16(p)?, r.i16(p + 2)?]
+        from = [r.i16(p + 4)?, r.i16(p + 6)?]
+    } else if kind == 1 {
+        to = apple_anchor(face, buffer.slots[mark].glyph, r.u16(p)?)?
+        from = apple_anchor(face, buffer.slots[at].glyph, r.u16(p + 2)?)?
+    } else {
+        guard let a = outline_point(face, buffer.slots[mark].glyph, r.u16(p)?)?,
+            let b = outline_point(face, buffer.slots[at].glyph, r.u16(p + 2)?)? else { return .ok(()) }
+        to = a
+        from = b
+    }
+    buffer.slots[at].dx = to[0] - from[0]
+    buffer.slots[at].dy = to[1] - from[1]
+    buffer.slots[at].parent = if mark == at { -1 } else { mark }
+    buffer.slots[at].attachment = 1
+    return .ok(())
+}
+func apple_anchor(_ face: borrowing FontFace, _ glyph: Int, _ index: Int) -> Result<[Int; 2], ShapeError> {
+    if !face.has_table(tag("ankr")) || glyph == deleted_glyph { return .ok([0, 0]) }
+    let ankr = face.table(tag("ankr"))?
+    let list = morx_lookup(ankr, ankr.u32(4)?, glyph)?
+    if list < 0 { return .ok([0, 0]) }
+    let p = ankr.u32(8)? + list
+    if index >= ankr.u32(p)? { return .ok([0, 0]) }
+    return .ok([ankr.i16(p + 4 + index * 4)?, ankr.i16(p + 6 + index * 4)?])
+}
+func outline_point(_ face: borrowing FontFace, _ glyph: Int, _ index: Int) -> Result<[Int; 2]?, ShapeError> {
+    if !face.has_table(tag("glyf")) || glyph == deleted_glyph { return .ok(.none) }
+    var points = allocate<TTPoint>(32, core.system_allocator())?
+    var budget = max_outline_elements
+    let _ = tt_points(face, glyph, &points, 0, &budget)?
+    if index >= points.count() { return .ok(.none) }
+    return .ok(.some([ot_round(points[index].xy[0]), ot_round(points[index].xy[1])]))
+}

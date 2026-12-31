@@ -1,0 +1,300 @@
+import core
+import text
+import unicode
+
+// A small reading beside part of the source, above horizontal lines and to the right of columns.
+public struct Ruby {
+    public var range: text.ByteRange
+    public var reading: text.String
+    // Size relative to the annotated text.
+    public var scale: f64 = 0.5
+}
+public struct RubyText {
+    public let source: text.String
+    public let ruby: core.Array<Ruby>
+}
+
+func ruby_delimiter(_ byte: u8) -> Bool {
+    return byte == 92 || byte == 123 || byte == 124 || byte == 125
+}
+// Read {base|reading}, or {base|reading|reading} with one reading per character. A backslash
+// keeps the next brace, bar or backslash as text. Braces without a bar are ordinary text.
+public func parse_ruby(_ input: text.View) -> Result<RubyText, ShapeError> {
+    let alloc = core.system_allocator()
+    let bytes = text.bytes(input)
+    var out = core.map_error(text.make_mutable(capacity: bytes.count, allocator: alloc), text_error)?
+    var list = allocate<Ruby>(4, alloc)?
+    var at = 0
+    while at < bytes.count {
+        if bytes[at] != 123 { ruby_scalar(input, &at, &out)?; continue }
+        var end = at + 1
+        var bars = 0
+        while end < bytes.count && bytes[end] != 125 && bytes[end] != 123 {
+            if bytes[end] == 124 { bars += 1 }
+            end += if bytes[end] == 92 && end + 1 < bytes.count && ruby_delimiter(bytes[end + 1]) { 2 } else { 1 }
+        }
+        if end >= bytes.count || bytes[end] != 125 || bars == 0 { ruby_scalar(input, &at, &out)?; continue }
+        let open = at
+        at += 1
+        let start = out.byte_count()
+        var base = core.map_error(text.make_mutable(capacity: end - at, allocator: alloc), text_error)?
+        while bytes[at] != 124 { ruby_scalar(input, &at, &base)? }
+        if base.byte_count() == 0 { return .err(failure(.unsupported_run, open)) }
+        core.map_error(out.append(base.view()), text_error)?
+        let whole = core.map_error(text.share(consume base), text_error)?
+        var stops = allocate<Int>(4, alloc)?
+        if bars == 1 { append(&stops, whole.byte_count())? }
+        else {
+            var iterator = unicode.graphemes(whole)
+            var stop = 0
+            while let part = iterator.next() { stop += text.byte_count(part); append(&stops, stop)? }
+            if stops.count() != bars { return .err(failure(.unsupported_run, open)) }
+        }
+        var from = 0
+        for stop in stops.span() {
+            at += 1
+            var reading = core.map_error(text.make_mutable(capacity: 16, allocator: alloc), text_error)?
+            while bytes[at] != 124 && bytes[at] != 125 { ruby_scalar(input, &at, &reading)? }
+            if reading.byte_count() > 0 {
+                append(&list, Ruby(range: text.ByteRange(start: start + from, end: start + stop),
+                    reading: core.map_error(text.share(consume reading), text_error)?))?
+            }
+            from = stop
+        }
+        at += 1
+    }
+    return .ok(RubyText(source: core.map_error(text.share(consume out), text_error)?, ruby: freeze(consume list)?))
+}
+func ruby_scalar(_ input: text.View, _ at: inout Int, _ out: inout text.MutableString) -> Result<(), ShapeError> {
+    let bytes = text.bytes(input)
+    if bytes[at] == 92 && at + 1 < bytes.count && ruby_delimiter(bytes[at + 1]) { at += 1 }
+    let c = core.map_error(text.scalar_at(input, at: at), text_error)?
+    core.map_error(out.append(split_text(input, at, c.next)?), text_error)?
+    at = c.next
+    return .ok(())
+}
+
+struct Reading {
+    let source: text.String
+    let layout: Paragraph
+    let size: f64
+    let language: Int
+    let preferred: Int
+    let mark: Bool = false
+    let below: Bool = false
+    var first: Int
+    var end: Int
+}
+
+func prepare_ruby(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ ruby: ReadSpan<Ruby>) -> Result<(), ShapeError> {
+    for k in 0..<work.units.count() {
+        work.units[k].ruby = false
+        work.units[k].pad = 0
+        work.units[k].lead = 0
+    }
+    var prior = 0
+    var hint = 0
+    for entry in ruby {
+        let r = entry.range
+        let total = work.units.count()
+        if r.start < prior || r.end <= r.start || total == 0 || r.end > work.units[total - 1].end ||
+            entry.reading.byte_count() == 0 || !(entry.scale > 0.0 && entry.scale <= 1.0) {
+            return .err(failure(.unsupported_run, r.start))
+        }
+        prior = r.end
+        var first = unit_at(work.units.span(), 0, total, r.start)
+        let end = unit_at(work.units.span(), first, total, r.end - 1) + 1
+        // Whole graphemes carry a reading, and each belongs to one reading.
+        while first < end && work.units[first].ruby { first += 1 }
+        if first == end { continue }
+        for k in first..<end {
+            if work.units[k].hard { return .err(failure(.unsupported_run, r.start)) }
+            work.units[k].ruby = true
+            if k + 1 < end {
+                work.units[k].can_break = false
+                work.units[k].hyphen = false
+            }
+        }
+        let u = work.units[first]
+        let size = u.size * entry.scale
+        var found: Paragraph? = .none
+        if let change = work.edit, let old = change.cache.readings {
+            for i in 0..<old.count() {
+                let known = old[(hint + i) % old.count()]
+                if known.size == size && known.language == u.language && known.preferred == u.preferred &&
+                    text.equal(known.source.view(), entry.reading.view()) {
+                    found = .some(known.layout)
+                    hint = (hint + i + 1) % old.count()
+                    break
+                }
+            }
+        }
+        let layout: Paragraph
+        if let known = found { layout = known }
+        else {
+            let styles = [StyleSpan(range: text.ByteRange(start: 0, end: entry.reading.byte_count()),
+                language_tag: u.language, preferred_face: u.preferred)]
+            var none = paragraph_cache(max_plans: 0)?
+            layout = build_layout(&none, entry.reading.view(), fonts: fonts, styles: core.read_span(styles),
+                inline_extent: f64(max_surface_pixels), writing_mode: work.mode, size: size)?
+        }
+        if layout.lines.count() != 1 { return .err(failure(.unsupported_run, r.start)) }
+        append(&work.readings, Reading(source: entry.reading, layout: layout, size: size, language: u.language,
+            preferred: u.preferred, first: first, end: end))?
+    }
+    return .ok(())
+}
+
+// Widen text that is narrower than its reading. Chinese and Japanese characters share the
+// extra room, and other text keeps its letters together.
+func widen_ruby(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>) {
+    for n in 0..<work.readings.count() {
+        if work.readings[n].mark { continue }
+        let a = work.readings[n].first
+        let b = work.readings[n].end
+        var width = 0.0
+        var wide = true
+        for k in a..<b {
+            width += work.units[k].width
+            if !wide_unit(work.units[k]) { wide = false }
+        }
+        var extra = work.readings[n].layout.lines[0].advance - width
+        // Neighboring readings in letters would otherwise run together.
+        if !square_reading(work.readings[n]) && ((n > 0 && !work.readings[n - 1].mark && work.readings[n - 1].end == a) ||
+            (n + 1 < work.readings.count() && !work.readings[n + 1].mark && work.readings[n + 1].first == b)) { extra += work.readings[n].size * 0.25 }
+        if extra <= 0.0 { continue }
+        for k in a..<b {
+            let u = work.units[k]
+            let scale = u.size / f64(fonts[u.face].units_per_em())
+            var pad = 0
+            var lead = 0
+            if wide {
+                pad = Int(core.ceil(extra / f64(b - a) / scale))
+                lead = pad / 2
+            } else {
+                let half = Int(core.ceil(extra * 0.5 / scale))
+                if k == a { pad += half; if u.level % 2 == 0 { lead += half } }
+                if k + 1 == b { pad += half; if u.level % 2 == 1 { lead += half } }
+            }
+            work.units[k].pad = pad
+            work.units[k].lead = lead
+            work.units[k].width += f64(pad) * scale
+        }
+    }
+}
+
+func line_readings(_ readings: ReadSpan<Reading>, _ a: Int, _ b: Int) -> text.ByteRange {
+    var lo = 0
+    var hi = readings.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if readings[mid].first < a { lo = mid + 1 } else { hi = mid }
+    }
+    while hi < readings.count && readings[hi].first < b { hi += 1 }
+    return text.ByteRange(start: lo, end: hi)
+}
+// Kana and ideographs fill a square, so they can sit closer than the font's line metrics allow.
+func square_reading(_ r: borrowing Reading) -> Bool {
+    if r.mark { return true }
+    for run in r.layout.runs.span() {
+        if run.script != .han && run.script != .kana { return false }
+    }
+    return r.layout.runs.count() > 0
+}
+struct RubyBand {
+    var shift: f64 = 0.0
+    var edge: f64 = 0.0
+}
+func ruby_band(_ work: borrowing LayoutWork, _ fonts: ReadSpan<FontFace>, _ on: text.ByteRange, _ below: Bool) -> Result<RubyBand, ShapeError> {
+    var band = RubyBand()
+    let across = work.mode == .horizontal_tb
+    for n in on.start..<on.end {
+        let r = work.readings[n]
+        if r.below != below { continue }
+        let line = r.layout.lines[0]
+        var top = 0.0
+        for k in r.first..<r.end {
+            let u = work.units[k]
+            if wide_unit(u) { top = core.max(top, core.max(u.size, u.combined) * (if below { 0.12 } else if across { 0.88 } else { 0.5 }) +
+                core.max(0.0, if below { -u.raise } else { u.raise })); continue }
+            var ascent = 0.0
+            var descent = 0.0
+            expand_unit(work.mode, fonts, u, .none, &ascent, &descent)?
+            top = core.max(top, if below { descent } else { ascent })
+        }
+        let near = if !square_reading(r) { line.descent } else { r.size * (if below { 0.88 } else if across { 0.12 } else { 0.5 }) }
+        band.shift = core.max(band.shift, top + near)
+    }
+    for n in on.start..<on.end {
+        let r = work.readings[n]
+        if r.below != below { continue }
+        let far = if square_reading(r) { r.size * (if below { 0.12 } else if across { 0.88 } else { 0.5 }) } else { r.layout.lines[0].ascent }
+        band.edge = core.max(band.edge, band.shift + far)
+    }
+    return .ok(band)
+}
+
+func emit_ruby(_ work: inout LayoutWork, _ on: text.ByteRange, _ above: RubyBand, _ under: RubyBand,
+    _ first_cell: Int) -> Result<(), ShapeError> {
+    let across = work.mode == .horizontal_tb
+    let cells = work.cells.count() - first_cell
+    var hint = 0
+    for n in on.start..<on.end {
+        let r = work.readings[n]
+        let base = text.ByteRange(start: work.units[r.first].start, end: work.units[r.end - 1].end)
+        var left = 0.0
+        var right = 0.0
+        var seen = false
+        for step in 0..<cells {
+            // Marks follow each other in either direction, so start beside the last one.
+            let i = first_cell + (hint + step) % cells
+            let c = work.cells[i]
+            if c.start < base.start || c.start >= base.end { continue }
+            left = if seen { core.min(left, c.left) } else { c.left }
+            right = if seen { core.max(right, c.right) } else { c.right }
+            seen = true
+            if r.mark { hint = (i - first_cell + cells - 1) % cells; break }
+        }
+        if !seen { continue }
+        let slack = right - left - r.layout.lines[0].advance
+        let spread = square_reading(r) && slack > 0.0
+        let share = if spread { slack / f64(r.layout.cells.count()) } else { 0.0 }
+        let shift = if r.below { under.shift } else if across { -above.shift } else { above.shift }
+        var x = if spread { left } else { left + slack * 0.5 }
+        for run in r.layout.runs.span() {
+            let scale = run.size / f64(run.shape.face.units_per_em())
+            let upright = !across && !run.sideways
+            let extra = Int(core.floor(share / scale + 0.5))
+            var glyphs = allocate<Glyph>(run.shape.glyphs.count(), core.system_allocator())?
+            var advance = run.shape.advance
+            for i in 0..<run.shape.glyphs.count() {
+                var g = run.shape.glyphs[i]
+                let last = i + 1 == run.shape.glyphs.count() || run.shape.glyphs[i + 1].cluster.start != g.cluster.start
+                if upright { g.y_offset -= extra / 2 } else { g.x_offset += extra / 2 }
+                if last {
+                    if upright { g.y_advance -= extra } else { g.x_advance += extra }
+                    advance += extra
+                }
+                // Generated glyphs own no source bytes.
+                append(&glyphs, Glyph(id: g.id, cluster: text.ByteRange(start: 0, end: 0), x_advance: g.x_advance,
+                    y_advance: g.y_advance, x_offset: g.x_offset, y_offset: g.y_offset, missing: g.missing))?
+            }
+            append(&work.runs, VisualRun(shift: shift + run.shift, script: run.script, language_tag: run.language_tag,
+                line_size: run.line_size, size: run.size, shape: ShapedRun(backend: run.shape.backend, face: run.shape.face,
+                    glyphs: freeze(consume glyphs)?, advance: advance),
+                source: text.ByteRange(start: base.start, end: base.start), level: run.level, face_index: run.face_index,
+                x: x, y: shift + run.shift, sideways: run.sideways, ruby: .some(base), mark: r.mark, paint_at: base.start))?
+            x += f64(advance) * scale
+        }
+    }
+    return .ok(())
+}
+
+// An edit inside annotated text removes its reading. Text added beside it changes nothing.
+func edited_ruby(_ r: Ruby, _ cut: text.ByteRange, _ inserted: Int) -> Ruby? {
+    if cut.start >= r.range.end { return .some(r) }
+    if cut.end > r.range.start { return .none }
+    var copy = r
+    copy.range = moved(r.range, inserted - (cut.end - cut.start))
+    return .some(copy)
+}

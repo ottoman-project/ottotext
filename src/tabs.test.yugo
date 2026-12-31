@@ -1,0 +1,35 @@
+import core
+import test
+import text
+
+@test
+func edits_beside_tabs_match_cold_layout() {
+    let fonts = [naskh_test_face()]
+    let none = core.buffer<StyleSpan>(capacity: 0)
+    for justify in [Justification.none, Justification.full] {
+        var editor = test.expect_ok(layout_session(text.literal("one\ttwo سلام\tعليكم\nsix\t\tseven eight"),
+            fonts: core.read_span(fonts), styles: none.span(), inline_extent: 130.0, size: 20.0, justification: justify, tab_width: 45.0))
+        let edits = [(1, 1, "ab"), (0, 4, ""), (3, 3, "\t"), (0, 0, "\tx ")]
+        for edit in edits {
+            let p = test.expect_ok(editor.replace(text.ByteRange(start: edit.0, end: edit.1), text.literal(edit.2)))
+            let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts),
+                styles: none.span(), inline_extent: 130.0, size: 20.0, justification: justify, tab_width: 45.0))
+            expect_layout(p, cold)
+        }
+    }
+}
+
+@test
+func carets_stand_on_both_sides_of_a_tab() {
+    let fonts = [variable_latin_face()]
+    let none = core.buffer<StyleSpan>(capacity: 0)
+    let p = test.expect_ok(layout_paragraph(text.literal("A\tB"), fonts: core.read_span(fonts), styles: none.span(),
+        width: 300.0, size: 20.0, tab_width: 100.0))
+    let after = test.expect_some(caret_rect(p, Caret(offset: 2, affinity: .downstream)))
+    assert(core.abs(after.x - 100.0) < 0.001)
+    test.expect_equal(hit_test(p, x: 95.0, y: 5.0).offset, 2)
+    for bad in [-1.0, f64.infinity] {
+        test.expect_equal(test.expect_err(layout_paragraph(text.literal("A"), fonts: core.read_span(fonts), styles: none.span(),
+            width: 300.0, size: 20.0, tab_width: bad)).kind, ErrorKind.limit)
+    }
+}

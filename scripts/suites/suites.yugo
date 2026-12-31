@@ -1,0 +1,276 @@
+import build
+import core
+import text
+
+public struct CompilerTools {
+    public let compiler: text.String
+    let bindgen: text.String?
+
+    public func bindings(_ name: StaticString, _ header: StaticString) -> build.Step {
+        let spec = build.bindings(name, header: header)
+        if let generator = self.bindgen { return spec.tool(generator) }
+        return spec
+    }
+}
+
+public func compiler_tools(_ b: inout build.Builder) -> CompilerTools {
+    let mode = b.choice_option("toolchain-mode", default_value: "live", choices: ["live", "snapshot"])
+    if mode.equals(build.text_of("live")) {
+        return CompilerTools(compiler: build.text_of("{yugoc}"), bindgen: .none)
+    }
+    let snapshot = b.toolchain("ottotext")
+    if !snapshot.available {
+        b.error("No Yugo snapshot. Configure [toolchain.ottotext] in yugo.local.toml or use --option toolchain-mode=live")
+    }
+    let compiler = build.text_of("\(snapshot)/bin/yugoc")
+    // Program defaults also apply to the compiler that runs build.unit_tests.
+    b.defaults(build.program_defaults().compiler(compiler))
+    return CompilerTools(compiler: compiler, bindgen: .some(build.text_of("\(snapshot)/bin/yugo-bindgen")))
+}
+
+public struct Programs {
+    public let otto: build.Target
+    public let finder: build.Target
+    public let inspector: build.Target
+    public let editor: build.Target
+}
+
+public struct WindowTests {
+    public let inspector: build.Target?
+    public let editor: build.Target?
+}
+
+public func contains(_ whole: text.View, _ part: StaticString) -> Bool {
+    let bytes = text.bytes(whole)
+    let wanted = text.bytes(text.literal(part))
+    if bytes.count < wanted.count { return false }
+    for start in 0...(bytes.count - wanted.count) {
+        if core.bytes_equal(bytes[start..<(start + wanted.count)], wanted) { return true }
+    }
+    return false
+}
+
+public func library(_ b: borrowing build.Builder, _ name: StaticString) -> text.String? {
+    for folder in ["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib"] {
+        let path = build.text_of("\(folder)/\(name)")
+        if b.exists(path) { return .some(path) }
+    }
+    return .none
+}
+
+// Keep overflow checks enabled in tests even for release builds.
+let checked: StaticString = "--profile=debug"
+
+// Labels are given to each suite, because defaults add up over the whole script.
+func python(_ label: StaticString, _ name: StaticString, _ script: StaticString) -> build.Test {
+    return build.test(name, "python3").label(label).arg("scripts/\(script)")
+}
+
+func tool(_ name: StaticString, _ source: StaticString, _ level: Int, _ mac: Bool) -> build.Program {
+    let program = build.program(name, source).optimization(level).manual().publish()
+    return if mac { program } else { program.flag("--link-libc=off") }
+}
+
+public func plan(_ b: inout build.Builder, _ programs: borrowing Programs, _ windows: borrowing WindowTests, _ mac: Bool, _ tools: borrowing CompilerTools) {
+    b.defaults(build.test_defaults().timeout(seconds: 600))
+    let otto = programs.otto
+    let plain = b.add(tool("ottoshape_O0", "tools/shape/src/main.yugo", 0, mac).flag(checked))
+    let shape = b.add(tool("ottoshape_O2", "tools/shape/src/main.yugo", 2, mac))
+    let conformance = b.add(tool("otto-conformance", "tools/conformance/main.yugo", 2, mac).flag(checked))
+    let batch = b.add(tool("otto-shape-batch", "tests/shape_batch.yugo", 2, mac).flag(checked))
+    // Suites start in this order, so the long ones come first.
+    core_suites(&b, tools.compiler)
+    ottofont_suites(&b, programs, shape, tools)
+
+    b.add_test(python("text", "shaping_reference", "test_shaping.py").arg_pair("--binary", plain).arg_pair("--binary", shape).arg_pair("--random", "500"))
+    b.add_test(python("text", "malformed_fonts", "test_malformed.py").arg_pair("--binary", plain).arg_pair("--binary", shape))
+    b.add_test(python("text", "woff", "test_woff.py").arg_pair("--otto", otto).arg_pair("--shape", plain).arg_pair("--shape", shape))
+    b.add_test(python("text", "woff2", "test_woff2.py").arg_pair("--shape", plain).arg_pair("--shape", shape))
+    // Making the fonts also checks that the copy in src/ is up to date.
+    let fixtures = b.add(build.command("fixtures", "python3").input_arg("scripts/font_fixtures.py").input("src/synthetic_data.test.yugo")
+        .args(["--check", "--output"]).output_arg("fixtures").manual())
+    b.add_test(python("text", "synthetic_prepared", "test_synthetic.py").arg_pair("--fixtures", fixtures).arg_pair("--layout", otto))
+    b.add_test(python("text", "synthetic_O0", "test_synthetic.py").arg_pair("--fixtures", fixtures).arg_pair("--binary", plain))
+    b.add_test(python("text", "synthetic_O2", "test_synthetic.py").arg_pair("--fixtures", fixtures).arg_pair("--binary", shape))
+    b.add_test(python("text", "opt_in_shaping", "test_gpu_shaping.py").arg_pair("--shape", shape).arg_pair("--otto", otto).arg_pair("--batch", batch))
+    b.add_test(python("text", "ottoman_passages", "ottoman_passages.py").arg_pair("--otto", otto))
+    b.add_test(python("text", "unicode_conformance", "conformance.py").arg_pair("--binary", conformance))
+    b.add_test(python("text", "mixed_paragraph", "test_paragraph.py").arg_pair("--otto", otto).arg_pair("--shape", shape))
+    b.add_test(python("text", "kern_table", "test_kern.py").arg_pair("--shape", shape))
+    b.add_test(python("text", "apple_tables", "test_apple_tables.py").arg_pair("--shape", shape))
+    b.add_test(python("scripts", "hebrew", "test_hebrew.py").arg_pair("--shape", shape).arg_pair("--otto", otto))
+    b.add_test(python("scripts", "thai", "test_thai.py").arg_pair("--shape", shape).arg_pair("--otto", otto).arg_pair("--conformance", conformance))
+    script_suites(&b, "O0", plain, otto, conformance)
+    script_suites(&b, "O2", shape, otto, conformance)
+
+    for test in [("spacing_truncation", "test_truncation.py"), ("full_justification", "test_full_justification.py"), ("ruby", "test_ruby.py"),
+                 ("paragraph_shape", "test_paragraph_shape.py"), ("east_asian_marks", "test_east_asian_marks.py"), ("tabs", "test_tabs.py"),
+                 ("line_breaks", "test_line_breaks.py"), ("punctuation", "test_punctuation.py"), ("hyphenation", "test_hyphenation.py"),
+                 ("arabic_justification", "test_justification.py"), ("feature_discovery", "test_feature_discovery.py")] {
+        b.add_test(python("text", test.0, test.1).arg_pair("--otto", otto))
+    }
+    for test in [("subtitle_overlay", "test_overlay.py"), ("subtitle_files", "test_subtitles.py"), ("color_graphs", "test_color_graphs.py"),
+                 ("svg_glyphs", "test_svg_glyphs.py"), ("text_effects", "test_text_effects.py"), ("highlight", "test_highlight.py"),
+                 ("objects_and_paths", "test_objects_and_paths.py")] {
+        b.add_test(python("drawing", test.0, test.1).arg_pair("--otto", otto))
+    }
+    b.add_test(python("drawing", "color_glyphs", "test_color.py").arg_pair("--otto", otto).arg_pair("--shape", shape))
+    b.add_test(python("drawing", "bitmap_glyphs", "test_bitmap.py").arg_pair("--otto", otto).arg_pair("--shape", shape))
+    for test in [("word_lists", "word_lists.py"), ("layout_tables", "layout_data.py"), ("unicode_generated", "generate_unicode.py"),
+                 ("font_inventory", "audit_font.py")] {
+        b.add_test(python("data", test.0, test.1).arg("--check"))
+    }
+    b.add_test(python("data", "desktop_font_checksums", "check_fonts.py"))
+    freetype_suites(&b, otto, shape, mac)
+
+    let finder = programs.finder
+    b.add_test(python("fonts", "system_font_fallback", "test_system_fonts.py").arg_pair("--otto", otto).arg_pair("--font", finder))
+    b.add_test(build.test("system_font_missing", finder).label("fonts").arg("OttoText Missing Family 8491").expect_exit(1))
+    window_suites(&b, programs, windows, shape, mac)
+    if mac {
+        b.add_test(build.test("system_font_match", finder).label("fonts").args(["Helvetica Neue", "--bold", "--italic"]))
+        b.add_test(build.test("system_font_list", "python3").label("fonts").arg("-c")
+            .arg("import subprocess, sys; sys.exit('Helvetica Neue' not in subprocess.check_output([sys.argv[1], '--list'], text=True))").arg(finder))
+        let reference = b.add(build.native_program("vector-reference").source("tools/conformance/vector_reference.m").flags(["-fobjc-arc", "-Wall"])
+            .frameworks(["AppKit", "Quartz", "WebKit"]).manual())
+        b.add_test(python("drawing", "vector_export", "test_vector.py").arg_pair("--otto", otto).arg_pair("--reference", reference))
+    }
+}
+
+func core_suites(_ b: inout build.Builder, _ compiler: borrowing text.String) {
+    let sources = b.glob("src/*.yugo")
+    for part in 1...3 {
+        b.add_test(build.test("core_interpreter_\(part)", "sh").label("core")
+            .arg("scripts/core_interpreter.sh").arg(compiler).arg("\(part)").arg("3").all_args(sources))
+    }
+    let native = b.glob("tests/*.test.yugo")
+    let editor = b.glob("ottofont/src/*.yugo")
+    let long = b.glob("ottofont/native_tests/*.test.yugo")
+    for level in [0, 2] {
+        b.add_test(build.unit_tests("core_O\(level)", sources[0]).all_args(rest(sources)).all_args(native).optimization(level).flags([checked, "-j2"]).label("core"))
+        b.add_test(build.unit_tests("ottofont_O\(level)", editor[0]).all_args(rest(editor)).all_args(long)
+            .optimization(level).flags([checked, "-j2"]).labels(["core", "ottofont"]))
+    }
+    b.add_test(build.unit_tests("ottofont_interpreter", editor[0]).all_args(rest(editor)).interpret()
+        .flags([checked, "-j2", "--leaks=fail", "--test-steps", "200000000"]).labels(["core", "ottofont"]))
+    b.add_test(build.test("shaping_vulkan_profile", compiler).label("core").args(["--test", "--interpret", "--target=arm64-macos", "--gpu-target=vulkan1.3",
+        "--filter", "gpu_shaping_on_selected_device", "--leaks=fail", "--validation-cache=off"]).all_args(sources))
+    b.add_test(build.test("core_linux_check", compiler).label("core").args(["check", "--target=arm64-linux", "--validation-cache=off"]))
+    b.add_test(build.test("ottofont_linux_check", compiler).labels(["core", "ottofont"])
+        .args(["check", "--manifest-path", "ottofont/yugo.toml", "--target=arm64-linux", "--validation-cache=off"]))
+}
+
+func rest(_ paths: borrowing core.Buffer<text.String>) -> core.Buffer<text.String> {
+    var others = core.buffer<text.String>(capacity: paths.count())
+    for i in 1..<paths.count() { others.append(paths[i]) }
+    return consume others
+}
+
+func script_suites(_ b: inout build.Builder, _ level: StaticString, _ shape: borrowing build.Target, _ otto: borrowing build.Target, _ conformance: borrowing build.Target) {
+    for test in [("vertical", "test_vertical.py"), ("typography", "test_typography.py"), ("devanagari", "test_devanagari.py"), ("thaana", "test_thaana.py"),
+                 ("symbol_fonts", "test_symbol_fonts.py"), ("syriac", "test_syriac.py")] {
+        b.add_test(build.test("\(test.0)_\(level)", "python3").label("scripts").arg("scripts/\(test.1)").arg_pair("--shape", shape).arg_pair("--otto", otto))
+    }
+    for script in ["orya", "beng", "taml", "gujr", "guru", "telu", "knda", "mlym"] {
+        b.add_test(build.test("indic_\(script)_\(level)", "python3").label("scripts").args(["scripts/test_indic.py", "--script", script])
+            .arg_pair("--shape", shape).arg_pair("--otto", otto))
+    }
+    for script in ["khmr", "mymr", "laoo"] {
+        b.add_test(build.test("southeast_\(script)_\(level)", "python3").label("scripts").args(["scripts/test_southeast.py", "--script", script])
+            .arg_pair("--shape", shape).arg_pair("--otto", otto).arg_pair("--conformance", conformance))
+    }
+    for script in ["sinh", "tibt", "java", "bali", "nko", "adlm"] {
+        b.add_test(build.test("universal_\(script)_\(level)", "python3").label("scripts").args(["scripts/test_universal.py", "--script", script])
+            .arg_pair("--shape", shape).arg_pair("--otto", otto))
+    }
+    b.add_test(build.test("multiscript_\(level)", "python3").label("scripts").arg("scripts/test_scripts.py").arg_pair("--binary", shape))
+}
+
+func freetype_suites(_ b: inout build.Builder, _ otto: borrowing build.Target, _ shape: borrowing build.Target, _ mac: Bool) {
+    let wanted = b.bool_option("freetype", default_value: true)
+    let freetype = b.add(build.pkg_config("freetype", package: "freetype2").manual())
+    let masks = b.add(tool("ottomask", "tools/mask/main.yugo", 2, mac).flag(checked))
+    let their_masks = b.add(build.native_program("ftmask").source("tools/mask/reference.c").link(freetype).system_libraries(["m"]).manual())
+    b.add_test(python("drawing", "freetype_masks", "test_masks.py").arg_pair("--shape", shape).arg_pair("--mask", masks).arg_pair("--oracle", their_masks)
+        .skip_unless(wanted, "turned off by the freetype option"))
+    let hints = b.add(tool("ottohints", "tools/hints/main.yugo", 2, mac).flag(checked))
+    let their_hints = b.add(build.native_program("fthints").source("tools/hints/reference.c").link(freetype).system_libraries(["m"]).manual())
+    b.add_test(python("drawing", "freetype_hinting", "test_hinting.py").arg_pair("--otto", otto).arg_pair("--hints", hints).arg_pair("--oracle", their_hints)
+        .skip_unless(wanted, "turned off by the freetype option"))
+}
+
+func window_suites(_ b: inout build.Builder, _ programs: borrowing Programs, _ windows: borrowing WindowTests, _ shape: borrowing build.Target, _ mac: Bool) {
+    let otto = programs.otto
+    let inspector = programs.inspector
+    let effects = python("inspector", "inspector_effects", "test_inspector_effects.py").arg_pair("--inspect", inspector)
+    if mac {
+        b.add_test(effects)
+        b.add_test(python("inspector", "color_metal", "test_color.py").arg_pair("--otto", otto).arg_pair("--shape", shape).arg_pair("--inspect", inspector))
+        b.add_test(python("inspector", "bitmap_metal", "test_bitmap.py").arg_pair("--otto", otto).arg_pair("--shape", shape).arg_pair("--inspect", inspector))
+        b.add_test(build.test("macos_snapshot", inspector).label("inspector").arg("tests/fonts/NotoNaskhArabic-Regular.ttf")
+            .arg_pair("--snapshot", "{build}/preview.png"))
+        // A label can select manual tests, so desktop tests use only the windows label.
+        if let events = windows.inspector { b.add_test(build.test("inspector_events", events).label("windows").manual()) }
+        if let events = windows.editor { b.add_test(build.test("ottofont_events", events).label("windows").manual()) }
+        return
+    }
+    b.add_test(effects.arg("--cpu"))
+    // These send real input, so they need an X server of their own.
+    let server = b.find_program("xvfb-run")
+    let reason = "needs xvfb-run, libX11 and libXtst"
+    for window in [("inspector_events", windows.inspector), ("ottofont_events", windows.editor)] {
+        var suite = build.test(window.0, "xvfb-run").label("windows").args(["-a", "-s", "-screen 0 1600x1000x24"])
+            .env("OTTO_VIRTUAL_DISPLAY", "1").timeout(seconds: 120)
+        if let events = window.1 { suite = suite.arg(events) } else { suite = suite.skip(reason) }
+        if case .none = server { suite = suite.skip(reason) }
+        b.add_test(suite)
+    }
+}
+
+func ottofont_suites(_ b: inout build.Builder, _ programs: borrowing Programs, _ shape: borrowing build.Target, _ tools: borrowing CompilerTools) {
+    let otto = programs.otto
+    let editor = programs.editor
+    let uv = b.find_program("uv")
+    var ufo = python("ottofont", "ottofont_ufo", "test_ufo.py").arg_pair("--ottofont", editor)
+    var compiles = python("ottofont", "ottofont_compile", "test_compile.py").arg_pair("--ottofont", editor).arg_pair("--otto", otto)
+    if let uv {
+        ufo = ufo.arg_pair("--uv", uv)
+        compiles = compiles.arg_pair("--uv", uv)
+    } else {
+        ufo = ufo.skip("needs uv")
+        compiles = compiles.skip("needs uv")
+    }
+    b.add_test(compiles)
+    b.add_test(ufo)
+    b.add_test(with_uv("ottofont_strokes", "test_strokes.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "numpy==2.3.5"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_writer", "test_font_writer.py", ["fonttools==4.60.1", "brotli==1.2.1", "uharfbuzz==0.57.0", "freetype-py==2.5.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_replay", "test_ottofont.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "pillow==12.0.0"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_outlines", "test_outlines.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_overlap", "test_overlap.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor).arg("--fonts"))
+    b.add_test(with_uv("ottofont_masters", "test_masters.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_variable", "test_variable.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.53.0", "numpy==2.3.5"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_panels", "test_panels.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_colors", "test_marks_filters.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_layers", "test_layers.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_svg", "test_svg_shapes.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_trace", "test_trace.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "numpy==2.3.5"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_images", "test_images.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "pillow==12.0.0"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_glyphs_import", "test_glyphs_import.py", ["glyphsLib==6.17.2", "fonttools==4.69.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_fontra_import", "test_fontra_import.py", ["ufoLib2==0.18.1", "fonttools==4.60.1"], uv).arg_pair("--ottofont", editor))
+    b.add_test(with_uv("ottofont_kerning", "test_kerning.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.57.0"], uv).arg_pair("--ottofont", editor).arg_pair("--shape", shape).arg_pair("--otto", otto))
+    b.add_test(with_uv("ottofont_features", "test_features.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.57.0"], uv).arg_pair("--ottofont", editor).arg_pair("--shape", shape))
+    b.add_test(with_uv("ottofont_nastaliq", "test_nastaliq_rules.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.53.0"], uv).arg_pair("--ottofont", editor).arg_pair("--shape", shape))
+    b.add_test(with_uv("ottofont_nastaliq_positions", "test_nastaliq_rules.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.53.0"], uv).arg_pair("--ottofont", editor).arg("--positions").arg_pair("--shape", shape))
+    b.add_test(with_uv("ottofont_positions", "test_positions.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.53.0", "ufo2ft==3.6.0"], uv).arg_pair("--ottofont", editor).arg_pair("--shape", shape))
+    b.add_test(with_uv("ottofont_marks", "test_marks.py", ["ufoLib2==0.18.1", "fonttools==4.60.1", "uharfbuzz==0.53.0", "ufo2ft==3.6.0"], uv).arg_pair("--ottofont", editor).arg_pair("--shape", shape))
+    // Building OttoFont needs no Clang 22, because the result is kept in the repository.
+    let made = b.add(tools.bindings("font_window", "native/ottofont.h").allow(["OF*", "of_*"]).manual())
+    b.add_test(python("ottofont", "ottofont_bindings", "font_window_bindings.py").arg("--check").arg_pair("--made", made))
+}
+
+func with_uv<const N: Int>(_ name: StaticString, _ script: StaticString, _ packages: [StaticString; N], _ uv: borrowing text.String?) -> build.Test {
+    var suite = build.test(name, "uv").label("ottofont").args(["run", "--no-project"])
+    for package in packages { suite = suite.arg_pair("--with", package) }
+    if case .none = uv { suite = suite.skip("needs uv") }
+    return suite.arg("python").arg("scripts/\(script)")
+}

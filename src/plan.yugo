@@ -1,0 +1,583 @@
+import core
+import text
+
+enum StageMethod: core.Equatable {
+    case general
+    case multiple
+    case ligature
+    case pair
+}
+struct Stage {
+    var aliases: core.Array<FeatureDefault>? = .none
+    let feature: Int = 0
+    let default_value: Int = 1
+    let reverse: Bool = false
+    let entry: Lookup
+    let index: Int = 0
+    var indic_mask: Int = 0
+    let method: StageMethod
+    let form: Int
+    let expansions: Optional<core.Array<ExpansionContext>> = .none
+
+    func selects(_ slot: borrowing Slot, _ mask: u64, _ bit: u64) -> Bool {
+        return (mask & bit) != 0 && (self.indic_mask == 0 || (self.indic_mask & slot.form) != 0) && (self.form <= 0 || slot.form == self.form) && (
+            self.form != -1 || slot.mirror
+        )
+    }
+}
+func joiner_feature(_ stage: borrowing Stage) -> Bool {
+    if stage.feature == tag("mark") || stage.feature == tag("mkmk") { return true }
+    if let aliases = stage.aliases {
+        for alias in aliases.span() { if alias.tag == tag("mark") || alias.tag == tag("mkmk") { return true } }
+    }
+    return false
+}
+public struct ShapePlan {
+    let unicode_vertical_forms: Bool = false
+    public let features: core.Array<FeatureSetting>? = .none
+    var gpu: Shared<GpuShapePlan>? = .none
+    public let face: FontFace
+    public let options: ShapeOptions
+    let indic_initial: Int = 0
+    let indic_final: Int = 0
+    let indic_end: Int = 0
+    let old_rules: Bool = false
+    let morx: Bool = false
+    let kerx: Bool = false
+    let shaped_marks: Bool = false
+    let bare_marks: Bool = false
+    let wide_marks: Bool = false
+    let kerning: core.Array<KernSubtable>
+    let indic_probes: IndicProbeStages = IndicProbeStages()
+    let sub_index: core.Array<u64>
+    let pos_index: core.Array<u64>
+    let substitutions: core.Array<Stage>
+    let positions: core.Array<Stage>
+    let contexts: Optional<core.Array<IndexedContext>>
+    let rule_sets: PreparedRuleSets?
+}
+public func script_tag(_ script: Script) -> Int {
+    switch script {
+        case .latin:
+            return tag("latn")
+        case .arabic:
+            return tag("arab")
+        case .cyrillic:
+            return tag("cyrl")
+        case .devanagari:
+            return tag("dev2")
+        case .kana: return tag("kana")
+        case .hangul: return tag("hang")
+        case .hebrew: return tag("hebr")
+        case .thai: return tag("thai")
+        case .bengali: return tag("bng2")
+        case .tamil: return tag("tml2")
+        case .gujarati: return tag("gjr2")
+        case .gurmukhi: return tag("gur2")
+        case .telugu: return tag("tel2")
+        case .kannada: return tag("knd2")
+        case .malayalam: return tag("mlm2")
+        case .khmer: return tag("khmr")
+        case .myanmar: return tag("mym2")
+        case .lao: return tag("lao ")
+        case .odia: return tag("ory2")
+        case .syriac: return tag("syrc")
+        case .thaana: return tag("thaa")
+        case .universal(let value): return value
+        case .han:
+            return tag("hani")
+    }
+}
+func end_phase(_ stages: inout core.Buffer<Stage>, _ start: inout Int) -> Result<(), ShapeError> {
+    order_feature_phase(&stages, start)?
+    start = stages.count()
+    return .ok(())
+}
+func lists_feature(_ data: Reader, _ feature: Int) -> Result<Bool, ShapeError> {
+    let records = data.u16(6)?
+    let n = data.u16(records)?
+    if n > 4096 { return .err(failure(.limit, records)) }
+    for i in 0..<n { if data.u32(records + 2 + i * 6)? == feature { return .ok(true) } }
+    return .ok(false)
+}
+func add_stage(
+    _ data: Reader,
+    _ feature: Int,
+    _ form: Int,
+    _ options: ShapeOptions,
+    _ positioning: Bool,
+    _ checks: inout PlanChecks,
+    _ stages: inout core.Buffer<Stage>,
+    default_value: Int = 1
+) -> Result<(), ShapeError> {
+    var indices = feature_lookups(
+        data,
+        feature,
+        options.language_tag,
+        layout_tag(data, options.script)?,
+        stages.allocator(), coords: checks.coords, global_search: feature == tag("vert") && options.direction == .ttb
+    )?
+    // OpenType applies selected lookups in LookupList order.
+    var ascending = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(indices.mutable_span(), &ascending)
+    preflight(data, indices.span(), positioning, &checks)?
+    for index in indices.span() {
+        let entry = lookup(data, index)?
+        // Lookup type 2 means MultipleSubst in GSUB and PairPos in GPOS.
+        var method = StageMethod.general
+        var expansions: Optional<core.Array<ExpansionContext>> = .none
+        if only_lookup_type(data, entry, 2, extension_kind: if positioning { 9 } else { 7 })? {
+            method = if positioning { .pair } else { .multiple }
+        } else if !positioning && only_lookup_type(data, entry, 4, extension_kind: 7)? {
+            // GSUB type 4 forms ligatures, including through ExtensionSubst.
+            method = .ligature
+        } else if !positioning {
+            expansions = expansion_contexts(data, entry, stages.allocator())?
+            if let _ = expansions {
+                method = .multiple
+            }
+        }
+        append(&stages, Stage(feature: feature, default_value: default_value, reverse: !positioning && only_lookup_type(data, entry, 8, extension_kind: 7)?, entry: entry, index: index,
+            indic_mask: if indic_script(options.script) { indic_feature_mask(feature, options.script) } else { 0 },
+            method: method, form: form, expansions: expansions))?
+    }
+    return .ok(())
+}
+public func prepare_shape(_ face: borrowing FontFace, options: ShapeOptions = ShapeOptions(), features: core.Array<FeatureSetting>? = .none)
+    -> Result<ShapePlan, ShapeError> {
+    return prepare_allocated(face, options, core.system_allocator(), rules: .glyphs_and_classes, features: features)
+}
+func prepare_allocated(
+    _ face: borrowing FontFace,
+    _ options: ShapeOptions,
+    _ alloc: borrowing Allocator,
+    rules: RulePreparation, features: core.Array<FeatureSetting>? = .none
+) -> Result<ShapePlan, ShapeError> {
+    if (options.direction != .ttb && !options.itemized && right_to_left(options.script) != (options.direction == .rtl)) ||
+        options.language_tag < 0 || options.language_tag > 0xffffffff {
+        return .err(failure(.unsupported_run, 0))
+    }
+    if let entries = features {
+        if entries.count() > 256 { return .err(failure(.limit, 0)) }
+        for entry in entries.span() {
+            for shift in [24, 16, 8, 0] {
+                let byte = (entry.tag >> shift) & 255
+                if byte < 32 || byte > 126 || entry.tag > 0xffffffff || entry.tag < 0 {
+                    return .err(failure(.unsupported_run, 0))
+                }
+            }
+        }
+    }
+    var checks = PlanChecks(
+        coords: face.coords_,
+        budget: ShapeBuffer(slots: allocate<Slot>(0, alloc)?),
+        rule_sets: allocate<IndexedRuleSet>(0, alloc)?,
+        context_keys: allocate<Int>(0, alloc)?,
+        preparation: rules,
+        remaining_rules: if rules != .none { max_prepared_rules } else { 0 }
+    )
+    var sub = allocate<Stage>(8, alloc)?
+    var pos = allocate<Stage>(8, alloc)?
+    var user_phase = 0
+    var initial = 0
+    var final_reorder = 0
+    var indic_end = 0
+    var indic_probes = IndicProbeStages()
+    let morx = uses_morx(face, options.script)?
+    let kerx = uses_kerx(face, morx)
+    if morx {
+    } else if indic_script(options.script) {
+        if !supports_indic(face, options.script)? {
+            return .err(failure(.unsupported_font, 0))
+        }
+        let data = face.table(tag("GSUB"))?
+        if southeast_script(options.script) || universal_script(options.script) {
+            let ends = if universal_script(options.script) { universal_stages(data, options, &checks, &sub, &indic_probes)? }
+                else { southeast_stages(data, options, &checks, &sub)? }
+            initial = ends[0]
+            final_reorder = ends[1]
+            indic_end = ends[1]
+            user_phase = indic_end
+        } else {
+            let early = [0, tag("locl"), tag("ccmp")]
+            add_indic_group(data, core.read_span(early), options, false, &checks, &sub)?
+            initial = sub.count()
+            for f in [tag("nukt"), tag("akhn"), tag("rphf"), tag("rkrf"), tag("pref"),
+                tag("blwf"), tag("abvf"), tag("half"), tag("pstf"), tag("vatu"), tag("cjct")] {
+                let first = sub.count()
+                add_stage(data, f, 0, options, false, &checks, &sub)?
+                indic_probes.record(f, first, sub.count())
+            }
+            final_reorder = sub.count()
+            let presentation = [tag("init"), tag("pres"), tag("abvs"), tag("blws"), tag("psts"), tag("haln")]
+            add_indic_group(data, core.read_span(presentation), options, false, &checks, &sub)?
+            indic_end = sub.count()
+            user_phase = indic_end
+            let common = [tag("calt"), tag("rclt"), tag("rlig"), tag("clig")]
+            let count = if options.standard_ligatures { 4 } else { 3 }
+            add_indic_group(data, common[0..<count], options, false, &checks, &sub)?
+        }
+    } else if face.has_table(tag("GSUB")) {
+        let data = face.table(tag("GSUB"))?
+        // Shared lookups run in font order within each phase. Joining forms require separate phases.
+        let joins = arabic_rules(options.script) && options.direction != .ttb
+        add_stage(data, 0, 0, options, false, &checks, &sub)?
+        end_phase(&sub, &user_phase)?
+        if options.direction == .rtl {
+            add_stage(data, tag("rtla"), 0, options, false, &checks, &sub)?
+            add_stage(data, tag("rtlm"), -1, options, false, &checks, &sub)?
+        } else if options.direction == .ltr {
+            for f in [tag("ltra"), tag("ltrm")] { add_stage(data, f, 0, options, false, &checks, &sub)? }
+        }
+        if joins {
+            for f in [tag("frac"), tag("numr"), tag("dnom")] { add_stage(data, f, 0, options, false, &checks, &sub, default_value: 0)? }
+            add_stage(data, tag("stch"), 0, options, false, &checks, &sub)?
+            end_phase(&sub, &user_phase)?
+        }
+        add_stage(data, tag("ccmp"), 0, options, false, &checks, &sub)?
+        add_stage(data, tag("locl"), 0, options, false, &checks, &sub)?
+        if joins { end_phase(&sub, &user_phase)? }
+        if options.script == .hangul {
+            let forms = [tag("ljmo"), tag("vjmo"), tag("tjmo")]
+            for j in 0..<3 { add_stage(data, forms[j], j + 1, options, false, &checks, &sub)? }
+        }
+        if options.sideways && options.direction != .ttb { add_stage(data, tag("vrtr"), 0, options, false, &checks, &sub)? }
+        if joins {
+            let forms = [tag("isol"), tag("fina"), tag("fin2"), tag("fin3"), tag("medi"), tag("med2"), tag("init")]
+            let values = [1, 2, 5, 6, 3, 7, 4]
+            for i in 0..<7 {
+                // Only Syriac has letters with second and third forms.
+                if values[i] > 4 && options.script != .syriac { continue }
+                add_stage(data, forms[i], values[i], options, false, &checks, &sub)?
+                end_phase(&sub, &user_phase)?
+            }
+        }
+        add_stage(data, tag("rlig"), 0, options, false, &checks, &sub)?
+        if joins && options.script != .syriac { end_phase(&sub, &user_phase)? }
+        if options.direction != .ttb {
+            add_stage(data, tag("calt"), 0, options, false, &checks, &sub)?
+            // Fonts with rclt expect it to run alongside calt, as in HarfBuzz.
+            if joins && !lists_feature(data, tag("rclt"))? { end_phase(&sub, &user_phase)? }
+            add_stage(data, tag("rclt"), 0, options, false, &checks, &sub)?
+        }
+        if options.standard_ligatures && options.direction != .ttb {
+            for f in [tag("liga"), tag("clig")] {
+                add_stage(data, f, 0, options, false, &checks, &sub)?
+            }
+        }
+        if arabic_rules(options.script) && options.direction != .ttb {
+            add_stage(data, tag("mset"), 0, options, false, &checks, &sub)?
+        }
+        // A feature can have lookups in both GSUB and GPOS, even when its main purpose is positioning.
+        for f in [tag("abvm"), tag("blwm"), tag("mark"), tag("mkmk")] { add_stage(data, f, 0, options, false, &checks, &sub)? }
+        if options.direction != .ttb { for f in [tag("dist"), tag("curs"), tag("kern")] { add_stage(data, f, 0, options, false, &checks, &sub)? } }
+    }
+    if options.direction == .ttb && !morx && face.has_table(tag("GSUB")) {
+        add_stage(face.table(tag("GSUB"))?, tag("vert"), 0, options, false, &checks, &sub)?
+    }
+    if face.has_table(tag("GPOS")) && !kerx {
+        let data = face.table(tag("GPOS"))?
+        if options.direction == .ttb {
+            for f in [0, tag("abvm"), tag("blwm"), tag("mark"), tag("mkmk"), tag("ccmp"), tag("locl"), tag("rlig")] {
+                add_stage(data, f, 0, options, true, &checks, &pos)?
+            }
+        } else if indic_script(options.script) {
+            let features = [0, tag("dist"), tag("abvm"), tag("blwm"), tag("kern"), tag("curs"), tag("mark"), tag("mkmk")]
+            add_indic_group(data, core.read_span(features), options, true, &checks, &pos)?
+        } else {
+            for f in [0, tag("dist"), tag("abvm"), tag("blwm"), tag("curs"), tag("kern"), tag("mark"), tag("mkmk"), tag("ccmp"), tag("locl"), tag("rlig"), tag("calt"), tag("rclt")] {
+                add_stage(data, f, 0, options, true, &checks, &pos)?
+            }
+            if options.standard_ligatures { for f in [tag("liga"), tag("clig")] { add_stage(data, f, 0, options, true, &checks, &pos)? } }
+        }
+    }
+    for positioning in [false, true] {
+        let table = if positioning { tag("GPOS") } else { tag("GSUB") }
+        if !face.has_table(table) || (if positioning { kerx } else { morx }) { continue }
+        let data = face.table(table)?
+        if !positioning && !(arabic_rules(options.script) && options.direction != .ttb && !indic_script(options.script)) {
+            for f in [tag("frac"), tag("numr"), tag("dnom")] {
+                add_stage(data, f, 0, options, false, &checks, &sub, default_value: 0)?
+            }
+        }
+        if let settings = features {
+            for setting in settings.span() {
+                let f = setting.tag
+                let stages = if positioning { pos.span() } else { sub.span() }
+                if !includes_feature(stages, f) && setting.value != 0 {
+                    if positioning {
+                        add_stage(data, f, 0, options, true, &checks, &pos, default_value: 0)?
+                    } else {
+                        add_stage(data, f, 0, options, false, &checks, &sub, default_value: 0)?
+                    }
+                }
+            }
+        }
+        if positioning { order_feature_phase(&pos, 0)? } else { order_feature_phase(&sub, user_phase)? }
+    }
+    let empty = Reader(data: face.bytes(), memo: nil)
+    let subs = lookup_index(
+        if sub.count() ==
+            0 { empty } else { face.table(tag("GSUB"))? },
+        sub.span(),
+        false,
+        face.glyph_count(),
+        &checks.budget
+    )?
+    let positions = lookup_index(
+        if pos.count() ==
+            0 { empty } else { face.table(tag("GPOS"))? },
+        pos.span(),
+        true,
+        face.glyph_count(),
+        &checks.budget
+    )?
+    let has_vert = options.direction == .ttb && includes_feature(sub.span(), tag("vert"))
+    var use_forms = options.direction == .ttb && !has_vert
+    if options.direction == .ttb, let settings = features {
+        for setting in settings.span() {
+            if setting.tag == tag("vert") {
+                if let _ = setting.range {
+                    if has_vert && setting.value != 0 { use_forms = false }
+                } else { use_forms = setting.value == 0 || !has_vert }
+            }
+        }
+    }
+    let simple = plain_script(options.script)
+    let old_kerning = options.direction != .ttb && !includes_feature(pos.span(), tag("kern")) &&
+        (!morx || simple || arabic_rules(options.script) || options.script == .hebrew)
+    let kerning = if kerx { kerx_subtables(face, options.direction == .ttb)? }
+        else if old_kerning { kern_subtables(face)? } else { freeze(allocate<KernSubtable>(0, core.system_allocator())?)? }
+    var machines = false
+    var crossing = false
+    for t in kerning.span() {
+        if t.format == 1 { machines = true }
+        if t.cross { crossing = true }
+    }
+    var old_rules = false
+    if !morx && indic_script(options.script) && old_script_tag(options.script) != 0 {
+        old_rules = layout_tag(face.table(tag("GSUB"))?, options.script)? == old_script_tag(options.script)
+    }
+    var plan = ShapePlan(
+        unicode_vertical_forms: use_forms,
+        features: features,
+        face: face,
+        options: options,
+        indic_initial: initial,
+        indic_final: final_reorder,
+        indic_end: indic_end,
+        old_rules: old_rules,
+        morx: morx,
+        kerx: kerx,
+        shaped_marks: !kerx && !crossing && !face.has_table(tag("GPOS")) && !face.has_bitmaps() &&
+            (simple || arabic_rules(options.script) || options.script == .hebrew),
+        bare_marks: morx && !kerx && !machines && simple,
+        wide_marks: kerx || machines,
+        kerning: kerning,
+        indic_probes: indic_probes,
+        sub_index: subs,
+        pos_index: positions,
+        substitutions: freeze(consume sub)?,
+        positions: freeze(consume pos)?,
+        contexts: prepare_context_index(face, &checks.context_keys)?,
+        rule_sets: prepare_rule_sets(
+            face,
+            &checks.rule_sets,
+            includes_glyphs: rules == .glyphs_and_classes
+        )?
+    )
+    if options.shaping == .gpu && !morx && kerning.count() == 0 && !options.sideways && !has_features(features) && face.axis_count() == 0 && options.script == .latin && options.direction == .ltr {
+        plan.gpu = prepare_gpu(plan, alloc)
+    }
+    return .ok(plan)
+}
+public func shape_prepared(_ plan: borrowing ShapePlan, _ input: text.View) -> Result<ShapedRun,
+    ShapeError> {
+    return execute_plan(plan, input, core.system_allocator(), memo: nil, pairs: nil)
+}
+func execute_plan(
+    _ plan: borrowing ShapePlan,
+    _ input: text.View,
+    _ allocator: borrowing Allocator,
+    memo: *mut MemoEntry,
+    pairs: *mut PairDelta,
+    allow_gpu: Bool = true,
+    source_offset: Int = -1, suppress_vert: Bool = false, track_joins: Bool = false, tatweels: core.Array<Int>? = .none
+) -> Result<ShapedRun, ShapeError> {
+    if text.byte_count(input) > max_run_bytes {
+        return .err(failure(.limit, 0))
+    }
+    if source_offset < 0 { validate_feature_ranges(plan.features, input)? }
+    if allow_gpu, let gpu_plan = plan.gpu {
+        let size = text.byte_count(input)
+        if gpu_plan.pointee.accepts(text.bytes(input)) {
+            let ranges = [text.ByteRange(start: 0, end: size)]
+            if let shaped = gpu_plan.pointee.shape(plan.face, text.bytes(input), core.read_span(ranges), size, allocator)? {
+                return .ok(shaped[0])
+            }
+        }
+    }
+    if !plan.morx, let direct = simple_run(plan, input, allocator)? {
+        return .ok(direct)
+    }
+    let options = plan.options
+    let face = plan.face
+    var buffer = input_slots(face, input, allocator, options,
+        positions_marks: includes_feature(plan.positions.span(), tag("mark")), apple: plan.morx)?
+    buffer.bare_marks = plan.bare_marks
+    buffer.wide_marks = plan.wide_marks
+    buffer.track_joins = track_joins
+    if !plan.morx && (options.script == .thai || options.script == .lao) { arrange_thai(face, &buffer)? }
+    if let boundaries = tatweels { insert_tatweels(face, &buffer, boundaries.span())? }
+    if plan.unicode_vertical_forms && !suppress_vert {
+        let forms = core.static_bytes(#embed_bytes("assets/vertical_forms.bin"))
+        for i in 0..<buffer.slots.count() {
+            let code = buffer.slots[i].scalar
+            let form = mapped_codepoint(forms, code)
+            if form != code, let scalar = core.char_from_u32(u32(form)) {
+                let id = face.nominal_glyph(scalar)?
+                if id != 0 { buffer.slots[i].glyph = id; buffer.slots[i].missing = false }
+            }
+        }
+    }
+    buffer.settings = plan.features
+    buffer.feature_offset = core.max(0, source_offset)
+    let controlled = has_features(plan.features)
+    buffer.controlled = controlled
+    if buffer.has_fraction_slash { assign_fractions(&buffer) }
+    buffer.contexts = plan.contexts
+    buffer.rule_sets = plan.rule_sets
+    if plan.morx {
+        shape_morx(plan, &buffer)?
+        if arabic_rules(options.script) { assign_joining(&buffer) }
+    } else if indic_script(options.script) {
+        shape_indic(plan, &buffer, memo)?
+    }
+    if arabic_rules(options.script) && !plan.morx {
+        order_arabic_marks(&buffer)?
+        if options.script == .syriac { assign_syriac_joining(&buffer) } else { assign_joining(&buffer) }
+    }
+    if plan.substitutions.count() > plan.indic_end {
+        let table = face.table(tag("GSUB"))?
+        let data = Reader(data: table.data, memo: memo, table_id: 0)
+        let masks = plan.sub_index.span()
+        buffer.sub_index = .some(plan.sub_index)
+        for s in buffer.slots.span() {
+            buffer.present = buffer.present | masks[s.glyph]
+        }
+        if !buffer.indic {
+            for s in buffer.slots.span() { if s.hidden { buffer.transparent = true; break } }
+            // Elsewhere a joiner does not stop letters from joining into one glyph.
+            buffer.loose_joiners = buffer.transparent && !arabic_rules(options.script)
+        }
+        var scratch: MultipleWriter? = .none
+        for n in plan.indic_end..<plan.substitutions.count() {
+            let bit = stage_bit(n)
+            if (buffer.present & bit) == 0 {
+                continue
+            }
+            let stage = plan.substitutions[n]
+            if suppress_vert && stage.feature == tag("vert") { continue }
+            buffer.aliases = stage.aliases
+            buffer.active_feature = stage.feature
+            buffer.feature_default = stage.default_value
+            if options.script == .khmer {
+                buffer.manual_joiners = presentation_feature(stage)
+                buffer.loose_joiners = !buffer.manual_joiners
+            }
+            let automatic = fraction_tag(stage.feature)
+            if automatic && !controlled && !buffer.has_fraction_slash { continue }
+            let filtered = controlled || automatic
+            buffer.controlled = filtered
+            if stage.reverse {
+                var cursor = buffer.slots.count()
+                while cursor > 0 {
+                    cursor -= 1
+                    let slot = buffer.slots[cursor]
+                    if stage.selects(slot, masks[slot.glyph], bit) &&
+                        lookup_value(stage.feature, stage.default_value, stage.aliases, slot, buffer.settings, buffer.feature_offset) != 0 {
+                        let _ = apply_substitution(face, data, stage.entry, &buffer, cursor, 0)?
+                    }
+                }
+                continue
+            }
+            if !filtered && stage.method == .multiple && buffer.slots.count() >= min_stream_slots {
+                apply_multiple_stage(face, data, stage, masks, bit, &buffer, &scratch)?
+                continue
+            }
+            if !filtered && stage.method == .ligature {
+                apply_ligature_stage(face, data, stage, masks, bit, &buffer)?
+                continue
+            }
+            var at = 0
+            while at < buffer.slots.count() {
+                spend(&buffer, 1)?
+                if (masks[buffer.slots[at].glyph] & bit) == 0 {
+                    at += 1
+                    continue
+                }
+                let slot = buffer.slots[at]
+                if !stage.selects(slot, masks[slot.glyph], bit) {
+                    at += 1
+                    continue
+                }
+                if filtered {
+                    buffer.alternate = lookup_value(stage.feature, stage.default_value, stage.aliases, slot, buffer.settings, buffer.feature_offset)
+                    if buffer.alternate == 0 {
+                        at += 1
+                        continue
+                    }
+                }
+                let result = apply_substitution(face, data, stage.entry, &buffer, at, 0)?
+                at = result.next
+            }
+        }
+    }
+    buffer.loose_joiners = false
+    // Kerning still sees deleted glyphs, as in HarfBuzz.
+    let late = plan.morx && (plan.kerx || !face.has_table(tag("GPOS")))
+    if plan.morx && !late { drop_deleted(&buffer)? }
+    initialize_positions(face, &buffer)?
+    buffer.controlled = controlled
+    if plan.positions.count() > 0 {
+        let table = face.table(tag("GPOS"))?
+        let data = Reader(data: table.data, memo: memo, table_id: 1)
+        buffer.positioning = true
+        let masks = plan.pos_index.span()
+        var present = u64(0)
+        for s in buffer.slots.span() {
+            present = present | masks[s.glyph]
+        }
+        for n in 0..<plan.positions.count() {
+            let bit = stage_bit(n)
+            if (present & bit) == 0 {
+                continue
+            }
+            let stage = plan.positions[n]
+            buffer.aliases = stage.aliases
+            buffer.active_feature = stage.feature
+            buffer.feature_default = stage.default_value
+            buffer.stops_at_joiner = joiner_feature(stage)
+            var at = 0
+            while at < buffer.slots.count() {
+                if (masks[buffer.slots[at].glyph] & bit) == 0 {
+                    at += 1
+                    continue
+                }
+                if controlled && lookup_value(stage.feature, stage.default_value, stage.aliases, buffer.slots[at], buffer.settings, buffer.feature_offset) == 0 {
+                    at += 1
+                    continue
+                }
+                if pairs != nil && !track_joins && !controlled && stage.method == .pair {
+                    at = apply_cached_pair(face, data, stage.entry, &buffer, at, pairs)?
+                } else {
+                    let applied = position_at(face, data, stage.entry, &buffer, at, 0)?
+                    at = applied.next
+                }
+            }
+        }
+    }
+    if plan.kerning.count() > 0 { apply_kern_table(plan, &buffer)? }
+    if plan.shaped_marks { place_marks(face, &buffer)? }
+    return finish_run(face, &buffer, late: late)
+}

@@ -1,0 +1,148 @@
+import core
+
+const min_stream_slots: Int = 64
+
+struct MultipleSequence {
+    let offset: Int
+    let count: Int
+
+    func additional_glyph(_ data: Reader, _ i: Int, _ glyph_count: Int) -> Result<Int, ShapeError> {
+        let id = data.u16(self.offset + 2 + i * 2)?
+        if id >= glyph_count {
+            return .err(failure(.invalid_font, self.offset))
+        }
+        return .ok(id)
+    }
+}
+func multiple_sequence(_ data: Reader, _ p: Int, _ glyph: Int) -> Result<MultipleSequence?,
+    ShapeError> {
+    if data.u16(p)? != 1 {
+        return .err(failure(.unsupported_lookup, p))
+    }
+    let index = coverage(data, p + data.u16(p + 2)?, glyph)?
+    if index < 0 {
+        return .ok(.none)
+    }
+    if index >= data.u16(p + 4)? {
+        return .err(failure(.invalid_font, p))
+    }
+    let sequence = p + data.u16(p + 6 + index * 2)?
+    let count = data.u16(sequence)?
+    if count > max_substitution_glyphs {
+        return .err(failure(.limit, sequence))
+    }
+    if !data.contains(sequence + 2, count * 2) {
+        return .err(failure(.invalid_font, sequence))
+    }
+    return .ok(.some(MultipleSequence(offset: sequence, count: count)))
+}
+
+// Output contains the prefix through the last expansion. A one-for-one edit
+// stays in the input buffer until a later expansion or the final prefix copy.
+struct MultipleWriter {
+    var output: core.Buffer<Slot>
+    var pending: Int = 0
+
+    mutating func emit(
+        _ face: borrowing FontFace,
+        _ data: Reader,
+        _ sequence: MultipleSequence,
+        _ masks: ReadSpan<u64>,
+        _ buffer: inout ShapeBuffer,
+        _ at: Int
+    ) -> Result<(), ShapeError> {
+        let slot = buffer.slots[at]
+        if sequence.count == 0 {
+            spend(&buffer, 1)?
+            for i in self.pending..<at { self.output.append(buffer.slots[i]) }
+            let kept = self.output.count()
+            if kept > 0 { join_removed(self.output.mutable_span(), kept - 1, -1, slot) }
+            else if at + 1 < buffer.slots.count() { join_removed(buffer.slots.mutable_span(), at + 1, 1, slot) }
+            else {
+                buffer.slots[at].hidden = true
+                self.output.append(buffer.slots[at])
+            }
+            self.pending = at + 1
+            return .ok(())
+        }
+        replace_glyph(face, &buffer, at, data.u16(sequence.offset + 2)?)?
+        let extra = sequence.count - 1
+        if extra > 0 {
+            let stretches = buffer.active_feature == tag("stch")
+            buffer.slots[at].parted = true
+            if stretches { buffer.slots[at].stretch = stretch_fixed }
+            let cursor = self.output.count() + at - self.pending
+            let logical_count = cursor + buffer.slots.count() - at
+            charge_expansion(&buffer, logical_count, cursor, extra)?
+            reserve_expansion(&self.output, logical_count, extra)?
+            for i in self.pending..<(at + 1) {
+                self.output.append(buffer.slots[i])
+            }
+            for i in 1..<sequence.count {
+                var replacement = slot
+                replacement.glyph = sequence.additional_glyph(data, i, face.glyph_count())?
+                replacement.hidden = false
+                replacement.parted = true
+                replacement.trailing = slot.ligature == 0
+                if stretches { replacement.stretch = if i % 2 == 1 { stretch_repeats } else { stretch_fixed } }
+                buffer.present = buffer.present | masks[replacement.glyph]
+                self.output.append(replacement)
+            }
+            self.pending = at + 1
+        }
+        return .ok(())
+    }
+}
+
+func apply_multiple_stage(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ stage: Stage,
+    _ masks: ReadSpan<u64>,
+    _ bit: u64,
+    _ buffer: inout ShapeBuffer,
+    _ scratch: inout MultipleWriter?
+) -> Result<(), ShapeError> {
+    let entry = stage.entry
+    var writer = switch core.replace(&scratch, .none) {
+        case .some(let saved):
+            consume saved
+        case .none:
+            MultipleWriter(output: allocate<Slot>(0, buffer.slots.allocator())?)
+    }
+    if let rules = stage.expansions {
+        stream_context_expansions(face, data, stage, rules.span(), masks, bit, &buffer, &writer)?
+    } else {
+        for at in 0..<buffer.slots.count() {
+            spend(&buffer, 1)?
+            let slot = buffer.slots[at]
+            if !stage.selects(slot, masks[slot.glyph], bit) || ignored(face, slot.glyph, entry)? {
+                continue
+            }
+            for j in 0..<entry.count {
+                spend(&buffer, 1)?
+                var p = entry.offset + data.u16(entry.offset + 6 + 2 * j)?
+                if entry.kind == 7 {
+                    p += data.u32(p + 4)?
+                }
+                guard let sequence = multiple_sequence(data, p, slot.glyph)? else {
+                    continue
+                }
+                writer.emit(face, data, sequence, masks, &buffer, at)?
+                // The first matching subtable wins. Newly emitted glyphs become
+                // eligible for the next lookup, never for this lookup again.
+                break
+            }
+        }
+    }
+    if writer.pending > 0 {
+        for i in writer.pending..<buffer.slots.count() {
+            writer.output.append(buffer.slots[i])
+        }
+        core.swap(&buffer.slots, &writer.output)
+        writer.output.clear()
+        writer.pending = 0
+    }
+    scratch = .some(consume writer)
+    return .ok(())
+}

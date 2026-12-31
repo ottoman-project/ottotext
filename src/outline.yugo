@@ -1,0 +1,402 @@
+import core
+import simd
+
+typealias Point = simd.Vector<f64, 2>
+struct Edge {
+    let a: Point
+    let b: Point
+}
+// A curve as the font stores it, for vector export. Quadratic curves are raised to cubic.
+struct PathCommand {
+    let kind: Int
+    let a: Point = [0.0, 0.0]
+    let b: Point = [0.0, 0.0]
+    let end: Point
+}
+const path_move: Int = 0
+const path_line: Int = 1
+const path_curve: Int = 2
+
+struct Outline {
+    let sideways: Bool = false
+    let keep_all: Bool = false
+    let even_odd: Bool = false
+    var edges: core.Buffer<Edge>
+    let tolerance: f64
+    var current: Point = [0.0, 0.0]
+    var start: Point = [0.0, 0.0]
+    let recording: Bool = false
+    var commands: core.Buffer<PathCommand>? = .none
+    var moved: Bool = false
+}
+func record(_ outline: inout Outline, _ command: PathCommand) -> Result<(), ShapeError> {
+    // Some fonts close contours that are already closed, or that never began.
+    if command.kind == path_line && command.end[0] == outline.current[0] && command.end[1] == outline.current[1] { return .ok(()) }
+    let first = outline.moved
+    let from = outline.current
+    outline.moved = false
+    outline.current = command.end
+    var list = allocate<PathCommand>(0, outline.edges.allocator())?
+    if let known = core.replace(&outline.commands, .none) { list = consume known }
+    if list.count() >= max_outline_elements { return .err(failure(.limit, 0)) }
+    if first { append(&list, PathCommand(kind: path_move, end: from))? }
+    append(&list, command)?
+    outline.commands = .some(consume list)
+    return .ok(())
+}
+
+// Flatten to an eighth of a device pixel. The depth and segment budgets bound malformed outlines.
+const flatness_pixels: f64 = 0.125
+const max_curve_depth: Int = 16
+const max_outline_elements: Int = 65536
+
+func segment(_ outline: inout Outline, _ end: Point) -> Result<(), ShapeError> {
+    if outline.recording { return record(&outline, PathCommand(kind: path_line, end: end)) }
+    if outline.edges.count() >= max_outline_elements {
+        return .err(failure(.limit, 0))
+    }
+    let axis = if outline.sideways { 0 } else { 1 }
+    if outline.keep_all || outline.current[axis] != end[axis] {
+        append(&outline.edges, Edge(a: outline.current, b: end))?
+    }
+    outline.current = end
+    return .ok(())
+}
+func move_to(_ outline: inout Outline, _ start: Point) {
+    outline.current = start
+    outline.start = start
+    outline.moved = true
+}
+func cubic(_ path: inout Outline, _ b: Point, _ c: Point, _ d: Point, _ depth: Int) -> Result<(),
+    ShapeError> {
+    if path.recording { return record(&path, PathCommand(kind: path_curve, a: b, b: c, end: d)) }
+    let a = path.current
+    // These differences are zero for a straight, uniformly parameterized segment.
+    let u = b * 3.0 - a * 2.0 - d
+    let v = c * 3.0 - d * 2.0 - a
+    let error = core.max(
+        core.max(core.abs(u[0]), core.abs(u[1])),
+        core.max(core.abs(v[0]), core.abs(v[1]))
+    )
+    if error <= path.tolerance || depth == max_curve_depth {
+        return segment(&path, d)
+    }
+    let ab = (a + b) * 0.5
+    let bc = (b + c) * 0.5
+    let cd = (c + d) * 0.5
+    let left = (ab + bc) * 0.5
+    let right = (bc + cd) * 0.5
+    cubic(&path, ab, left, (left + right) * 0.5, depth + 1)?
+    return cubic(&path, right, cd, d, depth + 1)
+}
+func quadratic(_ path: inout Outline, _ control: Point, _ end: Point) -> Result<(), ShapeError> {
+    let start = path.current
+    return cubic(&path, (start + control * 2.0) / 3.0, (end + control * 2.0) / 3.0, end, 0)
+}
+
+struct TTPoint {
+    var xy: Point
+    let flags: Int
+    var last: Bool = false
+}
+const on_curve: Int = 1
+const x_short: Int = 2
+const y_short: Int = 4
+const repeat_flag: Int = 8
+const x_same: Int = 16
+const y_same: Int = 32
+const component_words: Int = 1
+const component_xy: Int = 2
+const component_scale: Int = 8
+const more_components: Int = 32
+const component_xy_scale: Int = 64
+const component_matrix: Int = 128
+const use_component_metrics: Int = 512
+const scaled_component_offset: Int = 2048
+const f2dot14_one: f64 = 16384.0
+const max_component_depth: Int = 32
+
+func read_byte(_ data: Reader, _ p: Int) -> Result<Int, ShapeError> {
+    if !data.contains(p, 1) {
+        return .err(failure(.invalid_font, p))
+    }
+    return .ok(Int(data.data[p]))
+}
+func delta(_ data: Reader, _ p: inout Int, _ flags: Int, _ short_bit: Int, _ same: Int)
+    -> Result<Int, ShapeError> {
+    if (flags & short_bit) != 0 {
+        let n = read_byte(data, p)?
+        p += 1
+        return .ok(if (flags & same) != 0 { n } else { -n })
+    }
+    if (flags & same) != 0 {
+        return .ok(0)
+    }
+    let n = data.i16(p)?
+    p += 2
+    return .ok(n)
+}
+func simple_points(_ data: Reader, _ contours: Int, _ points: inout core.Buffer<TTPoint>)
+    -> Result<(), ShapeError> {
+    if contours == 0 {
+        return .ok(())
+    }
+    let start = points.count()
+    let count = data.u16(10 + 2 * (contours - 1))? + 1
+    if count > max_outline_elements - start {
+        return .err(failure(.limit, 10))
+    }
+    var p = 10 + 2 * contours
+    p += 2 + data.u16(p)?
+    while points.count() - start < count {
+        let flags = read_byte(data, p)?
+        p += 1
+        var n = 1
+        if (flags & repeat_flag) != 0 {
+            n += read_byte(data, p)?
+            p += 1
+        }
+        if n > count - (points.count() - start) {
+            return .err(failure(.invalid_font, p))
+        }
+        for _ in 0..<n {
+            append(&points, TTPoint(xy: [0.0, 0.0], flags: flags))?
+        }
+    }
+    for axis in 0..<2 {
+        var value = 0
+        let short_bit = if axis == 0 { x_short } else { y_short }
+        let same = if axis == 0 { x_same } else { y_same }
+        for i in start..<points.count() {
+            value += delta(data, &p, points[i].flags, short_bit, same)?
+            points[i].xy[axis] = f64(value)
+        }
+    }
+    var prev = -1
+    for i in 0..<contours {
+        let end = data.u16(10 + i * 2)?
+        if end <= prev || end >= count {
+            return .err(failure(.invalid_font, 10 + i * 2))
+        }
+        points[start + end].last = true
+        prev = end
+    }
+    return .ok(())
+}
+func glyph_location(_ loca: Reader, _ index: Int, _ long: Bool) -> Result<Int, ShapeError> {
+    if long {
+        return loca.u32(index * 4)
+    }
+    return .ok(loca.u16(index * 2)? * 2)
+}
+struct PhantomAdjustment {
+    var metric_component: Int = -1
+    var vertical_origin: Int = 0
+    var vertical_advance: Int = 0
+    var origin: Int = 0
+    var advance: Int = 0
+}
+func phantom_adjustment(_ deltas: ReadSpan<Point>, _ start: Int) -> PhantomAdjustment {
+    if deltas.count == 0 { return PhantomAdjustment() }
+    let left = ot_round(deltas[start][0])
+    let top = ot_round(deltas[start + 2][1])
+    return PhantomAdjustment(vertical_origin: top, vertical_advance: top - ot_round(deltas[start + 3][1]), origin: left, advance: ot_round(deltas[start + 1][0]) - left)
+}
+// One part of a composite glyph. The offsets are point numbers unless the flags say otherwise.
+struct Component {
+    let flags: Int
+    let glyph: Int
+    let x: Int
+    let y: Int
+    let right: Point
+    let up: Point
+}
+func read_component(_ data: Reader, _ p: inout Int) -> Result<Component, ShapeError> {
+    let flags = data.u16(p)?
+    let glyph = data.u16(p + 2)?
+    p += 4
+    let signed = (flags & component_xy) != 0
+    var x = 0
+    var y = 0
+    if (flags & component_words) != 0 {
+        x = if signed { data.i16(p)? } else { data.u16(p)? }
+        y = if signed { data.i16(p + 2)? } else { data.u16(p + 2)? }
+        p += 4
+    } else {
+        x = read_byte(data, p)?
+        y = read_byte(data, p + 1)?
+        p += 2
+        if signed && x >= 128 { x -= 256 }
+        if signed && y >= 128 { y -= 256 }
+    }
+    var right: Point = [1.0, 0.0]
+    var up: Point = [0.0, 1.0]
+    if (flags & component_scale) != 0 {
+        right[0] = f64(data.i16(p)?) / f2dot14_one
+        up[1] = right[0]
+        p += 2
+    } else if (flags & component_xy_scale) != 0 {
+        right[0] = f64(data.i16(p)?) / f2dot14_one
+        up[1] = f64(data.i16(p + 2)?) / f2dot14_one
+        p += 4
+    } else if (flags & component_matrix) != 0 {
+        right = [f64(data.i16(p)?), f64(data.i16(p + 2)?)] / f2dot14_one
+        up = [f64(data.i16(p + 4)?), f64(data.i16(p + 6)?)] / f2dot14_one
+        p += 8
+    }
+    return .ok(Component(flags: flags, glyph: glyph, x: x, y: y, right: right, up: up))
+}
+func component_deltas(_ face: borrowing FontFace, _ id: Int, _ data: Reader, _ budget: Int, _ allocator: borrowing Allocator)
+    -> Result<core.Buffer<Point>, ShapeError> {
+    if !face.varied_ { return allocate<Point>(0, allocator) }
+    var components = 0
+    var scan = 10
+    while true {
+        let part = read_component(data, &scan)?
+        components += 1
+        if components > budget { return .err(failure(.limit, scan)) }
+        if (part.flags & more_components) == 0 { break }
+    }
+    let none = allocate<TTPoint>(0, allocator)?
+    return glyph_deltas(face, id, none.span(), components + 4, allocator)
+}
+func tt_points(
+    _ face: borrowing FontFace,
+    _ id: Int,
+    _ points: inout core.Buffer<TTPoint>,
+    _ depth: Int,
+    _ budget: inout Int
+) -> Result<PhantomAdjustment, ShapeError> {
+    if depth >= max_component_depth || budget <= 0 {
+        return .err(failure(.limit, id))
+    }
+    budget -= 1
+    if id < 0 || id >= face.glyph_count() {
+        return .err(failure(.invalid_font, id))
+    }
+    let format = face.table(tag("head"))?.i16(50)?
+    if format != 0 && format != 1 {
+        return .err(failure(.invalid_font, 50))
+    }
+    let loca = face.table(tag("loca"))?
+    let a = glyph_location(loca, id, format == 1)?
+    let b = glyph_location(loca, id + 1, format == 1)?
+    let data = face.table(tag("glyf"))?.slice(a, b - a)?
+    if a == b {
+        if face.varied_ {
+            let originals = points.span()
+            let phantom = glyph_deltas(face, id, originals[0..<0], 4, points.allocator())?
+            return .ok(phantom_adjustment(phantom.span(), 0))
+        }
+        return .ok(PhantomAdjustment())
+    }
+    let contours = data.i16(0)?
+    if contours >= 0 {
+        let first = points.count()
+        simple_points(data, contours, &points)?
+        if !face.varied_ { return .ok(PhantomAdjustment()) }
+        let n = points.count() - first
+        let originals = points.span()
+        let deltas = glyph_deltas(face, id, originals[first..<points.count()], n + 4, points.allocator())?
+        if deltas.count() == 0 { return .ok(PhantomAdjustment()) }
+        for i in 0..<n { points[first + i].xy = points[first + i].xy + deltas[i] }
+        return .ok(phantom_adjustment(deltas.span(), n))
+    }
+    if contours != -1 {
+        return .err(failure(.invalid_font, a))
+    }
+    let first = points.count()
+    let deltas = component_deltas(face, id, data, budget, points.allocator())?
+    var ordinal = 0
+    var metrics: PhantomAdjustment? = .none
+    var p = 10
+    var flags = more_components
+    while (flags & more_components) != 0 {
+        let part = read_component(data, &p)?
+        flags = part.flags
+        let child = part.glyph
+        let base = points.count()
+        var child_metrics = tt_points(face, child, &points, depth + 1, &budget)?
+        if (flags & use_component_metrics) != 0 {
+            if child_metrics.metric_component < 0 { child_metrics.metric_component = child }
+            if face.varied_ { child_metrics.advance += face.nominal_advance(child) - face.nominal_advance(id) }
+            metrics = .some(child_metrics)
+        }
+        for i in base..<points.count() {
+            let point = points[i].xy
+            points[i].xy = part.right * point[0] + part.up * point[1]
+        }
+        var offset: Point = [f64(part.x), f64(part.y)]
+        if (flags & component_xy) == 0 {
+            if part.x >= base - first || part.y >= points.count() - base {
+                return .err(failure(.invalid_font, p))
+            }
+            offset = points[first + part.x].xy - points[base + part.y].xy
+        } else {
+            if deltas.count() != 0 { offset = offset + deltas[ordinal] }
+            if (flags & scaled_component_offset) != 0 {
+                offset = part.right * offset[0] + part.up * offset[1]
+            }
+        }
+        ordinal += 1
+        for i in base..<points.count() {
+            points[i].xy = points[i].xy + offset
+        }
+    }
+    if let inherited = metrics { return .ok(inherited) }
+    return .ok(phantom_adjustment(deltas.span(), ordinal))
+}
+func tt_outline(_ face: borrowing FontFace, _ id: Int, _ path: inout Outline) -> Result<(),
+    ShapeError> {
+    var points = allocate<TTPoint>(32, path.edges.allocator())?
+    var budget = max_outline_elements
+    let metrics = tt_points(face, id, &points, 0, &budget)?
+    let source = if metrics.metric_component >= 0 { metrics.metric_component } else { id }
+    let origin = metrics.origin + face.origin_shift(source, face.glyph_header(source)?)
+    if origin != 0 {
+        for i in 0..<points.count() { points[i].xy[0] -= f64(origin) }
+    }
+    return trace_points(points.span(), &path)
+}
+func trace_points(_ points: ReadSpan<TTPoint>, _ path: inout Outline) -> Result<(), ShapeError> {
+    var first = 0
+    for last in 0..<points.count {
+        if !points[last].last {
+            continue
+        }
+        var start = points[first].xy
+        if (points[first].flags & on_curve) == 0 {
+            start = points[last].xy
+            if (points[last].flags & on_curve) == 0 {
+                start = (points[first].xy + start) * 0.5
+            }
+        }
+        move_to(&path, start)
+        var control = start
+        var pending = false
+        for i in first..<(last + 1) {
+            let point = points[i]
+            if (point.flags & on_curve) != 0 {
+                if pending {
+                    quadratic(&path, control, point.xy)?
+                } else {
+                    segment(&path, point.xy)?
+                }
+                pending = false
+            } else {
+                if pending {
+                    quadratic(&path, control, (control + point.xy) * 0.5)?
+                }
+                control = point.xy
+                pending = true
+            }
+        }
+        if pending {
+            quadratic(&path, control, start)?
+        } else {
+            segment(&path, start)?
+        }
+        first = last + 1
+    }
+    return .ok(())
+}

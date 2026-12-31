@@ -1,0 +1,295 @@
+import core
+
+// Each transformed substream has its own cursor. A read can never borrow
+// bytes from the next substream, even for variable-length fields.
+scoped struct Woff2Cursor {
+    let data: Reader
+    var pos: Int = 0
+
+    func done() -> Bool {
+        return self.pos == self.data.data.count
+    }
+
+    mutating func byte() -> Result<Int, ShapeError> {
+        let b = read_byte(self.data, self.pos)?
+        self.pos += 1
+        return .ok(b)
+    }
+
+    mutating func word() -> Result<Int, ShapeError> {
+        let value = self.data.u16(self.pos)?
+        self.pos += 2
+        return .ok(value)
+    }
+
+    mutating func uint255() -> Result<Int, ShapeError> {
+        let b = self.byte()?
+        if b == 253 { return self.word() }
+        if b == 254 { return .ok(506 + self.byte()?) }
+        if b == 255 { return .ok(253 + self.byte()?) }
+        return .ok(b)
+    }
+
+    mutating func base128() -> Result<Int, ShapeError> {
+        var value = 0
+        for i in 0..<5 {
+            let b = self.byte()?
+            if (i == 0 && b == 128) || value > 0x1ffffff {
+                return .err(failure(.invalid_font, self.pos - 1))
+            }
+            value = (value << 7) | (b & 127)
+            if b < 128 { return .ok(value) }
+        }
+        return .err(failure(.invalid_font, self.pos))
+    }
+
+    // WOFF2 section 5.2. The low sign bits select positive deltas when set.
+    mutating func triplet(_ flag: Int) -> Result<(Int, Int), ShapeError> {
+        let code = flag & 127
+        var x = 0
+        var y = 0
+        if code < 10 {
+            y = ((code >> 1) << 8) + self.byte()?
+        } else if code < 20 {
+            x = (((code - 10) >> 1) << 8) + self.byte()?
+        } else if code < 84 {
+            let pair = self.byte()?
+            x = 1 + ((code - 20) & 48) + (pair >> 4)
+            y = 1 + (((code - 20) & 12) << 2) + (pair & 15)
+        } else if code < 120 {
+            let group = (code - 84) >> 2
+            x = 1 + (group / 3) * 256 + self.byte()?
+            y = 1 + (group % 3) * 256 + self.byte()?
+        } else if code < 124 {
+            let pair = self.word()?
+            x = pair >> 4
+            y = ((pair & 15) << 8) + self.byte()?
+        } else {
+            x = self.word()?
+            y = self.word()?
+        }
+        if (code & 1) == 0 { x = -x }
+        if (code & (if code < 10 { 1 } else { 2 })) == 0 { y = -y }
+        return .ok((x, y))
+    }
+}
+
+func sfnt_half(_ out: WriteSpan<u8>, _ at: Int, _ value: Int) {
+    out[at] = u8((value >> 8) & 255)
+    out[at + 1] = u8(value & 255)
+}
+
+func woff2_reserve(_ out: inout core.Buffer<u8>, _ n: Int) -> Result<(), ShapeError> {
+    if n > max_font_bytes - out.count() { return .err(failure(.limit, out.count())) }
+    let size = out.count() + n
+    let capacity = core.min(max_font_bytes, core.max(size, 2 * out.capacity()))
+    if size > out.capacity() && !out.try_reserve(capacity: capacity) {
+        return .err(failure(.allocation, 0))
+    }
+    return .ok(())
+}
+
+func woff2_space(_ out: inout core.Buffer<u8>, _ n: Int) -> Result<(), ShapeError> {
+    woff2_reserve(&out, n)?
+    let size = out.count() + n
+    if !core.try_resize_buffer<u8>(&out, count: size, fill: 0) {
+        return .err(failure(.allocation, 0))
+    }
+    return .ok(())
+}
+
+func woff2_bytes(_ out: inout core.Buffer<u8>, _ bytes: ReadSpan<u8>) -> Result<(), ShapeError> {
+    woff2_reserve(&out, bytes.count)?
+    if !core.try_append_bytes(&out, bytes) { return .err(failure(.allocation, 0)) }
+    return .ok(())
+}
+
+func woff2_delta(_ value: Int, _ bytes: inout core.Buffer<u8>) -> Result<Int, ShapeError> {
+    if value == 0 { return .ok(x_same) }
+    if value >= -255 && value <= 255 {
+        append(&bytes, u8(if value < 0 { -value } else { value }))?
+        return .ok(if value < 0 { x_short } else { x_short | x_same })
+    }
+    append(&bytes, u8((value >> 8) & 255))?
+    append(&bytes, u8(value & 255))?
+    return .ok(0)
+}
+
+scoped struct Woff2Glyphs {
+    var points: Woff2Cursor
+    var flags: Woff2Cursor
+    var glyphs: Woff2Cursor
+    var components: Woff2Cursor
+    var boxes: Woff2Cursor
+    var instructions: Woff2Cursor
+
+    mutating func program(_ out: inout core.Buffer<u8>) -> Result<(), ShapeError> {
+        let length = self.glyphs.uint255()?
+        let program = self.instructions.data.slice(self.instructions.pos, length)?
+        self.instructions.pos += length
+        let p = out.count()
+        woff2_space(&out, 2)?
+        sfnt_half(out.mutable_span(), p, length)
+        return woff2_bytes(&out, program.data)
+    }
+
+    mutating func composite(_ out: inout core.Buffer<u8>, _ count: Int) -> Result<(), ShapeError> {
+        let start = self.components.pos
+        var program = false
+        while true {
+            let flags = self.components.word()?
+            if self.components.word()? >= count { return .err(failure(.invalid_font, start)) }
+            var n = if (flags & component_words) != 0 { 4 } else { 2 }
+            let scale = flags & (component_scale | component_xy_scale | component_matrix)
+            if scale == component_scale { n += 2 }
+            else if scale == component_xy_scale { n += 4 }
+            else if scale == component_matrix { n += 8 }
+            else if scale != 0 { return .err(failure(.invalid_font, start)) }
+            self.components.pos += n
+            if (flags & 256) != 0 { program = true }
+            if (flags & more_components) == 0 { break }
+        }
+        woff2_bytes(&out, self.components.data.slice(start, self.components.pos - start)?.data)?
+        if program { self.program(&out)? }
+        return .ok(())
+    }
+
+    mutating func simple(_ out: inout core.Buffer<u8>, _ contours: Int, _ overlap: Bool,
+        _ xs: inout core.Buffer<u8>, _ ys: inout core.Buffer<u8>, _ flags: inout core.Buffer<u8>)
+        -> Result<(), ShapeError> {
+        let p = out.count()
+        woff2_space(&out, contours * 2)?
+        var total = 0
+        for i in 0..<contours {
+            let n = self.points.uint255()?
+            if n == 0 || n > max_outline_elements - total {
+                return .err(failure(.invalid_font, self.points.pos))
+            }
+            total += n
+            sfnt_half(out.mutable_span(), p + 2 * i, total - 1)
+        }
+        xs.truncate(count: 0)
+        ys.truncate(count: 0)
+        flags.truncate(count: 0)
+        var x = 0
+        var y = 0
+        var xmin = 32767
+        var xmax = -32768
+        var ymin = 32767
+        var ymax = -32768
+        var previous = -1
+        var repeats = 0
+        for i in 0..<total {
+            let flag = self.flags.byte()?
+            let (dx, dy) = self.glyphs.triplet(flag)?
+            x += dx
+            y += dy
+            if x < -32768 || x > 32767 || y < -32768 || y > 32767 {
+                return .err(failure(.invalid_font, self.glyphs.pos))
+            }
+            xmin = core.min(xmin, x)
+            xmax = core.max(xmax, x)
+            ymin = core.min(ymin, y)
+            ymax = core.max(ymax, y)
+            var value = if flag < 128 { on_curve } else { 0 }
+            if overlap && i == 0 { value |= 64 }
+            value |= woff2_delta(dx, &xs)?
+            value |= woff2_delta(dy, &ys)? << 1
+            if value != previous || repeats == 255 {
+                append(&flags, u8(value))?
+                previous = value
+                repeats = 0
+            } else {
+                if repeats == 0 {
+                    flags[flags.count() - 1] = u8(value | repeat_flag)
+                    append(&flags, u8(0))?
+                }
+                repeats += 1
+                flags[flags.count() - 1] = u8(repeats)
+            }
+        }
+        sfnt_half(out.mutable_span(), p - 8, xmin)
+        sfnt_half(out.mutable_span(), p - 6, ymin)
+        sfnt_half(out.mutable_span(), p - 4, xmax)
+        sfnt_half(out.mutable_span(), p - 2, ymax)
+        self.program(&out)?
+        woff2_bytes(&out, flags.span())?
+        woff2_bytes(&out, xs.span())?
+        return woff2_bytes(&out, ys.span())
+    }
+}
+
+// Place loca before glyf so its offsets can be filled in as glyphs are
+// emitted. The reconstructed glyf length can differ from the original.
+func woff2_outlines(_ input: Reader, _ out: inout core.Buffer<u8>, _ count: Int,
+    _ format: Int, _ loca_length: Int) -> Result<(), ShapeError> {
+    let options = input.u16(2)?
+    if input.u16(0)? != 0 || options > 1 || input.u16(4)? != count ||
+        format > 1 || input.u16(6)? != format || loca_length != (count + 1) * (2 << format) {
+        return .err(failure(.invalid_font, 0))
+    }
+    var offsets: [Int; 8] = [36; 8]
+    for i in 0..<7 {
+        offsets[i + 1] = offsets[i] + input.u32(8 + 4 * i)?
+    }
+    let bitmap = 4 * ((count + 31) / 32)
+    let extra = if options == 1 { (count + 7) / 8 } else { 0 }
+    if offsets[1] != 36 + count * 2 || offsets[6] < offsets[5] + bitmap ||
+        offsets[7] + extra != input.data.count {
+        return .err(failure(.invalid_font, 8))
+    }
+    var streams = Woff2Glyphs(
+        points: Woff2Cursor(data: input.slice(offsets[1], offsets[2] - offsets[1])?),
+        flags: Woff2Cursor(data: input.slice(offsets[2], offsets[3] - offsets[2])?),
+        glyphs: Woff2Cursor(data: input.slice(offsets[3], offsets[4] - offsets[3])?),
+        components: Woff2Cursor(data: input.slice(offsets[4], offsets[5] - offsets[4])?),
+        boxes: Woff2Cursor(data: input.slice(offsets[5] + bitmap, offsets[6] - offsets[5] - bitmap)?),
+        instructions: Woff2Cursor(data: input.slice(offsets[6], offsets[7] - offsets[6])?)
+    )
+    let alloc = out.allocator()
+    var xs = allocate<u8>(256, alloc)?
+    var ys = allocate<u8>(256, alloc)?
+    var flags = allocate<u8>(256, alloc)?
+    let loca = out.count()
+    woff2_space(&out, (loca_length + 3) & ~3)?
+    let glyf = out.count()
+    for i in 0..<(count + 1) {
+        let p = out.count()
+        let offset = p - glyf
+        if format == 0 {
+            if offset > 131070 { return .err(failure(.invalid_font, p)) }
+            sfnt_half(out.mutable_span(), loca + 2 * i, offset / 2)
+        } else {
+            sfnt_word(out.mutable_span(), loca + 4 * i, offset)
+        }
+        if i == count { break }
+        let n = input.i16(36 + i * 2)?
+        let mask = 128 >> (i & 7)
+        let explicit = (read_byte(input, offsets[5] + i / 8)? & mask) != 0
+        if n < -1 || (n == -1 && !explicit) || (n == 0 && explicit) {
+            return .err(failure(.invalid_font, 36 + i * 2))
+        }
+        if n == 0 { continue }
+        woff2_space(&out, 10)?
+        sfnt_half(out.mutable_span(), p, n)
+        if n == -1 {
+            streams.composite(&out, count)?
+        } else {
+            let overlap = extra > 0 && (read_byte(input, offsets[7] + i / 8)? & mask) != 0
+            streams.simple(&out, n, overlap, &xs, &ys, &flags)?
+        }
+        if explicit {
+            let box = streams.boxes.data.slice(streams.boxes.pos, 8)?
+            if !core.copy_bytes(out.mutable_span(), from: box.data, at: p + 2) {
+                return .err(failure(.invalid_font, p))
+            }
+            streams.boxes.pos += 8
+        }
+        if (out.count() & 1) != 0 { woff2_space(&out, 1)? }
+    }
+    if !streams.points.done() || !streams.flags.done() || !streams.glyphs.done() ||
+        !streams.components.done() || !streams.boxes.done() || !streams.instructions.done() {
+        return .err(failure(.invalid_font, 36))
+    }
+    return .ok(())
+}

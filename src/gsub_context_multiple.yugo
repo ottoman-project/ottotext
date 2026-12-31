@@ -1,0 +1,111 @@
+import core
+
+// A format 3 rule with a single nested MultipleSubst consumes all matched inputs even when
+// that lookup misses. The Coverage offsets start at byte 6 and precede the lookup record.
+struct ExpansionContext {
+    let subtable: Int
+    let inputs: Int
+    let target: Int
+    let multiple: Int
+}
+
+// Preflight already checked the extension header and its target. Return the
+// requested GSUB type's table-relative offset, including through ExtensionSubst.
+func substitution_offset(_ data: Reader, _ entry: Lookup, _ index: Int, kind: Int) -> Result<Int?,
+    ShapeError> {
+    let p = entry.offset + data.u16(entry.offset + 6 + index * 2)?
+    if entry.kind == kind {
+        return .ok(.some(p))
+    }
+    if entry.kind == 7 && data.u16(p + 2)? == kind {
+        return .ok(.some(p + data.u32(p + 4)?))
+    }
+    return .ok(.none)
+}
+
+func expansion_contexts(_ data: Reader, _ entry: Lookup, _ allocator: borrowing Allocator)
+    -> Result<Optional<core.Array<ExpansionContext>>, ShapeError> {
+    if (entry.kind != 5 && entry.kind != 7) || entry.count == 0 {
+        return .ok(.none)
+    }
+    var rules = allocate<ExpansionContext>(0, allocator)?
+    for i in 0..<entry.count {
+        guard let p = substitution_offset(data, entry, i, kind: 5)? else {
+            return .ok(.none)
+        }
+        if data.u16(p)? != 3 || data.u16(p + 4)? != 1 {
+            return .ok(.none)
+        }
+        let inputs = data.u16(p + 2)?
+        let record = p + 6 + inputs * 2
+        let target = data.u16(record)?
+        let nested = lookup(data, data.u16(record + 2)?)?
+        if target >= inputs || nested.count != 1 {
+            return .ok(.none)
+        }
+        guard let multiple = substitution_offset(data, nested, 0, kind: 2)? else {
+            return .ok(.none)
+        }
+        append(
+            &rules,
+            ExpansionContext(subtable: p, inputs: inputs, target: target, multiple: multiple)
+        )?
+    }
+    return .ok(.some(freeze(consume rules)?))
+}
+
+func stream_context_expansions(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ stage: borrowing Stage,
+    _ rules: ReadSpan<ExpansionContext>,
+    _ masks: ReadSpan<u64>,
+    _ bit: u64,
+    _ buffer: inout ShapeBuffer,
+    _ writer: inout MultipleWriter
+) -> Result<(), ShapeError> {
+    var at = 0
+    var positions = MatchPositions()
+    while at < buffer.slots.count() {
+        spend(&buffer, 1)?
+        let start = at
+        at += 1
+        let slot = buffer.slots[start]
+        if !stage.selects(slot, masks[slot.glyph], bit) || ignored(face, slot.glyph, stage.entry)? {
+            continue
+        }
+        for rule in rules {
+            spend(&buffer, 1)?
+            positions.used = 0
+            if !match_coverages(
+                face,
+                data,
+                rule.subtable,
+                rule.subtable + 6,
+                rule.inputs,
+                stage.entry,
+                &buffer,
+                start,
+                1,
+                &positions
+            )? {
+                continue
+            }
+            // Keep unread inputs in their original coordinates. The writer pays
+            // expansion costs at the equivalent position in the growing output.
+            at = positions.values[positions.used - 1] + 1
+            let target = positions.values[rule.target]
+            // Charge lookup entry and subtable separately so a one-unit budget fails at the same point.
+            spend(&buffer, 1)?
+            spend(&buffer, 1)?
+            if let sequence = multiple_sequence(data, rule.multiple, buffer.slots[target].glyph)? {
+                writer.emit(face, data, sequence, masks, &buffer, target)?
+                if rule.inputs + sequence.count - 1 > max_context_glyphs {
+                    return .err(failure(.limit, rule.subtable + 6 + rule.inputs * 2))
+                }
+            }
+            break
+        }
+    }
+    return .ok(())
+}

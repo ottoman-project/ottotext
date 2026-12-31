@@ -1,0 +1,292 @@
+import core
+import text
+
+func put_escaped(_ out: inout core.Buffer<u8>, _ value: text.View) -> Result<(), ShapeError> {
+    var at = 0
+    while at < text.byte_count(value) {
+        let c = core.map_error(text.scalar_at(value, at: at), text_error)?
+        let code = Int(c.value)
+        if code == 38 { put(&out, "&amp;")? }
+        else if code == 60 { put(&out, "&lt;")? }
+        else if code == 62 { put(&out, "&gt;")? }
+        else if code == 34 { put(&out, "&quot;")? }
+        else if code == 9 || code == 10 || code == 13 { append(&out, 32)? }
+        // XML cannot hold other control characters or these two noncharacters.
+        else if code >= 32 && code != 0xfffe && code != 0xffff {
+            for i in at..<c.next { append(&out, text.bytes(value)[i])? }
+        }
+        at = c.next
+    }
+    return .ok(())
+}
+func put_hex(_ out: inout core.Buffer<u8>, _ value: Int) -> Result<(), ShapeError> {
+    let digits = core.string_bytes("0123456789ABCDEF")
+    append(&out, digits[(value >> 4) & 15])?
+    return append(&out, digits[value & 15])
+}
+func put_paint(_ out: inout core.Buffer<u8>, _ ink: Ink) -> Result<(), ShapeError> {
+    append(&out, 35)?
+    put_hex(&out, Int(ink.red))?
+    put_hex(&out, Int(ink.green))?
+    return put_hex(&out, Int(ink.blue))
+}
+func put_opacity(_ out: inout core.Buffer<u8>, _ alpha: u8) -> Result<(), ShapeError> {
+    if alpha == 255 { return .ok(()) }
+    put(&out, " opacity=\"")?
+    put_number(&out, f64(alpha) / 255.0)?
+    return append(&out, 34)
+}
+func put_base64(_ out: inout core.Buffer<u8>, _ bytes: ReadSpan<u8>) -> Result<(), ShapeError> {
+    let digits = core.string_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    var i = 0
+    while i < bytes.count {
+        let left = core.min(3, bytes.count - i)
+        let word = (Int(bytes[i]) << 16) | (if left > 1 { Int(bytes[i + 1]) << 8 } else { 0 }) | (if left > 2 { Int(bytes[i + 2]) } else { 0 })
+        for n in 0..<4 { append(&out, if n <= left { digits[(word >> (18 - n * 6)) & 63] } else { 61 })? }
+        i += 3
+    }
+    return .ok(())
+}
+func svg_path(_ out: inout core.Buffer<u8>, _ commands: ReadSpan<PathCommand>) -> Result<(), ShapeError> {
+    for k in 0..<commands.count {
+        let c = commands[k]
+        if c.kind == path_move && k > 0 { append(&out, 90)? }
+        append(&out, if c.kind == path_move { 77 } else if c.kind == path_line { 76 } else { 67 })?
+        if c.kind == path_curve {
+            let values = [c.a[0], c.a[1], c.b[0], c.b[1], c.end[0], c.end[1]]
+            put_numbers(&out, core.read_span(values))?
+        } else {
+            let values = [c.end[0], c.end[1]]
+            put_numbers(&out, core.read_span(values))?
+        }
+    }
+    return .ok(())
+}
+func svg_gradient(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene, _ g: Gradient, _ page: Transform)
+    -> Result<(), ShapeError> {
+    let line = gradient_line(g, scene.ink)
+    put(&out, "<linearGradient id=\"fade\" gradientUnits=\"userSpaceOnUse\" x1=\"")?
+    put_number(&out, line.from[0])?
+    put(&out, "\" y1=\"")?
+    put_number(&out, line.from[1])?
+    put(&out, "\" x2=\"")?
+    put_number(&out, line.to[0])?
+    put(&out, "\" y2=\"")?
+    put_number(&out, line.to[1])?
+    put(&out, "\" gradientTransform=\"matrix(")?
+    put_transform(&out, page)?
+    put(&out, ")\">")?
+    for i in 0..<g.count {
+        put(&out, "<stop offset=\"")?
+        put_number(&out, g.stops[i].at)?
+        put(&out, "\" stop-color=\"")?
+        put_paint(&out, g.stops[i].ink)?
+        put(&out, "\" stop-opacity=\"")?
+        put_number(&out, f64(g.stops[i].ink.alpha) / 255.0)?
+        put(&out, "\"/>")?
+    }
+    put(&out, "</linearGradient>\n<mask id=\"text\" maskUnits=\"userSpaceOnUse\"")?
+    svg_reach(&out, scene)?
+    put(&out, "><g fill=\"#FFFFFF\" stroke=\"#FFFFFF\" stroke-width=\"0\" stroke-linejoin=\"round\">\n")?
+    for mark in scene.marks.span() {
+        if !mark.plain { continue }
+        svg_use(&out, scene, mark, scene.stroke(mark, 0.0))?
+        put(&out, "/>\n")?
+        if mark.clip >= 0 { put(&out, "</g>\n")? }
+    }
+    return put(&out, "</g></mask>\n")
+}
+// Blurred ink can come from just outside the page.
+func svg_reach(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene) -> Result<(), ShapeError> {
+    put(&out, " x=\"-256\" y=\"-256\" width=\"")?
+    put_number(&out, scene.width + 512.0)?
+    put(&out, "\" height=\"")?
+    put_number(&out, scene.height + 512.0)?
+    return append(&out, 34)
+}
+func svg_silhouette(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene, _ outline: f64) -> Result<(), ShapeError> {
+    for mark in scene.marks.span() {
+        if mark.shape < 0 { continue }
+        svg_use(&out, scene, mark, scene.stroke(mark, outline))?
+        put(&out, "/>\n")?
+        if mark.clip >= 0 { put(&out, "</g>\n")? }
+    }
+    return .ok(())
+}
+// Leave the element open, so that the caller can add its color.
+func svg_use(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene, _ mark: VectorMark, _ stroke: f64) -> Result<(), ShapeError> {
+    if mark.clip >= 0 {
+        put(&out, "<g clip-path=\"url(#c")?
+        put_integer(&out, mark.clip)?
+        put(&out, ")\">")?
+    }
+    put(&out, "<use xlink:href=\"#")?
+    put(&out, if mark.shape >= 0 { "g" } else { "i" })?
+    put_integer(&out, if mark.shape >= 0 { mark.shape } else { mark.image })?
+    put(&out, "\" transform=\"matrix(")?
+    put_transform(&out, mark.place)?
+    put(&out, ")\"")?
+    if stroke > 0.0 {
+        put(&out, " stroke-width=\"")?
+        put_number(&out, stroke)?
+        put(&out, "\"")?
+    }
+    return .ok(())
+}
+func svg_filter(_ out: inout core.Buffer<u8>, _ scene: borrowing VectorScene, _ name: StaticString, _ deviation: f64)
+    -> Result<(), ShapeError> {
+    put(&out, "<filter id=\"")?
+    put(&out, name)?
+    put(&out, "\" filterUnits=\"userSpaceOnUse\" color-interpolation-filters=\"sRGB\"")?
+    svg_reach(&out, scene)?
+    put(&out, "><feGaussianBlur stdDeviation=\"")?
+    put_number(&out, deviation)?
+    return put(&out, "\"/></filter>\n")
+}
+func svg_group(_ out: inout core.Buffer<u8>, _ ink: Ink, _ filter: StaticString) -> Result<(), ShapeError> {
+    put(&out, "<g fill=\"")?
+    put_paint(&out, ink)?
+    put(&out, "\" stroke=\"")?
+    put_paint(&out, ink)?
+    // Without a width of its own, a mark would get a line one unit wide.
+    put(&out, "\" stroke-width=\"0\" stroke-linejoin=\"round\"")?
+    put_opacity(&out, ink.alpha)?
+    if core.string_bytes(filter).count > 0 {
+        put(&out, " filter=\"url(#")?
+        put(&out, filter)?
+        put(&out, ")\"")?
+    }
+    return .ok(())
+}
+
+// An SVG page with glyph curves in place of text, so it needs no fonts. The layout origin lands on x and y.
+// The source labels the picture for screen readers.
+public func encode_svg(_ p: borrowing Paragraph, source: text.View, width: Int, height: Int, x: Int = 0, y: Int = 0,
+    ink: Ink = Ink(), effects: Effects = Effects(), transform: Transform = Transform(), highlights: core.Array<Highlight>? = .none,
+    path: TextPath? = .none)
+    -> Result<core.Buffer<u8>, ShapeError> {
+    let scene = vector_scene(p, width, height, x, y, ink, transform, highlights, effects, path)?
+    var out = allocate<u8>(4096, core.system_allocator())?
+    put(&out, "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"")?
+    put_integer(&out, width)?
+    put(&out, "\" height=\"")?
+    put_integer(&out, height)?
+    put(&out, "\" viewBox=\"0 0 ")?
+    put_integer(&out, width)?
+    append(&out, 32)?
+    put_integer(&out, height)?
+    put(&out, "\" role=\"img\" aria-label=\"")?
+    put_escaped(&out, source)?
+    put(&out, "\">\n<defs>\n")?
+    for i in 0..<scene.shapes.count() {
+        let shape = scene.shapes[i]
+        if shape.first == shape.end { continue }
+        put(&out, "<path id=\"g")?
+        put_integer(&out, i)?
+        put(&out, "\" d=\"")?
+        let commands = scene.commands.span()
+        svg_path(&out, commands[shape.first..<shape.end])?
+        put(&out, "Z\"/>\n")?
+    }
+    for i in 0..<scene.images.count() {
+        let image = scene.images[i]
+        put(&out, "<image id=\"i")?
+        put_integer(&out, i)?
+        put(&out, "\" width=\"")?
+        put_integer(&out, image.width)?
+        put(&out, "\" height=\"")?
+        put_integer(&out, image.height)?
+        put(&out, "\" xlink:href=\"data:image/png;base64,")?
+        let png = scene.picture(i)?
+        put_base64(&out, png.span())?
+        put(&out, "\"/>\n")?
+    }
+    for i in 0..<scene.clips.count() {
+        put(&out, "<clipPath id=\"c")?
+        put_integer(&out, i)?
+        put(&out, "\"><polygon points=\"")?
+        for n in 0..<4 {
+            if n > 0 { append(&out, 32)? }
+            let values = [scene.clips[i].corners[n][0], scene.clips[i].corners[n][1]]
+            put_numbers(&out, core.read_span(values))?
+        }
+        put(&out, "\"/></clipPath>\n")?
+    }
+    let soft = blur_deviation(effects.blur)
+    if effects.blur > 0 { svg_filter(&out, scene, "soft", soft)? }
+    if let s = effects.shadow, s.blur > 0 || effects.blur > 0 {
+        let more = blur_deviation(s.blur)
+        svg_filter(&out, scene, "shadow", core.sqrt(soft * soft + more * more))?
+    }
+    if let g = effects.glow { svg_filter(&out, scene, "glow", blur_deviation(g.size))? }
+    let page = transform.then(Transform(tx: f64(x), ty: f64(y)))
+    if let g = effects.gradient { svg_gradient(&out, scene, g, page)? }
+    put(&out, "</defs>\n")?
+    if let panel = effects.panel, panel.ink.alpha > 0 {
+        put(&out, "<path fill=\"")?
+        put_paint(&out, panel.ink)?
+        put(&out, "\"")?
+        put_opacity(&out, panel.ink.alpha)?
+        put(&out, " transform=\"matrix(")?
+        put_transform(&out, page)?
+        put(&out, ")\" d=\"")?
+        let boxes = panel_boxes(panel, if let _ = path { .none } else { .some(p) }, scene.ink)?
+        for box in boxes.span() {
+            let outline = rounded_box(box, panel.radius)?
+            svg_path(&out, outline.span())?
+            append(&out, 90)?
+        }
+        put(&out, "\"/>\n")?
+    }
+    if let s = effects.shadow, s.ink.alpha > 0 {
+        svg_group(&out, s.ink, if s.blur > 0 || effects.blur > 0 { "shadow" } else { "" })?
+        put(&out, "><g transform=\"translate(")?
+        let offset = [f64(s.x), f64(s.y)]
+        put_numbers(&out, core.read_span(offset))?
+        put(&out, ")\">\n")?
+        svg_silhouette(&out, scene, effects.outline)?
+        put(&out, "</g></g>\n")?
+    }
+    if let g = effects.glow, g.ink.alpha > 0 {
+        svg_group(&out, g.ink, "glow")?
+        put(&out, ">\n")?
+        svg_silhouette(&out, scene, effects.outline + glow_spread(g))?
+        put(&out, "</g>\n")?
+    }
+    if effects.outline > 0.0 && effects.outline_ink.alpha > 0 {
+        svg_group(&out, effects.outline_ink, if effects.blur > 0 { "soft" } else { "" })?
+        put(&out, ">\n")?
+        svg_silhouette(&out, scene, effects.outline)?
+        put(&out, "</g>\n")?
+    }
+    put(&out, "<g stroke-linejoin=\"round\"")?
+    if effects.blur > 0 && effects.outline == 0.0 { put(&out, " filter=\"url(#soft)\"")? }
+    put(&out, ">\n")?
+    var faded = false
+    if let _ = effects.gradient {
+        faded = true
+        put(&out, "<rect fill=\"url(#fade)\" mask=\"url(#text)\"")?
+        svg_reach(&out, scene)?
+        put(&out, "/>\n")?
+    }
+    for mark in scene.marks.span() {
+        if mark.ink.alpha == 0 || (faded && mark.plain) { continue }
+        let stroke = scene.stroke(mark, 0.0)
+        svg_use(&out, scene, mark, stroke)?
+        if mark.shape >= 0 {
+            put(&out, " fill=\"")?
+            put_paint(&out, mark.ink)?
+            put(&out, "\"")?
+            if stroke > 0.0 {
+                put(&out, " stroke=\"")?
+                put_paint(&out, mark.ink)?
+                put(&out, "\"")?
+            }
+        }
+        put_opacity(&out, mark.ink.alpha)?
+        put(&out, "/>\n")?
+        if mark.clip >= 0 { put(&out, "</g>\n")? }
+    }
+    put(&out, "</g>\n</svg>\n")?
+    return .ok(consume out)
+}

@@ -1,0 +1,157 @@
+import core
+import text
+
+func initialize_positions(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer) -> Result<(),
+    ShapeError> {
+    // Old Thai fonts have no tables, only marks drawn to hang over the letter before them.
+    let thai = buffer.script_tag == tag("thai")
+    let unclassified = thai && !face.has_table(tag("GDEF"))
+    let early = buffer.indic && buffer.early_marks
+    let hanging = (thai || early) && !buffer.vertical && !buffer.rtl && !face.has_table(tag("GPOS"))
+    for i in 0..<buffer.slots.count() {
+        let slot = buffer.slots[i]
+        var advance = 0
+        if buffer.apple {
+            if slot.glyph == deleted_glyph { continue }
+            buffer.slots[i].weightless = buffer.bare_marks && aat_mark(face, slot)?
+        }
+        if buffer.vertical {
+            let metrics = face.vertical_metrics(slot.glyph)?
+            advance = metrics.advance
+            buffer.slots[i].dx = -metrics.x
+            buffer.slots[i].dy = -metrics.y
+        } else { advance = face.advance(slot.glyph)? }
+        if buffer.apple {
+            buffer.slots[i].advance = if slot.hidden { 0 } else { advance }
+            continue
+        }
+        let mark = if unclassified { (properties(slot.scalar).flags & 1) != 0 }
+            else { (!buffer.indic || early) && glyph_class(face, slot.glyph)? == 3 }
+        if mark && hanging { buffer.slots[i].dx -= advance }
+        // These marks can take room again from GPOS.
+        buffer.slots[i].weightless = mark && !early && !buffer.wide_marks
+        if slot.hidden || (mark && !buffer.wide_marks) {
+            advance = 0
+        }
+        buffer.slots[i].advance = advance
+    }
+    return .ok(())
+}
+
+func resolve_attachment(
+    _ buffer: inout ShapeBuffer,
+    _ origins: ReadSpan<Int>,
+    _ states: inout core.Buffer<Int>,
+    _ at: Int,
+    _ depth: Int
+) -> Result<(), ShapeError> {
+    spend(&buffer, 1)?
+    if depth > max_attachment_depth {
+        return .err(failure(.limit, at))
+    }
+    if states[at] == 2 {
+        return .ok(())
+    }
+    if states[at] == 1 {
+        // Apple's tables can attach two glyphs to each other. The link that closes the loop does not count.
+        if buffer.wide_marks { return .ok(()) }
+        return .err(failure(.invalid_font, at))
+    }
+    states[at] = 1
+    let parent = buffer.slots[at].parent
+    if parent >= 0 {
+        if parent >= buffer.slots.count() {
+            return .err(failure(.invalid_font, at))
+        }
+        resolve_attachment(&buffer, origins, &states, parent, depth + 1)?
+        if buffer.slots[at].attachment == 1 {
+            if buffer.vertical {
+                buffer.slots[at].dy -= origins[at] - origins[parent]
+            } else { buffer.slots[at].dx += origins[at] - origins[parent] }
+            buffer.slots[at].dx += buffer.slots[parent].dx
+        }
+        buffer.slots[at].dy += buffer.slots[parent].dy
+    }
+    states[at] = 2
+    return .ok(())
+}
+
+func finish_run(_ face: borrowing FontFace, _ buffer: inout ShapeBuffer, late: Bool = false) -> Result<ShapedRun,
+    ShapeError> {
+    var total = 0
+    var attached = false
+    for i in 0..<buffer.slots.count() {
+        if buffer.slots[i].weightless { buffer.slots[i].advance = 0 }
+        let slot = buffer.slots[i]
+        total += slot.advance
+        if slot.parent >= 0 {
+            attached = true
+        }
+    }
+    if attached {
+        var origins = allocate<Int>(buffer.slots.count(), buffer.slots.allocator())?
+        var states = allocate<Int>(buffer.slots.count(), buffer.slots.allocator())?
+        var x = 0
+        for slot in buffer.slots.span() {
+            let start = x
+            x += slot.advance
+            append(&origins, if buffer.rtl { x } else { -start })?
+            append(&states, 0)?
+        }
+        for n in 0..<buffer.slots.count() {
+            // Lines of letters lean on the one before in reading order from the left, so start there.
+            let i = if buffer.apple && buffer.rtl { buffer.slots.count() - 1 - n } else { n }
+            if buffer.slots[i].parent >= 0 {
+                resolve_attachment(&buffer, origins.span(), &states, i, 0)?
+            }
+        }
+    }
+    if late { drop_deleted(&buffer)? }
+    stretch_signs(face, &buffer)?
+    var glyphs = allocate<Glyph>(buffer.slots.count(), buffer.slots.allocator())?
+    for n in 0..<buffer.slots.count() {
+        let i = if buffer.rtl { buffer.slots.count() - 1 - n } else { n }
+        let slot = buffer.slots[i]
+        var glyph = slot.glyph
+        if slot.hidden {
+            glyph = face.nominal_glyph(' ')?
+        }
+        append(
+            &glyphs,
+            Glyph(
+                id: glyph,
+                cluster: text.ByteRange(start: slot.start, end: slot.end),
+                x_advance: if buffer.vertical { 0 } else { slot.advance },
+                y_advance: if buffer.vertical { -slot.advance } else { 0 },
+                x_offset: if buffer.vertical && slot.hidden { 0 } else { slot.dx },
+                y_offset: if buffer.vertical && slot.hidden { 0 } else { slot.dy },
+                missing: slot.missing, tatweel_before: slot.tatweel
+            )
+        )?
+    }
+    return .ok(ShapedRun(face: face, glyphs: freeze(consume glyphs)?, advance: total))
+}
+
+public func shape_run(
+    _ face: borrowing FontFace,
+    _ input: text.View,
+    options: ShapeOptions = ShapeOptions(), features: core.Array<FeatureSetting>? = .none
+) -> Result<ShapedRun, ShapeError> {
+    return shape_run_allocated(face, input, options: options, allocator: core.system_allocator(), features: features)
+}
+
+public func shape_run_allocated(
+    _ face: borrowing FontFace,
+    _ input: text.View,
+    options: ShapeOptions,
+    allocator: borrowing Allocator, features: core.Array<FeatureSetting>? = .none
+) -> Result<ShapedRun, ShapeError> {
+    let plan = prepare_allocated(
+        face,
+        options,
+        allocator,
+        rules: if text.byte_count(input) >=
+            min_single_use_rule_index_bytes { .classes } else { .none }, features: features
+    )?
+    return execute_plan(plan, input, allocator, memo: nil, pairs: nil)
+}

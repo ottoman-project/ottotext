@@ -1,0 +1,157 @@
+import core
+import test
+
+// A two-entry GSUB LookupList. The parent matches [1, 2] across marks, then
+// the child expands the second input. Offsets are relative to each table.
+func expansion_test_table(_ replacements: ReadSpan<Int>) -> core.Buffer<u8> {
+    let lookup_list = 10
+    let parent = 6 // Two LookupList offsets follow the count.
+    let child = parent + 8 + 26 // Parent lookup header and format 3 subtable.
+    var words = core.buffer<Int>(capacity: replacements.count)
+    for w in [0, 0, 0, 0, lookup_list, 2, parent, child] {
+        words.append(w)
+    }
+    // Parent ignores marks and covers [1, 2]. Its record targets input index 1.
+    for w in [5, 8, 1, 8, 3, 2, 1, 14, 20, 1, 1] {
+        words.append(w)
+    }
+    for w in [1, 1, 1, 1, 1, 2] {
+        words.append(w)
+    }
+    // The child's IgnoreBaseGlyphs flag still permits the explicitly targeted
+    // base. Coverage follows the variable-length replacement sequence.
+    for w in [2, 2, 1, 8, 1, 10 + 2 * replacements.count, 1, 8, replacements.count] {
+        words.append(w)
+    }
+    for w in replacements {
+        words.append(w)
+    }
+    for w in [1, 1, 2] {
+        words.append(w)
+    }
+    var bytes = core.buffer<u8>(capacity: words.count() * 2)
+    for w in words.span() {
+        bytes.append(u8(w >> 8))
+        bytes.append(u8(w & 255))
+    }
+    return consume bytes
+}
+
+func reference_expansion_stage(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ stage: Stage,
+    _ masks: ReadSpan<u64>,
+    _ buffer: inout ShapeBuffer
+) -> Result<(), ShapeError> {
+    var at = 0
+    while at < buffer.slots.count() {
+        spend(&buffer, 1)?
+        let slot = buffer.slots[at]
+        if stage.selects(slot, masks[slot.glyph], 1) {
+            at = apply_substitution(face, data, stage.entry, &buffer, at, 0)?.next
+        } else {
+            at += 1
+        }
+    }
+    return .ok(())
+}
+
+@test
+func contextual_expansions_charge_the_evolving_sequence() {
+    let face = edirne_face()
+    let masks: [u64; 8] = [0, 1, 0, 0, 0, 0, 2, 0]
+    let bytes = expansion_test_table(core.read_span([2, 6, 1]))
+    let data = Reader(data: bytes.span(), memo: nil)
+    let entry = test.expect_ok(lookup(data, 0))
+    let rules = test.expect_some(
+        test.expect_ok(expansion_contexts(data, entry, bytes.allocator()))
+    )
+    let stage = Stage(entry: entry, method: .multiple, form: 0, expansions: .some(rules))
+    // Each match costs a parent visit, a parent subtable and two nested visits.
+    // The first match scans two neighbors, the second scans one. The tail at
+    // their targets has four and two slots respectively, with two insertions.
+    // The final glyph enters the parent and misses at the end of the input.
+    let required = 2 * 4 + 3 + 2 * (4 + 2) + 2
+    for budget in 0..<(required + 2) {
+        var expected = ShapeBuffer(slots: core.buffer<Slot>(capacity: 6), work: budget)
+        var actual = ShapeBuffer(slots: core.buffer<Slot>(capacity: 6), work: budget)
+        for glyph in [1, 3, 2, 1, 2, 1] {
+            let i = expected.slots.count()
+            let slot = Slot(glyph: glyph, start: i, end: i + 1, ligature: i, component: i)
+            expected.slots.append(slot)
+            actual.slots.append(slot)
+        }
+        var scratch: MultipleWriter? = .none
+        let ref = reference_expansion_stage(face, data, stage, core.read_span(masks), &expected)
+        let result = apply_multiple_stage(
+            face,
+            data,
+            stage,
+            core.read_span(masks),
+            1,
+            &actual,
+            &scratch
+        )
+        test.expect_equal(result, ref)
+        test.expect_equal(actual.work, expected.work)
+        if budget >= required {
+            test.expect_ok(result)
+            test.expect_equal(actual.work, budget - required)
+            test.expect_equal(actual.slots.count(), 10)
+            for i in 0..<expected.slots.count() {
+                test.expect_equal(actual.slots[i].glyph, expected.slots[i].glyph)
+                test.expect_equal(actual.slots[i].start, expected.slots[i].start)
+                test.expect_equal(actual.slots[i].end, expected.slots[i].end)
+                test.expect_equal(actual.slots[i].ligature, expected.slots[i].ligature)
+                test.expect_equal(actual.slots[i].component, expected.slots[i].component)
+            }
+        }
+    }
+}
+
+@test
+func contextual_expansions_preserve_font_and_match_limit_errors() {
+    let face = edirne_face()
+    let masks: [u64; 8] = [0, 1, 0, 0, 0, 0, 2, 0]
+    let wide: [Int; max_context_glyphs] = [2; max_context_glyphs]
+    let invalid = [1, face.glyph_count()]
+    for malformed in [false, true] {
+        let bytes = if malformed {
+            expansion_test_table(core.read_span(invalid))
+        } else { expansion_test_table(core.read_span(wide)) }
+        let data = Reader(data: bytes.span(), memo: nil)
+        let entry = test.expect_ok(lookup(data, 0))
+        let rules = test.expect_some(
+            test.expect_ok(expansion_contexts(data, entry, bytes.allocator()))
+        )
+        let stage = Stage(entry: entry, method: .multiple, form: 0, expansions: .some(rules))
+        var plain = ShapeBuffer(slots: core.buffer<Slot>(capacity: 2))
+        var streamed = ShapeBuffer(slots: core.buffer<Slot>(capacity: 2))
+        for id in [1, 2] {
+            plain.slots.append(Slot(glyph: id))
+            streamed.slots.append(Slot(glyph: id))
+        }
+        let reference = test.expect_err(
+            reference_expansion_stage(face, data, stage, core.read_span(masks), &plain)
+        )
+        var scratch: MultipleWriter? = .none
+        let got = test.expect_err(
+            apply_multiple_stage(
+                face,
+                data,
+                stage,
+                core.read_span(masks),
+                1,
+                &streamed,
+                &scratch
+            )
+        )
+        test.expect_equal(got, reference)
+        test.expect_equal(
+            got.kind,
+            if malformed { ErrorKind.invalid_font } else { ErrorKind.limit }
+        )
+        test.expect_equal(streamed.work, plain.work)
+    }
+}

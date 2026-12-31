@@ -1,0 +1,49 @@
+import gpu
+import simd
+
+struct AtlasVertex {
+    @position var clip: simd.Vector<f32, 4>
+    @no_perspective var pixel: simd.Vector<f32, 2>
+    @no_perspective var ink: simd.Vector<f32, 4>
+}
+@vertex
+func glyph_vertex(
+    _ info: gpu.VertexInfo,
+    _ instances: ReadSpan<simd.Vector<f32, 4>>,
+    _ viewport: simd.Vector<f32, 4>
+) -> AtlasVertex {
+    let index = Int(info.instance_index) * 3
+    let box = instances[index]
+    let tile = instances[index + 1]
+    let x = f32(info.vertex_index & 1)
+    let y = f32((info.vertex_index >> 1) & 1)
+    return AtlasVertex(
+        clip: [
+            (box[0] + x * box[2] + viewport[2]) * viewport[0] - 1.0,
+            1.0 - (box[1] + y * box[3] + viewport[3]) * viewport[1],
+            0.0,
+            1.0
+        ],
+        pixel: [tile[0] + x * box[2], tile[1] + y * box[3]],
+        ink: instances[index + 2]
+    )
+}
+@fragment
+func glyph_fragment(
+    _ info: gpu.FragmentInfo,
+    _ vertex: AtlasVertex,
+    _ mask: gpu.TextureRead<gpu.R32Float>
+) -> simd.Vector<f32, 4> {
+    let alpha = mask.read(Int(vertex.pixel[0]), Int(vertex.pixel[1]))
+    // The ink is premultiplied.
+    return [vertex.ink[0] * alpha, vertex.ink[1] * alpha, vertex.ink[2] * alpha, vertex.ink[3] * alpha]
+}
+// Images are premultiplied RGBA8 and keep their own color. The ink supplies only opacity.
+@fragment
+func image_fragment(
+    _ info: gpu.FragmentInfo,
+    _ vertex: AtlasVertex,
+    _ image: gpu.TextureRead<gpu.Rgba32Float>
+) -> simd.Vector<f32, 4> {
+    return image.read(Int(vertex.pixel[0]), Int(vertex.pixel[1])) * vertex.ink[3]
+}

@@ -1,0 +1,153 @@
+import core
+import text
+import test
+
+@test
+func aligned_spans_control_measurement_and_caret_geometry() {
+    let fonts = [variable_latin_face()]
+    let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 1), size: 36.0)]
+    for mode in [WritingMode.horizontal_tb, WritingMode.vertical_rl, WritingMode.vertical_lr] {
+        var session = test.expect_ok(layout_session(text.literal("AA\nB\n"), fonts: core.read_span(fonts),
+            styles: core.read_span(styles), inline_extent: 150.0, writing_mode: mode, size: 18.0, alignment: .center))
+        let p = session.paragraph()
+        assert(p.lines.count() == 3 && p.runs[0].size == 36.0 && p.runs[1].size == 18.0)
+        let line = p.lines[0]
+        let inset = (150.0 - line.advance) * 0.5
+        let horizontal = mode == .horizontal_tb
+        assert(core.abs((if horizontal { line.bounds.x } else { line.bounds.y }) - inset) < 0.00001)
+        let a = test.expect_some(caret_rect(p, Caret(offset: 0, affinity: .downstream)))
+        let b = test.expect_some(caret_rect(p, Caret(offset: 1, affinity: .downstream)))
+        let c = test.expect_some(caret_rect(p, Caret(offset: 2, affinity: .upstream)))
+        assert(core.abs((if horizontal { a.x } else { a.y }) - inset) < 0.00001)
+        let first = if horizontal { b.x - a.x } else { b.y - a.y }
+        let second = if horizontal { c.x - b.x } else { c.y - b.y }
+        assert(core.abs(first - second * 2.0) < 0.001)
+        let last = test.expect_some(caret_rect(p, Caret(offset: 5, affinity: .downstream)))
+        assert((if horizontal { last.x } else { last.y }) == 75.0)
+        let rects = test.expect_ok(selection_rects(p, text.ByteRange(start: 0, end: 1)))
+        assert(core.abs((if horizontal { rects[0].x } else { rects[0].y }) - inset) < 0.00001)
+        let updated = test.expect_ok(session.replace(text.ByteRange(start: 3, end: 4), text.literal("BCD")))
+        let fresh = test.expect_ok(layout_paragraph(session.source().view(), fonts: core.read_span(fonts),
+            styles: session.styles().span(), width: 150.0, writing_mode: mode, size: 18.0, alignment: .center))
+        expect_layout(updated, fresh)
+    }
+}
+
+@test
+func styles_survive_mask_cache_and_atlas() {
+    let fonts = [variable_latin_face()]
+    let red = Ink(red: 255)
+    let styles = [StyleSpan(range: text.ByteRange(start: 1, end: 2), ink: .some(red),
+        bold: true, italic: true, underline: true, strikethrough: true)]
+    let p = test.expect_ok(layout_paragraph(text.literal("AA"), fonts: core.read_span(fonts),
+        styles: core.read_span(styles), width: 100.0, size: 18.0, alignment: .right))
+    assert(p.runs.count() == 1 && core.abs(p.lines[0].bounds.x + p.lines[0].advance - 100.0) < 0.00001)
+    var cache = test.expect_ok(renderer())
+    let first = test.expect_ok(cache.display(p))
+    let again = test.expect_ok(cache.display(p))
+    assert(first.stamps.count() == 4 && cache.hits == 2)
+    assert(first.stamps[0].key != again.stamps[1].key)
+    assert(first.stamps[0].mask.width < again.stamps[1].mask.width)
+    let atlas = test.expect_ok(build_atlas(again))
+    test.expect_none(atlas.quads[0].ink)
+    for i in 1..<4 { test.expect_equal(test.expect_some(atlas.quads[i].ink), red) }
+    let rotated = test.expect_ok(cache.display(p, transform: Transform(xx: 0.0, xy: -1.0, yx: 1.0, yy: 0.0, tx: 50.0)))
+    assert(rotated.ink.height > rotated.ink.width && rotated.stamps.count() == 4)
+    let mixed = test.expect_ok(overlay(first, x: 20, y: 20, anchor: .center, ink: Ink(blue: 255)))
+    var rgba = [u8(0); 6400]
+    test.expect_ok(paint(mixed, into: core.write_span(&rgba), width: 40, height: 40, stride: 160))
+    var saw_red = false
+    var saw_blue = false
+    for i in 0..<1600 {
+        if rgba[4 * i] > 0 { saw_red = true }
+        if rgba[4 * i + 2] > 0 { saw_blue = true }
+    }
+    assert(saw_red && saw_blue)
+}
+
+@test
+func overlay_positions_full_effects_box_and_clips_last() {
+    let mask = test.expect_ok(rectangle_mask(Rect(x: 4.0, y: 2.0, width: 12.0, height: 6.0), Transform()))
+    let white = Ink(red: 255, green: 255, blue: 255)
+    let display = test.expect_ok(mask_display(mask, ink: .some(white)))
+    let effects = Effects(outline: 1.5, shadow: .some(Shadow(x: 1, y: 2, blur: 3)))
+    let result = test.expect_ok(overlay(display, x: 25, y: 22, anchor: .bottom_center, effects: effects))
+    assert(result.stamps.count() == 3)
+    expect_rect(result.ink, Rect(x: 14.0, y: 6.0, width: 22.0, height: 16.0))
+    let shadow = result.stamps[0].mask
+    let stroke = result.stamps[1].mask
+    let fill = result.stamps[2]
+    assert(shadow.width == 22 && stroke.width == 16 && fill.mask.width == 12)
+    assert(stroke.coverage[5] > 0 && stroke.coverage[5] < 255)
+    assert(shadow.coverage[3 * 22 + 11] > 0 && shadow.coverage[3 * 22 + 11] < 255)
+    test.expect_equal(test.expect_some(fill.ink), white)
+    let cropped = test.expect_ok(overlay(display, x: 25, y: 22, anchor: .bottom_center, effects: effects,
+        clip: .some(PixelRect(x: 18, y: 9, width: 10, height: 9))))
+    assert(cropped.stamps.count() == 3)
+    for i in 0..<3 {
+        let src = result.stamps[i]
+        let dst = cropped.stamps[i]
+        assert(dst.x >= 18 && dst.y >= 9 && dst.x + dst.mask.width <= 28 && dst.y + dst.mask.height <= 18)
+        for j in 0..<dst.mask.height {
+            for k in 0..<dst.mask.width {
+                assert(dst.mask.coverage[j * dst.mask.width + k] ==
+                    src.mask.coverage[(j + dst.y - src.y) * src.mask.width + k + dst.x - src.x])
+            }
+        }
+    }
+}
+
+@test
+func vector_fill_stencil_and_limits() {
+    var path = test.expect_ok(vector_path(transform: Transform(xx: 2.0, yy: 2.0)))
+    test.expect_ok(path.move(0.0, 0.0))
+    test.expect_ok(path.line(4.0, 0.0))
+    test.expect_ok(path.line(4.0, 4.0))
+    test.expect_ok(path.line(0.0, 4.0))
+    test.expect_ok(path.move(1.0, 1.0))
+    test.expect_ok(path.line(1.0, 3.0))
+    test.expect_ok(path.line(3.0, 3.0))
+    test.expect_ok(path.curve(3.0, 2.0, 3.0, 1.5, 3.0, 1.0))
+    let stencil = test.expect_ok(path.fill())
+    assert(stencil.width == 8 && stencil.height == 8)
+    let box = test.expect_ok(rectangle_mask(Rect(x: 0.0, y: 0.0, width: 10.0, height: 9.0), Transform()))
+    let display = test.expect_ok(mask_display(box))
+    let green = Ink(green: 200)
+    let clipped = test.expect_ok(overlay(display, ink: green, stencil: .some(stencil)))
+    test.expect_equal(test.expect_some(clipped.stamps[0].ink), green)
+    let mask = clipped.stamps[0].mask
+    assert(mask.width == 8 && mask.coverage[0] == 255 && mask.coverage[27] == 0)
+    test.expect_equal(test.expect_err(overlay(display, effects: Effects(outline: f64.infinity))).kind, ErrorKind.limit)
+    test.expect_equal(test.expect_err(overlay(display, effects: Effects(shadow: .some(Shadow(blur: 65))))).kind, ErrorKind.limit)
+    test.expect_equal(test.expect_err(vector_path(transform: Transform(xx: f64.nan))).kind, ErrorKind.limit)
+}
+
+@test
+func paint_spans_preserve_arabic_joining_and_logical_colors() {
+    let fonts = [naskh_test_face()]
+    let value = text.literal("بتب")
+    let empty = core.buffer<StyleSpan>(capacity: 0)
+    let first = Ink(red: 220)
+    let start = text.ByteRange(start: 0, end: 2)
+    let ranges = [StyleSpan(range: start, size: 20.0, ink: .some(first))]
+    let plain = test.expect_ok(layout_paragraph(value, fonts: core.read_span(fonts), styles: empty.span(),
+        width: 130.0, size: 20.0))
+    let styled = test.expect_ok(layout_paragraph(value, fonts: core.read_span(fonts), styles: core.read_span(ranges),
+        width: 130.0, size: 20.0))
+    expect_layout(styled, plain)
+    assert(styled.runs.count() == 1)
+    var cache = test.expect_ok(renderer())
+    let painted = test.expect_ok(cache.display(styled))
+    let glyphs = styled.runs[0].shape.glyphs
+    assert(painted.stamps.count() == glyphs.count() && glyphs.count() == 6)
+    for i in 0..<glyphs.count() {
+        if glyphs[i].cluster.start == 0 {
+            test.expect_equal(test.expect_some(painted.stamps[i].ink), first)
+        } else {
+            test.expect_none(painted.stamps[i].ink)
+        }
+    }
+    let bad = [StyleSpan(range: start, size: -1.0)]
+    test.expect_equal(test.expect_err(layout_paragraph(value, fonts: core.read_span(fonts),
+        styles: core.read_span(bad), width: 130.0, size: 20.0)).kind, ErrorKind.unsupported_run)
+}

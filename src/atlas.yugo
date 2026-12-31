@@ -1,0 +1,97 @@
+import core
+
+// One page takes 4 MiB on the GPU, as R32Float coverage or RGBA8 color. Oversize masks receive a dedicated page.
+public const atlas_side: Int = 1024
+public const default_atlas_bytes: Int = 32 * 1024 * 1024
+public struct AtlasPage {
+    public let width: Int
+    public let height: Int
+    // Color pages hold premultiplied RGBA images. Other pages hold coverage.
+    public let color: Bool = false
+}
+struct Shelf {
+    var page: Int = -1
+    var x: Int = 0
+    var y: Int = 0
+    var height: Int = 0
+}
+public struct Tile {
+    public let page: Int
+    public let x: Int
+    public let y: Int
+    public let mask: GlyphMask
+}
+public struct Quad {
+    public let ink: Ink? = .none
+    public let tile: Int
+    public let x: Int
+    public let y: Int
+}
+public struct Atlas {
+    public let pages: core.Array<AtlasPage>
+    public let tiles: core.Array<Tile>
+    public let quads: core.Array<Quad>
+}
+// Pack each unique mask once, preserving paint order through the original quad sequence.
+// Atlas owns its tiles so replacing a CPU mask cache cannot invalidate a submitted frame.
+public func build_atlas(_ display: borrowing DisplayList, budget: Int = default_atlas_bytes)
+    -> Result<Atlas, ShapeError> {
+    let a = core.system_allocator()
+    var pages = allocate<AtlasPage>(2, a)?
+    var tiles = allocate<Tile>(32, a)?
+    var quads = allocate<Quad>(display.stamps.count(), a)?
+    guard let map = core.try_hash_map<Int,
+        Int>(capacity: display.stamps.count(), allocator: a) else {
+        return .err(failure(.allocation, 0))
+    }
+    var by_key = consume map
+    var shelves = [Shelf(), Shelf()]
+    var bytes = 0
+    for stamp in display.stamps.span() {
+        var index = -1
+        if let found = by_key.get(stamp.key) {
+            index = found.pointee
+        } else {
+            let w = stamp.mask.width
+            let h = stamp.mask.height
+            var colored = false
+            if let _ = stamp.mask.color { colored = true }
+            var shelf = shelves[if colored { 1 } else { 0 }]
+            if shelf.page >= 0 && shelf.x + w > pages[shelf.page].width {
+                shelf.x = 0
+                shelf.y += shelf.height
+                shelf.height = 0
+            }
+            if shelf.page < 0 || w > pages[shelf.page].width || shelf.y + h > pages[shelf.page].height {
+                let width = core.max(atlas_side, w)
+                let height = core.max(atlas_side, h)
+                let required = width * height * 4
+                if required > budget - bytes {
+                    return .err(failure(.limit, 0))
+                }
+                bytes += required
+                shelf = Shelf(page: pages.count())
+                append(&pages, AtlasPage(width: width, height: height, color: colored))?
+            }
+            index = tiles.count()
+            append(&tiles, Tile(page: shelf.page, x: shelf.x, y: shelf.y, mask: stamp.mask))?
+            guard case .ok(_) = by_key.try_insert(stamp.key, index) else {
+                return .err(failure(.allocation, 0))
+            }
+            shelf.x += w
+            shelf.height = core.max(shelf.height, h)
+            shelves[if colored { 1 } else { 0 }] = shelf
+        }
+        append(
+            &quads,
+            Quad(ink: stamp.ink, tile: index, x: stamp.x + stamp.mask.left, y: stamp.y + stamp.mask.top)
+        )?
+    }
+    return .ok(
+        Atlas(
+            pages: freeze(consume pages)?,
+            tiles: freeze(consume tiles)?,
+            quads: freeze(consume quads)?
+        )
+    )
+}

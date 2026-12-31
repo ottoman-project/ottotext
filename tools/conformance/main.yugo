@@ -1,0 +1,98 @@
+import core
+import ottotext
+import text
+import io
+import system
+import unicode
+
+func grapheme_boundaries(_ input: text.View) -> Result<core.Array<Int>, ottotext.ShapeError> {
+    let alloc = core.system_allocator()
+    let error = ottotext.ShapeError(kind: .allocation, offset: 0)
+    guard case .ok(let copy) = text.from_utf8(text.bytes(input), allocator: alloc),
+        case .ok(let owned) = text.freeze(consume copy) else {
+        return .err(error)
+    }
+    var it = unicode.graphemes(owned)
+    var p = 0
+    var result = core.buffer<Int>(capacity: 8)
+    result.append(0)
+    while let cluster = it.next() {
+        p += text.byte_count(cluster)
+        result.append(p)
+    }
+    guard case .ok(let out) = core.try_freeze<Int>(consume result) else {
+        return .err(error)
+    }
+    return .ok(out)
+}
+func run(_ bytes: ReadSpan<u8>) -> Int {
+    var p = 0
+    var count = 0
+    var failed = 0
+    while p + 5 <= bytes.count {
+        let kind = bytes[p]
+        let n = Int(bytes[p + 1]) * 256 + Int(bytes[p + 2])
+        let m = Int(bytes[p + 3]) * 256 + Int(bytes[p + 4])
+        p += 5
+        if p + n + m * 2 > bytes.count {
+            return 2
+        }
+        guard case .ok(let input) = text.validate(bytes[p..<p + n]) else {
+            return 2
+        }
+        let mode = (Int(kind) + 2) % 3 + 1
+        let dir: ottotext.BaseDirection = if mode == 1 {
+            .ltr
+        } else if mode == 2 { .rtl } else { .auto }
+        let out = if kind == 0 {
+            ottotext.line_breaks(input)
+        } else if kind == 7 {
+            grapheme_boundaries(input)
+        } else if kind <=
+            3 {
+            ottotext.embedding_levels(input, direction: dir)
+        } else { ottotext.visual_scalar_order(input, direction: dir) }
+        p += n
+        guard case .ok(let actual) = out else {
+            return 1
+        }
+        var ok = actual.count() == m
+        for i in 0..<m {
+            let word = Int(bytes[p]) * 256 + Int(bytes[p + 1])
+            p += 2
+            let want = if word == 65535 { -1 } else { word }
+            if i >= actual.count() || actual[i] != want {
+                ok = false
+            }
+        }
+        if !ok {
+            if failed < 12 {
+                io.eprint_line("case \(count) failed")
+            }
+            failed += 1
+        }
+        count += 1
+    }
+    io.print_line("\(count) cases, \(failed) failures")
+    if failed > 0 || p != bytes.count {
+        return 1
+    }
+    return 0
+}
+func main() -> Int {
+    let a = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: a) else {
+        return 2
+    }
+    if args.count() != 2 {
+        return 2
+    }
+    guard case .ok(let path) = text.validate(args[1].span()) else {
+        return 2
+    }
+    guard case .ok(let data) = io.read_file(path, max_bytes: 128 * 1024 *
+            1024, allocator: a) else {
+        return 2
+    }
+    return run(data.span())
+}

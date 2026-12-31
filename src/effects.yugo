@@ -1,0 +1,391 @@
+import core
+
+// Effect dimensions are device pixels. Bounds include all nonzero filter taps.
+public struct Shadow {
+    public var x: Int = 2
+    public var y: Int = 2
+    public var blur: Int = 0
+    public var ink: Ink = Ink(alpha: 160)
+}
+public struct Effects {
+    public var outline: f64 = 0.0
+    public var outline_ink: Ink = Ink()
+    public var blur: Int = 0
+    public var shadow: Shadow? = .none
+    public var gradient: Gradient? = .none
+    public var glow: Glow? = .none
+    public var panel: Panel? = .none
+}
+public struct PixelRect {
+    public let x: Int
+    public let y: Int
+    public let width: Int
+    public let height: Int
+}
+public enum OverlayAnchor: core.Equatable {
+    case origin
+    case top_left
+    case top_center
+    case top_right
+    case middle_left
+    case center
+    case middle_right
+    case bottom_left
+    case bottom_center
+    case bottom_right
+}
+
+func blank_mask(_ w: Int, _ h: Int) -> Result<core.Buffer<u8>, ShapeError> {
+    if w < 0 || h < 0 || w > max_mask_pixels || h > max_mask_pixels || w * h > max_mask_pixels {
+        return .err(failure(.limit, 0))
+    }
+    var pixels = allocate<u8>(w * h, core.system_allocator())?
+    if !core.try_resize_buffer<u8>(&pixels, count: w * h, fill: 0) {
+        return .err(failure(.allocation, 0))
+    }
+    return .ok(consume pixels)
+}
+
+struct Tap {
+    let offset: Int
+    let weight: Int
+}
+// Dilate the coverage, with a one-pixel antialiased falloff at the disk boundary.
+func expanded_mask(_ mask: borrowing GlyphMask, _ radius: f64) -> Result<GlyphMask, ShapeError> {
+    if !(radius >= 0.0 && radius <= 32.0) { return .err(failure(.limit, 0)) }
+    if radius == 0.0 || mask.width == 0 || mask.height == 0 { return .ok(mask) }
+    let pad = Int(core.ceil(radius))
+    let w = mask.width + 2 * pad
+    let h = mask.height + 2 * pad
+    var pixels = blank_mask(w, h)?
+    var taps = allocate<Tap>(16, core.system_allocator())?
+    for dy in (-pad)..<(pad + 1) {
+        for dx in (-pad)..<(pad + 1) {
+            let distance = core.sqrt(f64(dx * dx + dy * dy))
+            let weight = core.min(255, Int((radius + 1.0 - distance) * 255.0 + 0.5))
+            if weight > 0 { append(&taps, Tap(offset: (dy + pad) * w + dx + pad, weight: weight))? }
+        }
+    }
+    var budget = max_raster_work
+    for y in 0..<mask.height {
+        for x in 0..<mask.width {
+            let v = Int(mask.coverage[y * mask.width + x])
+            if v == 0 { continue }
+            budget -= taps.count()
+            if budget < 0 { return .err(failure(.limit, 0)) }
+            for tap in taps.span() {
+                let i = y * w + x + tap.offset
+                let value = (v * tap.weight + 127) / 255
+                if value > Int(pixels[i]) { pixels[i] = u8(value) }
+            }
+        }
+    }
+    return .ok(GlyphMask(left: mask.left - pad, top: mask.top - pad,
+        width: w, height: h, coverage: freeze(consume pixels)?))
+}
+
+// A sliding box filter writes transposed output. Two passes restore orientation.
+func box_pass(_ input: ReadSpan<u8>, _ output: WriteSpan<u8>, _ w: Int, _ h: Int, _ radius: Int) {
+    for y in 0..<h {
+        let row = y * w
+        var sum = 0
+        for x in 0..<core.min(w, radius) { sum += Int(input[row + x]) }
+        for x in 0..<w {
+            if x + radius < w { sum += Int(input[row + x + radius]) }
+            if x > radius { sum -= Int(input[row + x - radius - 1]) }
+            output[x * h + y] = u8((sum + radius) / (radius * 2 + 1))
+        }
+    }
+}
+
+func blurred_mask(_ mask: borrowing GlyphMask, _ radius: Int) -> Result<GlyphMask, ShapeError> {
+    if radius < 0 || radius > 64 { return .err(failure(.limit, 0)) }
+    if radius == 0 { return .ok(mask) }
+    let w = mask.width + 2 * radius
+    let h = mask.height + 2 * radius
+    var pixels = blank_mask(w, h)?
+    var scratch = blank_mask(w, h)?
+    for y in 0..<mask.height {
+        for x in 0..<mask.width { pixels[(y + radius) * w + x + radius] = mask.coverage[y * mask.width + x] }
+    }
+    for i in 0..<3 {
+        let r = (radius + i) / 3
+        if r == 0 { continue }
+        box_pass(pixels.span(), scratch.mutable_span(), w, h, r)
+        box_pass(scratch.span(), pixels.mutable_span(), h, w, r)
+    }
+    return .ok(GlyphMask(left: mask.left - radius, top: mask.top - radius,
+        width: w, height: h, coverage: freeze(consume pixels)?))
+}
+
+func blurred_layer(_ mask: borrowing GlyphMask, _ radius: Int) -> Result<GlyphMask, ShapeError> {
+    let soft = blurred_mask(mask, radius)?
+    guard let source = mask.color else { return .ok(soft) }
+    if radius == 0 { return .ok(mask) }
+    var pixels = blank_mask(soft.width * 4, soft.height)?
+    for c in 0..<4 {
+        var plane = blank_mask(mask.width, mask.height)?
+        for i in 0..<mask.coverage.count() { plane[i] = source[i * 4 + c] }
+        let channel = blurred_mask(GlyphMask(left: 0, top: 0, width: mask.width, height: mask.height,
+            coverage: freeze(consume plane)?), radius)?
+        for i in 0..<channel.coverage.count() { pixels[i * 4 + c] = channel.coverage[i] }
+    }
+    return .ok(GlyphMask(left: soft.left, top: soft.top, width: soft.width, height: soft.height, coverage: soft.coverage,
+        color: .some(freeze(consume pixels)?)))
+}
+
+func valid_coverage(_ mask: borrowing GlyphMask) -> Bool {
+    if let pixels = mask.color, pixels.count() != mask.coverage.count() * 4 { return false }
+    return mask.width >= 0 && mask.height >= 0 && mask.width <= max_mask_pixels && mask.height <= max_mask_pixels &&
+        mask.width * mask.height <= max_mask_pixels && mask.coverage.count() == mask.width * mask.height &&
+        mask.left >= -max_mask_pixels && mask.left <= max_mask_pixels &&
+        mask.top >= -max_mask_pixels && mask.top <= max_mask_pixels
+}
+
+// Combine before outlining, so joins between overlapping glyphs have no internal borders.
+func silhouette(_ display: borrowing DisplayList) -> Result<GlyphMask, ShapeError> {
+    var left = max_surface_pixels + max_mask_pixels
+    var top = max_surface_pixels + max_mask_pixels
+    var right = -left
+    var bottom = -top
+    var budget = max_raster_work
+    for stamp in display.stamps.span() {
+        let m = stamp.mask
+        if !valid_coverage(m) || stamp.x < -max_surface_pixels || stamp.x > max_surface_pixels ||
+            stamp.y < -max_surface_pixels || stamp.y > max_surface_pixels {
+            return .err(failure(.limit, 0))
+        }
+        if m.width == 0 || m.height == 0 { continue }
+        budget -= m.coverage.count()
+        if budget < 0 { return .err(failure(.limit, 0)) }
+        let x = stamp.x + m.left
+        let y = stamp.y + m.top
+        left = core.min(left, x)
+        top = core.min(top, y)
+        right = core.max(right, x + m.width)
+        bottom = core.max(bottom, y + m.height)
+    }
+    if right <= left {
+        left = 0
+        right = 0
+        top = 0
+        bottom = 0
+    }
+    let w = right - left
+    let h = bottom - top
+    var pixels = blank_mask(w, h)?
+    for stamp in display.stamps.span() {
+        let m = stamp.mask
+        if m.width == 0 || m.height == 0 { continue }
+        for row in 0..<m.height {
+            let base = (stamp.y + m.top - top + row) * w + stamp.x + m.left - left
+            for x in 0..<m.width {
+                let a = Int(m.coverage[row * m.width + x])
+                pixels[base + x] = u8(a + (Int(pixels[base + x]) * (255 - a) + 127) / 255)
+            }
+        }
+    }
+    return .ok(GlyphMask(left: left, top: top, width: w, height: h, coverage: freeze(consume pixels)?))
+}
+
+// Both clips are in destination coordinates. Cropped masks stay tightly packed.
+func clipped_layer(_ out: inout DisplayBuilder, _ m: borrowing GlyphMask, _ x: Int, _ y: Int,
+    _ ink: Ink, _ clip: PixelRect?, _ stencil: GlyphMask?) -> Result<(), ShapeError> {
+    if ink.alpha == 0 { return .ok(()) }
+    let l = x + m.left
+    let t = y + m.top
+    var x0 = l
+    var y0 = t
+    var x1 = l + m.width
+    var y1 = t + m.height
+    if let c = clip {
+        x0 = core.max(x0, c.x)
+        y0 = core.max(y0, c.y)
+        x1 = core.min(x1, c.x + c.width)
+        y1 = core.min(y1, c.y + c.height)
+    }
+    var copy = false
+    if let c = stencil {
+        x0 = core.max(x0, c.left)
+        y0 = core.max(y0, c.top)
+        x1 = core.min(x1, c.left + c.width)
+        y1 = core.min(y1, c.top + c.height)
+        copy = true
+    }
+    if x1 <= x0 || y1 <= y0 { return .ok(()) }
+    let w = x1 - x0
+    let h = y1 - y0
+    let bytes: core.Array<u8>
+    var colors = m.color
+    if copy || w != m.width || h != m.height {
+        var pixels = blank_mask(w, h)?
+        for j in y0..<y1 {
+            for i in x0..<x1 {
+                var value = Int(m.coverage[(j - t) * m.width + i - l])
+                if let c = stencil {
+                    value = (value * Int(c.coverage[(j - c.top) * c.width + i - c.left]) + 127) / 255
+                }
+                pixels[(j - y0) * w + i - x0] = u8(value)
+            }
+        }
+        bytes = freeze(consume pixels)?
+        if let source = m.color {
+            var cropped = blank_mask(w * 4, h)?
+            for j in y0..<y1 {
+                for i in x0..<x1 {
+                    for channel in 0..<4 {
+                        var value = Int(source[((j - t) * m.width + i - l) * 4 + channel])
+                        if let c = stencil {
+                            value = (value * Int(c.coverage[(j - c.top) * c.width + i - c.left]) + 127) / 255
+                        }
+                        cropped[((j - y0) * w + i - x0) * 4 + channel] = u8(value)
+                    }
+                }
+            }
+            colors = .some(freeze(consume cropped)?)
+        }
+    } else { bytes = m.coverage }
+    let mask = GlyphMask(left: 0, top: 0, width: w, height: h, coverage: bytes, color: colors)
+    return out.add(mask, x0, y0, out.unique_key(), -1, .some(ink))
+}
+
+func valid_effects(_ effects: Effects, _ x: Int, _ y: Int) -> Bool {
+    if x < -max_surface_pixels || x > max_surface_pixels || y < -max_surface_pixels || y > max_surface_pixels ||
+        effects.blur < 0 || effects.blur > 64 || !(effects.outline >= 0.0 && effects.outline <= 32.0) ||
+        !valid_decorations(effects) { return false }
+    if let s = effects.shadow {
+        if s.x < -max_mask_pixels || s.x > max_mask_pixels || s.y < -max_mask_pixels ||
+            s.y > max_mask_pixels || s.blur < 0 || s.blur > 64 { return false }
+    }
+    return true
+}
+func anchored(_ stroke: borrowing GlyphMask, _ panel: borrowing GlyphMask, _ x: Int, _ y: Int, _ anchor: OverlayAnchor,
+    _ effects: Effects, _ glow: borrowing GlyphMask) -> [Int; 2] {
+    var left = stroke.left
+    var top = stroke.top
+    var right = left + stroke.width
+    var bottom = top + stroke.height
+    if let s = effects.shadow, s.ink.alpha > 0 {
+        left += core.min(0, s.x - s.blur)
+        top += core.min(0, s.y - s.blur)
+        right += core.max(0, s.x + s.blur)
+        bottom += core.max(0, s.y + s.blur)
+    }
+    for more in [glow, panel] {
+        if more.width == 0 || more.height == 0 { continue }
+        left = core.min(left, more.left)
+        top = core.min(top, more.top)
+        right = core.max(right, more.left + more.width)
+        bottom = core.max(bottom, more.top + more.height)
+    }
+    var dx = x
+    var dy = y
+    if anchor != .origin {
+        let center = anchor == .top_center || anchor == .center || anchor == .bottom_center
+        let end = anchor == .top_right || anchor == .middle_right || anchor == .bottom_right
+        let middle = anchor == .middle_left || anchor == .center || anchor == .middle_right
+        let low = anchor == .bottom_left || anchor == .bottom_center || anchor == .bottom_right
+        dx -= if center { left + (right - left) / 2 } else if end { right } else { left }
+        dy -= if middle { top + (bottom - top) / 2 } else if low { bottom } else { top }
+    }
+    return [dx, dy]
+}
+public func overlay_origin(_ display: borrowing DisplayList, x: Int = 0, y: Int = 0, anchor: OverlayAnchor = .origin,
+    effects: Effects = Effects()) -> Result<[Int; 2], ShapeError> {
+    if !valid_effects(effects, x, y) { return .err(failure(.limit, 0)) }
+    if anchor == .origin || display.stamps.count() == 0 { return .ok([x, y]) }
+    let fill = silhouette(display)?
+    if fill.width == 0 || fill.height == 0 { return .ok([x, y]) }
+    let edge = expanded_mask(fill, effects.outline)?
+    return .ok(anchored(blurred_mask(edge, effects.blur)?, panel_layer(display, effects)?, x, y, anchor, effects,
+        glow_layer(edge, effects)?))
+}
+func no_mask() -> Result<GlyphMask, ShapeError> {
+    return .ok(GlyphMask(left: 0, top: 0, width: 0, height: 0, coverage: freeze(blank_mask(0, 0)?)?))
+}
+func panel_layer(_ display: borrowing DisplayList, _ effects: Effects) -> Result<GlyphMask, ShapeError> {
+    if let panel = effects.panel, panel.ink.alpha > 0 { return panel_mask(display, panel) }
+    return no_mask()
+}
+func glow_layer(_ edge: borrowing GlyphMask, _ effects: Effects) -> Result<GlyphMask, ShapeError> {
+    if let glow = effects.glow, glow.ink.alpha > 0 { return blurred_mask(expanded_mask(edge, glow_spread(glow))?, glow.size) }
+    return no_mask()
+}
+
+// Anchor the full decorated box, including shadow, before clipping. The origin
+// anchor instead preserves the layout coordinate system and adds x/y directly.
+public func overlay(_ display: borrowing DisplayList, x: Int = 0, y: Int = 0,
+    anchor: OverlayAnchor = .origin, ink: Ink = Ink(), effects: Effects = Effects(),
+    clip: PixelRect? = .none, stencil: GlyphMask? = .none) -> Result<DisplayList, ShapeError> {
+    if !valid_effects(effects, x, y) { return .err(failure(.limit, 0)) }
+    if let c = clip {
+        if c.x < -max_surface_pixels || c.x > max_surface_pixels || c.y < -max_surface_pixels ||
+            c.y > max_surface_pixels || c.width < 0 || c.width > max_surface_pixels ||
+            c.height < 0 || c.height > max_surface_pixels { return .err(failure(.limit, 0)) }
+    }
+    if let c = stencil, !valid_coverage(c) { return .err(failure(.limit, 0)) }
+    var out = display_builder(3)?
+    if display.stamps.count() == 0 { return finish_display(consume out) }
+    let fill = silhouette(display)?
+    if fill.width == 0 || fill.height == 0 { return finish_display(consume out) }
+    let edge = expanded_mask(fill, effects.outline)?
+    let stroke = blurred_mask(edge, effects.blur)?
+    let panel = panel_layer(display, effects)?
+    let glow = glow_layer(edge, effects)?
+    let shift = anchored(stroke, panel, x, y, anchor, effects, glow)
+    let dx = shift[0]
+    let dy = shift[1]
+    if let p = effects.panel { clipped_layer(&out, panel, dx, dy, p.ink, clip, stencil)? }
+    if let s = effects.shadow, s.ink.alpha > 0 {
+        let shadow = blurred_mask(stroke, s.blur)?
+        clipped_layer(&out, shadow, dx + s.x, dy + s.y, s.ink, clip, stencil)?
+    }
+    if let g = effects.glow { clipped_layer(&out, glow, dx, dy, g.ink, clip, stencil)? }
+    if effects.outline > 0.0 {
+        clipped_layer(&out, stroke, dx, dy, effects.outline_ink, clip, stencil)?
+    }
+    var color = ink
+    if let first = display.stamps[0].ink { color = first }
+    var uniform = true
+    for stamp in display.stamps.span() {
+        var current = ink
+        if let custom = stamp.ink { current = custom }
+        if current != color { uniform = false; break }
+        if let _ = stamp.mask.color { uniform = false; break }
+    }
+    var fade: GradientPaint? = .none
+    if let g = effects.gradient {
+        fade = .some(gradient_paint(g, display)?)
+        for stamp in display.stamps.span() { if let _ = stamp.ink { uniform = false } }
+    }
+    if uniform {
+        let layer = if effects.outline > 0.0 { fill } else { stroke }
+        if let paint = fade { paint.layer(&out, layer, dx, dy, clip, stencil)? }
+        else { clipped_layer(&out, layer, dx, dy, color, clip, stencil)? }
+    } else {
+        let blur = if effects.outline > 0.0 { 0 } else { effects.blur }
+        var budget = max_raster_work
+        for stamp in display.stamps.span() {
+            if stamp.mask.width == 0 || stamp.mask.height == 0 { continue }
+            var current = ink
+            if let custom = stamp.ink { current = custom }
+            budget -= (stamp.mask.width + 2 * blur) * (stamp.mask.height + 2 * blur)
+            if budget < 0 { return .err(failure(.limit, 0)) }
+            let layer = blurred_layer(stamp.mask, blur)?
+            var plain = true
+            if let _ = stamp.ink { plain = false }
+            if let _ = stamp.mask.color { plain = false }
+            if plain, let paint = fade {
+                paint.moved(stamp.x, stamp.y).layer(&out, layer, dx + stamp.x, dy + stamp.y, clip, stencil)?
+            } else { clipped_layer(&out, layer, dx + stamp.x, dy + stamp.y, current, clip, stencil)? }
+        }
+    }
+    return finish_display(consume out)
+}
+
+public func mask_display(_ mask: borrowing GlyphMask, ink: Ink? = .none) -> Result<DisplayList, ShapeError> {
+    if !valid_coverage(mask) { return .err(failure(.limit, 0)) }
+    var out = display_builder(1)?
+    out.add(mask, 0, 0, -1, -1, ink)?
+    return finish_display(consume out)
+}

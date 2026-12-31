@@ -1,0 +1,169 @@
+import core
+
+// A packed index contains a variation-data index and a row within that subtable.
+func delta_index(_ r: Reader, _ map: Int, _ item: Int) -> Result<Int, ShapeError> {
+    if map == 0 {
+        return .ok(item)
+    }
+    let format = read_byte(r, map)?
+    if format > 1 {
+        return .err(failure(.invalid_font, map))
+    }
+    let entry = read_byte(r, map + 1)?
+    let bytes = (entry >> 4) + 1
+    let bits = (entry & 15) + 1
+    let count = if format == 0 { r.u16(map + 2)? } else { r.u32(map + 2)? }
+    if bytes > 4 || bits > bytes * 8 || count == 0 {
+        return .err(failure(.invalid_font, map))
+    }
+    let p = map + 4 + format * 2 + core.min(count - 1, item) * bytes
+    let packed = cff_offset(r, p, bytes)?
+    return .ok(((packed >> bits) << 16) | (packed & ((1 << bits) - 1)))
+}
+func region_support(_ r: Reader, _ list: Int, _ region: Int, _ coords: ReadSpan<Int>) -> Result<f64,
+    ShapeError> {
+    if r.u16(list)? != coords.count || region >= r.u16(list + 2)? {
+        return .err(failure(.invalid_font, list))
+    }
+    var scalar = 1.0
+    var p = list + 4 + region * coords.count * 6
+    for coord in coords {
+        let start = r.i16(p)?
+        let peak = r.i16(p + 2)?
+        let end = r.i16(p + 4)?
+        p += 6
+        if peak == 0 || coord == peak || peak < start || peak > end || (start < 0 && end > 0) {
+            continue
+        }
+        if coord <= start || coord >= end {
+            return .ok(0.0)
+        }
+        scalar *= if coord < peak {
+            f64(coord - start) / f64(peak - start)
+        } else { f64(end - coord) / f64(end - peak) }
+    }
+    return .ok(scalar)
+}
+func store_delta(_ r: Reader, _ store: Int, _ index: Int, _ coords: ReadSpan<Int>) -> Result<f64,
+    ShapeError> {
+    if index == 0xffffffff {
+        return .ok(0.0)
+    }
+    let outer = index >> 16
+    let inner = index & 65535
+    if r.u16(store)? != 1 || outer >= r.u16(store + 6)? {
+        return .err(failure(.invalid_font, store))
+    }
+    let regions = store + r.u32(store + 2)?
+    let data = store + r.u32(store + 8 + outer * 4)?
+    let word = r.u16(data + 2)?
+    let wide = word & 32767
+    let count = r.u16(data + 4)?
+    if wide > count || inner >= r.u16(data)? {
+        return .err(failure(.invalid_font, data))
+    }
+    let size = if word >= 32768 { 2 } else { 1 }
+    var p = data + 6 + 2 * count + inner * (count + wide) * size
+    var sum = 0.0
+    for i in 0..<count {
+        let width = if i < wide { size * 2 } else { size }
+        var v = cff_offset(r, p, width)?
+        if (v & (1 << (width * 8 - 1))) != 0 {
+            v -= 1 << (width * 8)
+        }
+        sum += f64(v) * region_support(r, regions, r.u16(data + 6 + 2 * i)?, coords)?
+        p += width
+    }
+    return .ok(sum)
+}
+extension FontFace {
+    func layout_delta(_ r: Reader, _ device: Int) -> Result<Int, ShapeError> {
+        let kind = r.u16(device + 4)?
+        if kind >= 1 && kind <= 3 {
+            return .ok(0)
+        }
+        if kind != 0x8000 {
+            return .err(failure(.invalid_font, device))
+        }
+        guard let coords = self.coords_ else {
+            return .err(failure(.unsupported_font, device))
+        }
+        let gdef = self.table(tag("GDEF"))?
+        if gdef.u32(0)? < 0x10003 {
+            return .err(failure(.invalid_font, 0))
+        }
+        let index = (r.u16(device)? << 16) | r.u16(device + 2)?
+        return .ok(ot_round(store_delta(gdef, gdef.u32(14)?, index, coords.span())?))
+    }
+    func line_delta(_ name: Int) -> Result<Int, ShapeError> {
+        guard let coords = self.coords_, self.has_table(tag("MVAR")) else {
+            return .ok(0)
+        }
+        let m = self.table(tag("MVAR"))?
+        let size = m.u16(6)?
+        if size < 8 {
+            return .err(failure(.invalid_font, 6))
+        }
+        for i in 0..<m.u16(8)? {
+            let p = 12 + size * i
+            if m.u32(p)? == name {
+                return .ok(
+                    ot_round(store_delta(m, m.u16(10)?, m.u32(p + 4)?, coords.span())?)
+                )
+            }
+        }
+        return .ok(0)
+    }
+}
+func varied_features(_ r: Reader, _ base: Int, _ coords: core.Array<Int>?) -> Result<Int,
+    ShapeError> {
+    if base == 0 {
+        return .ok(0)
+    }
+    if r.u32(base)? != 0x10000 {
+        return .err(failure(.unsupported_font, base))
+    }
+    let count = r.u32(base + 4)?
+    if count > 4096 {
+        return .err(failure(.limit, base))
+    }
+    for i in 0..<count {
+        let p = base + 8 + i * 8
+        let offset = r.u32(p)?
+        var match = true
+        if offset != 0 {
+            let set = base + offset
+            let n = r.u16(set)?
+            if n > 64 {
+                return .err(failure(.limit, set))
+            }
+            for j in 0..<n {
+                let condition = set + r.u32(set + 2 + 4 * j)?
+                if r.u16(condition)? != 1 {
+                    match = false
+                    break
+                }
+                let axis = r.u16(condition + 2)?
+                guard let values = coords, axis < values.count() else {
+                    return .err(failure(.invalid_font, condition))
+                }
+                if values[axis] < r.i16(condition + 4)? || values[axis] > r.i16(condition + 6)? {
+                    match = false
+                    break
+                }
+            }
+        }
+        if match {
+            let relative = r.u32(p + 4)?
+            if relative == 0 {
+                return .ok(0)
+            }
+            let selected = base + relative
+            if r.u32(selected)? != 0x10000 {
+                return .err(failure(.unsupported_font, selected))
+            }
+            return .ok(selected)
+        }
+    }
+    return .ok(0)
+}

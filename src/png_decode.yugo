@@ -1,0 +1,124 @@
+import core
+
+// Premultiplied RGBA pixels with tightly packed rows.
+struct PixelImage {
+    let width: Int
+    let height: Int
+    let rgba: core.Array<u8>
+}
+
+func paeth(_ a: Int, _ b: Int, _ c: Int) -> Int {
+    let p = a + b - c
+    let da = core.max(p - a, a - p)
+    let db = core.max(p - b, b - p)
+    let dc = core.max(p - c, c - p)
+    if da <= db && da <= dc { return a }
+    return if db <= dc { b } else { c }
+}
+
+// The seven passes of an interlaced image: first column, first row, column step and row step.
+const png_passes: [[Int; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+func png_sample(_ rows: borrowing core.Buffer<u8>, _ row: Int, _ i: Int, _ depth: Int) -> Int {
+    if depth == 8 { return Int(rows[row + i]) }
+    if depth == 16 { return Int(rows[row + i * 2]) * 256 + Int(rows[row + i * 2 + 1]) }
+    let bit = i * depth
+    return (Int(rows[row + bit / 8]) >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+}
+
+// Embedded color profiles are ignored and the samples are taken as sRGB.
+func decode_png(_ png: Reader) -> Result<PixelImage, ShapeError> {
+    let alloc = core.system_allocator()
+    if png.u32(0)? != 0x89504e47 || png.u32(4)? != 0x0d0a1a0a || png.u32(8)? != 13 || png.u32(12)? != 0x49484452 {
+        return .err(failure(.invalid_font, 0))
+    }
+    let width = png.u32(16)?
+    let height = png.u32(20)?
+    let depth = read_byte(png, 24)?
+    let kind = read_byte(png, 25)?
+    if width == 0 || height == 0 || width > max_mask_pixels || height > max_mask_pixels || width * height > max_mask_pixels {
+        return .err(failure(.limit, 16))
+    }
+    let channels = if kind == 0 || kind == 3 { 1 } else if kind == 4 { 2 } else if kind == 2 { 3 } else if kind == 6 { 4 } else { 0 }
+    let interlaced = read_byte(png, 28)?
+    let small = depth == 1 || depth == 2 || depth == 4
+    if channels == 0 || read_byte(png, 26)? != 0 || read_byte(png, 27)? != 0 || interlaced > 1 ||
+        !(depth == 8 || (small && channels == 1) || (depth == 16 && kind != 3)) { return .err(failure(.invalid_font, 24)) }
+    var packed = allocate<u8>(png.data.count, alloc)?
+    var palette = 0
+    var colors = 0
+    var clear = 0
+    var clear_count = 0
+    var p = 33
+    while true {
+        let size = png.u32(p)?
+        let name = png.u32(p + 4)?
+        if !png.contains(p + 8, size + 4) { return .err(failure(.invalid_font, p)) }
+        if name == tag("IDAT") { for i in (p + 8)..<(p + 8 + size) { append(&packed, png.data[i])? } }
+        else if name == tag("PLTE") { palette = p + 8; colors = size / 3 }
+        else if name == tag("tRNS") { clear = p + 8; clear_count = size }
+        else if name == tag("IEND") { break }
+        p += size + 12
+    }
+    var total = 0
+    for pass in 0..<(if interlaced == 1 { 7 } else { 1 }) {
+        let g = if interlaced == 1 { png_passes[pass] } else { [0, 0, 1, 1] }
+        let across = (width - g[0] + g[2] - 1) / g[2]
+        let down = (height - g[1] + g[3] - 1) / g[3]
+        if across > 0 && down > 0 { total += ((across * channels * depth + 7) / 8 + 1) * down }
+    }
+    var rows = allocate<u8>(total, alloc)?
+    if !core.try_resize_buffer<u8>(&rows, count: total, fill: 0) { return .err(failure(.allocation, 0)) }
+    inflate_zlib(Reader(data: packed.span(), memo: nil), rows.mutable_span())?
+    var out = allocate<u8>(width * height * 4, alloc)?
+    if !core.try_resize_buffer<u8>(&out, count: width * height * 4, fill: 0) { return .err(failure(.allocation, 0)) }
+    let step = core.max(1, channels * depth / 8)
+    let most = (1 << depth) - 1
+    var start = 0
+    for pass in 0..<(if interlaced == 1 { 7 } else { 1 }) {
+        let g = if interlaced == 1 { png_passes[pass] } else { [0, 0, 1, 1] }
+        let across = (width - g[0] + g[2] - 1) / g[2]
+        let down = (height - g[1] + g[3] - 1) / g[3]
+        if across <= 0 || down <= 0 { continue }
+        let stride = (across * channels * depth + 7) / 8
+        for y in 0..<down {
+            let row = start + y * (stride + 1) + 1
+            let filter = Int(rows[row - 1])
+            if filter > 4 { return .err(failure(.invalid_font, y)) }
+            if filter != 0 {
+                for x in 0..<stride {
+                    let a = if x >= step { Int(rows[row + x - step]) } else { 0 }
+                    let b = if y > 0 { Int(rows[row + x - stride - 1]) } else { 0 }
+                    let c = if x >= step && y > 0 { Int(rows[row + x - stride - 1 - step]) } else { 0 }
+                    let guess = if filter == 1 { a } else if filter == 2 { b } else if filter == 3 { (a + b) / 2 } else { paeth(a, b, c) }
+                    rows[row + x] = u8((Int(rows[row + x]) + guess) & 255)
+                }
+            }
+            for x in 0..<across {
+                var v = [0, 0, 0, 0]
+                for c in 0..<channels { v[c] = png_sample(rows, row, x * channels + c, depth) }
+                var alpha = 255
+                if kind == 3 {
+                    let entry = v[0]
+                    if entry >= colors { return .err(failure(.invalid_font, palette)) }
+                    for c in 0..<3 { v[c] = Int(png.data[palette + entry * 3 + c]) }
+                    if entry < clear_count { alpha = Int(png.data[clear + entry]) }
+                } else {
+                    if (kind == 0 || kind == 2) && clear_count == channels * 2 {
+                        var same = true
+                        for c in 0..<channels { if png.u16(clear + c * 2)? != v[c] { same = false } }
+                        if same { alpha = 0 }
+                    }
+                    for c in 0..<channels { v[c] = (v[c] * 255 + most / 2) / most }
+                    if kind == 4 || kind == 6 { alpha = v[channels - 1] }
+                    if channels < 3 { v[1] = v[0]; v[2] = v[0] }
+                }
+                let at = ((g[1] + y * g[3]) * width + g[0] + x * g[2]) * 4
+                for c in 0..<3 { out[at + c] = u8((v[c] * alpha + 127) / 255) }
+                out[at + 3] = u8(alpha)
+            }
+        }
+        start += (stride + 1) * down
+    }
+    return .ok(PixelImage(width: width, height: height, rgba: freeze(consume out)?))
+}

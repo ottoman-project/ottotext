@@ -1,0 +1,120 @@
+import core
+import test
+
+func ring_of(_ inner: core.Array<Node>) -> core.Array<Contour> {
+    var list = core.buffer<Contour>(capacity: 2)
+    list.append(Contour(nodes: place_nodes(square().span(), Placement(xx: 4.0, yy: 4.0, dx: -200.0, dy: -200.0))))
+    list.append(Contour(nodes: inner))
+    return core.freeze(consume list)
+}
+@test
+func tidying_takes_out_segments_without_a_length() {
+    let list: [(f64, f64, PointKind, Bool); 7] = [(0.0, 0.0, .line, false), (0.0, 0.0, .line, false), (100.0, 0.0, .line, false), (100.0, 0.0, .control, false), (100.0, 0.0, .control, false), (100.0, 0.0, .curve, false), (50.0, 80.0, .line, false)]
+    let out = tidied(path_nodes(core.read_span(list)).span())
+    expect_valid(out.span())
+    test.expect_equal(out.count(), 3)
+    assert(out[0].x == 0.0 && out[1].x == 100.0 && out[2].x == 50.0)
+    let closing: [(f64, f64, PointKind, Bool); 5] = [(0.0, 0.0, .line, false), (100.0, 0.0, .line, false), (100.0, 50.0, .control, false), (50.0, 90.0, .control, false), (0.0, 0.0, .curve, false)]
+    let closed = tidied(path_nodes(core.read_span(closing)).span())
+    expect_valid(closed.span())
+    assert(closed.count() == 4 && closed[0].x == 0.0 && closed[0].kind == .curve)
+    let open: [(f64, f64, PointKind, Bool); 4] = [(5.0, 5.0, .move, false), (5.0, 5.0, .line, false), (9.0, 9.0, .line, false), (9.0, 9.0, .line, false)]
+    let line = tidied(path_nodes(core.read_span(open)).span())
+    assert(line.count() == 2 && line[0].kind == .move && line[1].x == 9.0)
+    let dot: [(f64, f64, PointKind, Bool); 3] = [(5.0, 5.0, .line, false), (5.0, 5.0, .line, false), (5.0, 5.0, .line, false)]
+    test.expect_equal(tidied(path_nodes(core.read_span(dot)).span()).count(), 0)
+    for shape in [round_shape(), square(), quadratic_shape()] { assert(tidied(shape.span()) == shape) }
+}
+@test
+func extremes_get_points_and_the_shape_stays() {
+    let list: [(f64, f64, PointKind, Bool); 6] = [(0.0, 0.0, .curve, false), (120.0, 10.0, .control, false), (120.0, 190.0, .control, false), (0.0, 200.0, .curve, false), (-80.0, 210.0, .control, false), (-90.0, -30.0, .control, false)]
+    for shape in [path_nodes(core.read_span(list)), quadratic_shape(), reverse_contour(path_nodes(core.read_span(list)).span())] {
+        let out = with_extremes(shape.span())
+        expect_valid(out.span())
+        assert(out.count() > shape.count() && out[0].x == shape[0].x && out[0].y == shape[0].y)
+        expect_same_shape(shape.span(), out.span())
+        expect_same_shape(out.span(), shape.span())
+        assert(with_extremes(out.span()) == out)
+        let e = test.expect_some(contour_extent(shape.span(), .none))
+        var reached = 0
+        for n in out.span() { if n.kind != .control && (core.abs(n.x - e.left) < 0.01 || core.abs(n.x - e.right) < 0.01) { reached += 1 } }
+        assert(reached >= 2)
+    }
+    assert(with_extremes(round_shape().span()) == round_shape())
+}
+@test
+func directions_follow_the_depth() {
+    let hole = place_nodes(round_shape().span(), Placement(xx: 0.5, yy: 0.5))
+    let ring = ring_of(hole)
+    let wrong = wrong_directions(ring.span(), false)
+    assert(!wrong[0] && wrong[1])
+    let other = wrong_directions(ring.span(), true)
+    assert(other[0] && !other[1])
+    let beside = ring_of(place_nodes(square().span(), Placement(dx: 150.0)))
+    let sides = wrong_directions(beside.span(), false)
+    assert(!sides[0] && !sides[1])
+}
+@test
+func harmonized_points_bend_equally_on_both_sides() {
+    let list: [(f64, f64, PointKind, Bool); 7] = [(0.0, 0.0, .move, false), (0.0, 300.0, .control, false), (100.0, 500.0, .control, false), (400.0, 500.0, .curve, true), (500.0, 500.0, .control, false), (800.0, 420.0, .control, false), (800.0, 0.0, .curve, false)]
+    let shape = path_nodes(core.read_span(list))
+    let out = harmonized(shape.span(), empty_array<Int>().span())
+    let left = 200.0 / ((out[3].x - 100.0) * (out[3].x - 100.0))
+    let right = 80.0 / ((500.0 - out[3].x) * (500.0 - out[3].x))
+    assert(core.abs(left - right) < left * 0.02 && out[3].y == 500.0 && out[3].x > 100.0 && out[3].x < 500.0)
+    let other = [0]
+    assert(harmonized(shape.span(), core.read_span(other)) == shape)
+    let wave: [(f64, f64, PointKind, Bool); 7] = [(0.0, 0.0, .move, false), (0.0, 30.0, .control, false), (10.0, 50.0, .control, false), (40.0, 50.0, .curve, true), (60.0, 50.0, .control, false), (80.0, 90.0, .control, false), (80.0, 99.0, .curve, false)]
+    assert(harmonized(path_nodes(core.read_span(wave)).span(), empty_array<Int>().span()) == path_nodes(core.read_span(wave)))
+}
+@test
+func balanced_handles_have_equal_shares() {
+    let list: [(f64, f64, PointKind, Bool); 4] = [(0.0, 0.0, .move, false), (0.0, 90.0, .control, false), (100.0, 100.0, .control, false), (200.0, 100.0, .curve, false)]
+    let out = balanced(path_nodes(core.read_span(list)).span(), empty_array<Int>().span())
+    // They meet at 0, 100: shares of 0.9 and 0.5 become 0.7.
+    assert(out[1].x == 0.0 && out[1].y == 70.0 && out[2].x == 60.0 && out[2].y == 100.0)
+    let arch: [(f64, f64, PointKind, Bool); 4] = [(0.0, 0.0, .move, false), (0.0, 90.0, .control, false), (100.0, 50.0, .control, false), (100.0, 0.0, .curve, false)]
+    assert(balanced(path_nodes(core.read_span(arch)).span(), empty_array<Int>().span()) == path_nodes(core.read_span(arch)))
+}
+@test
+func copies_repeat_their_distance_and_turn() {
+    var e = test_editor()
+    e.open(0)
+    let id = 0
+    var g = test.expect_some(e.document.glyph(id))
+    g.contours = one(Contour(nodes: square()))
+    test.expect_ok(e.document.replace(id, g))
+    e.run(.select_all)
+    e.run(.duplicate)
+    e.handle(Event(kind: .arrow, command: true, code: 1))
+    e.run(.turn_left)
+    e.run(.duplicate_again)
+    e.run(.duplicate_again)
+    let made = test.expect_some(e.document.glyph(id))
+    test.expect_equal(made.contours.count(), 4)
+    for i in 0..<4 {
+        let box = test.expect_some(contour_extent(made.contours[i].nodes.span(), .none))
+        assert(box.left == 120.0 * f64(i) && box.bottom == 20.0 * f64(i))
+    }
+    assert(made.contours[1].nodes[0].x == 220.0 && made.contours[2].nodes[0].x == 340.0 && made.contours[2].nodes[0].y == 140.0 && made.contours[3].nodes[0].x == 360.0)
+    e.run(.undo)
+    test.expect_equal(test.expect_some(e.document.glyph(id)).contours.count(), 3)
+}
+@test
+func points_can_be_stepped_through_and_swapped() {
+    var e = test_editor()
+    e.open(0)
+    var g = test.expect_some(e.document.glyph(0))
+    g.contours = one(Contour(nodes: round_shape()))
+    test.expect_ok(e.document.replace(0, g))
+    e.run(.next_point)
+    assert(e.selection.count() == 1 && e.selection[0].index == 0)
+    e.run(.next_point)
+    assert(e.selection[0].index == 3)
+    e.run(.previous_point)
+    e.run(.previous_point)
+    assert(e.selection[0].index == 9)
+    e.run(.invert_selection)
+    test.expect_equal(e.selection.count(), 3)
+    assert(!e.is_selected(Item(kind: .node, index: 9)))
+}

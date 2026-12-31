@@ -1,0 +1,507 @@
+import core
+
+// Compact Font Format 1 INDEX offsets are one-based and use 1–4 bytes.
+struct CffIndex {
+    let count: Int
+    let size: Int
+    let offsets: Int
+    let data: Int
+    let end: Int
+}
+func cff_offset(_ r: Reader, _ p: Int, _ n: Int) -> Result<Int, ShapeError> {
+    if !r.contains(p, n) {
+        return .err(failure(.invalid_font, p))
+    }
+    var result = 0
+    for i in 0..<n {
+        result = result * 256 + Int(r.data[p + i])
+    }
+    return .ok(result)
+}
+func cff_index(_ r: Reader, _ p: Int, wide: Bool = false) -> Result<CffIndex, ShapeError> {
+    let header = if wide { 4 } else { 2 }
+    let count = if wide { r.u32(p)? } else { r.u16(p)? }
+    if count == 0 {
+        return .ok(CffIndex(count: 0, size: 0, offsets: p + header, data: p + header, end: p + header))
+    }
+    let size = read_byte(r, p + header)?
+    if size < 1 || size > 4 {
+        return .err(failure(.invalid_font, p))
+    }
+    let offsets = p + header + 1
+    let data = offsets + (count + 1) * size
+    let last = cff_offset(r, offsets + count * size, size)?
+    if cff_offset(r, offsets, size)? != 1 || last < 1 || !r.contains(data, last - 1) {
+        return .err(failure(.invalid_font, p))
+    }
+    return .ok(
+        CffIndex(count: count, size: size, offsets: offsets, data: data, end: data + last - 1)
+    )
+}
+func cff_item(_ r: Reader, _ index: CffIndex, _ i: Int) -> Result<Reader, ShapeError> from r {
+    if i < 0 || i >= index.count {
+        return .err(failure(.invalid_font, i))
+    }
+    let p = index.offsets + i * index.size
+    let a = cff_offset(r, p, index.size)?
+    let b = cff_offset(r, p + index.size, index.size)?
+    if a < 1 || b < a || b - 1 > index.end - index.data {
+        return .err(failure(.invalid_font, p))
+    }
+    return r.slice(index.data + a - 1, b - a)
+}
+func cff_integer(_ r: Reader, _ p: inout Int, _ b: Int) -> Result<Int, ShapeError> {
+    if b >= 32 && b <= 246 {
+        return .ok(b - 139)
+    }
+    if b >= 247 && b <= 254 {
+        let tail = read_byte(r, p)?
+        p += 1
+        if b >= 251 {
+            return .ok(-(b - 251) * 256 - tail - 108)
+        }
+        return .ok((b - 247) * 256 + tail + 108)
+    }
+    if b == 28 {
+        let n = r.i16(p)?
+        p += 2
+        return .ok(n)
+    }
+    let word = r.u32(p)?
+    p += 4
+    return .ok(if word >= 0x80000000 { word - 0x100000000 } else { word })
+}
+struct CffDict {
+    var store: Int = 0
+    var vsindex: Int = 0
+    var charstrings: Int = 0
+    var fdarray: Int = 0
+    var fdselect: Int = 0
+    var private_offset: Int = 0
+    var private_size: Int = 0
+    var subrs: Int = 0
+}
+func cff_dictionary(_ r: Reader) -> Result<CffDict, ShapeError> {
+    var info = CffDict()
+    var prev = 0
+    var last = 0
+    var n = 0
+    var p = 0
+    while p < r.data.count {
+        var b = read_byte(r, p)?
+        p += 1
+        if b == 30 {
+            // BCD real operands occur in informational fields. The outline directory uses integers.
+            var done = false
+            while !done {
+                let pair = read_byte(r, p)?
+                p += 1
+                done = (pair & 15) == 15 || (pair >> 4) == 15
+            }
+            prev = last
+            last = 0
+            n += 1
+        } else if b >= 28 {
+            prev = last
+            last = cff_integer(r, &p, b)?
+            n += 1
+        } else {
+            if b == 12 {
+                b = 0x0c00 + read_byte(r, p)?
+                p += 1
+            }
+            if b == 22 { info.vsindex = last }
+            if b == 24 { info.store = last }
+            if b == 17 || b == 18 || b == 19 || b == 0x0c24 || b == 0x0c25 {
+                if last < 0 || n != (if b == 18 { 2 } else { 1 }) {
+                    return .err(failure(.invalid_font, p))
+                }
+                if b == 17 {
+                    info.charstrings = last
+                }
+                if b == 18 {
+                    info.private_offset = last
+                    info.private_size = prev
+                }
+                if b == 19 {
+                    info.subrs = last
+                }
+                if b == 0x0c24 {
+                    info.fdarray = last
+                }
+                if b == 0x0c25 {
+                    info.fdselect = last
+                }
+            }
+            n = 0
+        }
+    }
+    return .ok(info)
+}
+func font_dict_index(_ r: Reader, _ p: Int, _ id: Int) -> Result<Int, ShapeError> {
+    let format = read_byte(r, p)?
+    if format == 0 {
+        return read_byte(r, p + 1 + id)
+    }
+    if format == 4 {
+        let n = r.u32(p + 1)?
+        if n == 0 || r.u32(p + 5)? != 0 || id >= r.u32(p + 5 + n * 6)? { return .err(failure(.invalid_font, p)) }
+        var lo = 0
+        var hi = n
+        while lo + 1 < hi {
+            let m = (lo + hi) / 2
+            if r.u32(p + 5 + m * 6)? <= id { lo = m } else { hi = m }
+        }
+        return r.u16(p + 9 + lo * 6)
+    }
+    if format != 3 {
+        return .err(failure(.unsupported_font, p))
+    }
+    let count = r.u16(p + 1)?
+    let start = p + 3
+    if count == 0 || r.u16(start)? != 0 || id >= r.u16(start + 3 * count)? {
+        return .err(failure(.invalid_font, p))
+    }
+    var low = 0
+    var high = count
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if r.u16(start + 3 * mid)? <= id {
+            low = mid
+        } else {
+            high = mid
+        }
+    }
+    return read_byte(r, start + low * 3 + 2)
+}
+// CFF Type 2 mandates a 48-operand stack and at most ten levels of subroutine calls.
+const type2_stack_size: Int = 48
+const max_subr_depth: Int = 10
+struct Type2 {
+    var stack: [f64; 513] = [0.0; 513]
+    var cff2: Bool = false
+    var store: Int = 0
+    var vsindex: Int = 0
+    var coords: core.Array<Int>? = .none
+    var count: Int = 0
+    var stems: Int = 0
+    var width_seen: Bool = false
+    var x: f64 = 0.0
+    var y: f64 = 0.0
+    var budget: Int = max_shape_operations
+    let locals: CffIndex
+    let globals: CffIndex
+}
+func type2_line(_ s: inout Type2, _ path: inout Outline, _ dx: f64, _ dy: f64) -> Result<(),
+    ShapeError> {
+    s.x += dx
+    s.y += dy
+    return segment(&path, [s.x, s.y])
+}
+func type2_curve(
+    _ s: inout Type2,
+    _ path: inout Outline,
+    _ dx1: f64,
+    _ dy1: f64,
+    _ dx2: f64,
+    _ dy2: f64,
+    _ dx3: f64,
+    _ dy3: f64
+) -> Result<(), ShapeError> {
+    let b: Point = [s.x + dx1, s.y + dy1]
+    let c: Point = [b[0] + dx2, b[1] + dy2]
+    s.x = c[0] + dx3
+    s.y = c[1] + dy3
+    return cubic(&path, b, c, [s.x, s.y], 0)
+}
+func charstring(
+    _ font: Reader,
+    _ code: Reader,
+    _ s: inout Type2,
+    _ path: inout Outline,
+    _ depth: Int
+) -> Result<Bool, ShapeError> {
+    if depth > max_subr_depth {
+        return .err(failure(.limit, depth))
+    }
+    var p = 0
+    while p < code.data.count {
+        if s.budget <= 0 {
+            return .err(failure(.limit, p))
+        }
+        s.budget -= 1
+        var op = read_byte(code, p)?
+        p += 1
+        if op >= 32 || op == 28 {
+            if s.count == (if s.cff2 { 513 } else { type2_stack_size }) {
+                return .err(failure(.invalid_font, p))
+            }
+            let word = cff_integer(code, &p, op)?
+            s.stack[s.count] = if op == 255 { f64(word) / 65536.0 } else { f64(word) }
+            s.count += 1
+            continue
+        }
+        if s.cff2 && (op == 15 || op == 16) {
+            if s.count < 1 || s.store == 0 { return .err(failure(.invalid_font, p)) }
+            s.count -= 1
+            let operand = s.stack[s.count]
+            if operand < 0.0 || operand > 65535.0 || operand != core.floor(operand) { return .err(failure(.invalid_font, p)) }
+            if op == 15 { s.vsindex = Int(operand); continue }
+            let n = Int(operand)
+            if s.vsindex >= font.u16(s.store + 6)? { return .err(failure(.invalid_font, p)) }
+            let item = s.store + font.u32(s.store + 8 + 4 * s.vsindex)?
+            let k = font.u16(item + 4)?
+            let base = s.count - n * (k + 1)
+            if n == 0 || base < 0 { return .err(failure(.invalid_font, p)) }
+            let regions = s.store + font.u32(s.store + 2)?
+            guard let coords = s.coords else { return .err(failure(.invalid_font, p)) }
+            for j in 0..<k {
+                let scalar = region_support(font, regions, font.u16(item + 6 + 2 * j)?, coords.span())?
+                for i in 0..<n { s.stack[base + i] += scalar * s.stack[base + n + i * k + j] }
+            }
+            s.count = base + n
+            continue
+        }
+        if op == 10 || op == 29 {
+            if s.count == 0 {
+                return .err(failure(.invalid_font, p))
+            }
+            s.count -= 1
+            let index = if op == 10 { s.locals } else { s.globals }
+            // Type 2 encodes commonly used subroutines around zero with this prescribed bias.
+            var bias = 107
+            if index.count >= 33900 {
+                bias = 32768
+            } else if index.count >= 1240 {
+                bias = 1131
+            }
+            let sub = cff_item(font, index, Int(s.stack[s.count]) + bias)?
+            if charstring(font, sub, &s, &path, depth + 1)? {
+                return .ok(true)
+            }
+            continue
+        }
+        if op == 11 {
+            return .ok(false)
+        }
+        if op == 12 {
+            op = 0x0c00 + read_byte(code, p)?
+            p += 1
+        }
+        let n = s.count
+        var i = 0
+        if op == 1 || op == 3 || op == 18 || op == 23 || op == 19 || op == 20 {
+            if !s.width_seen {
+                i = n % 2
+            }
+            if (n - i) % 2 != 0 {
+                return .err(failure(.invalid_font, p))
+            }
+            s.stems += (n - i) / 2
+            if op == 19 || op == 20 {
+                p += (s.stems + 7) / 8
+                if p > code.data.count {
+                    return .err(failure(.invalid_font, p))
+                }
+            }
+        } else if op == 14 {
+            if n > (if s.width_seen { 0 } else { 1 }) {
+                return .err(failure(.unsupported_font, p))
+            }
+            let start = path.start
+            segment(&path, start)?
+            return .ok(true)
+        } else if op == 4 || op == 21 || op == 22 {
+            let need = if op == 21 { 2 } else { 1 }
+            if !s.width_seen && n == need + 1 {
+                i = 1
+            }
+            if n - i != need {
+                return .err(failure(.invalid_font, p))
+            }
+            let start = path.start
+            segment(&path, start)?
+            if op != 4 {
+                s.x += s.stack[i]
+            }
+            if op != 22 {
+                s.y += s.stack[n - 1]
+            }
+            move_to(&path, [s.x, s.y])
+        } else if op == 5 || op == 6 || op == 7 {
+            if n == 0 || (op == 5 && n % 2 != 0) {
+                return .err(failure(.invalid_font, p))
+            }
+            while i < n {
+                var dx = 0.0
+                var dy = 0.0
+                if op == 5 {
+                    dx = s.stack[i]
+                    dy = s.stack[i + 1]
+                    i += 2
+                } else {
+                    if (i % 2 == 0) == (op == 6) {
+                        dx = s.stack[i]
+                    } else {
+                        dy = s.stack[i]
+                    }
+                    i += 1
+                }
+                type2_line(&s, &path, dx, dy)?
+            }
+        } else if op == 8 || op == 24 || op == 25 {
+            if op == 25 {
+                if n < 8 || n % 2 != 0 {
+                    return .err(failure(.invalid_font, p))
+                }
+                while n - i > 6 {
+                    let dx = s.stack[i]
+                    let dy = s.stack[i + 1]
+                    type2_line(&s, &path, dx, dy)?
+                    i += 2
+                }
+            }
+            let tail = if op == 24 { 2 } else { 0 }
+            if n - i - tail < 6 || (n - i - tail) % 6 != 0 {
+                return .err(failure(.invalid_font, p))
+            }
+            while n - i > tail {
+                let a = s.stack
+                type2_curve(&s, &path, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5])?
+                i += 6
+            }
+            if tail != 0 {
+                let dx = s.stack[i]
+                let dy = s.stack[i + 1]
+                type2_line(&s, &path, dx, dy)?
+            }
+        } else if op == 26 || op == 27 || op == 30 || op == 31 {
+            if n < 4 || n % 4 > 1 {
+                return .err(failure(.invalid_font, p))
+            }
+            var horizontal = op == 27 || op == 31
+            let alternate = op >= 30
+            var first = 0.0
+            if !alternate && n % 4 != 0 {
+                first = s.stack[0]
+                i = 1
+            }
+            while n - i >= 4 {
+                let a = s.stack
+                var last = 0.0
+                if alternate && n - i == 5 {
+                    last = a[i + 4]
+                }
+                if horizontal {
+                    type2_curve(
+                        &s,
+                        &path,
+                        a[i],
+                        first,
+                        a[i + 1],
+                        a[i + 2],
+                        if alternate { last } else { a[i + 3] },
+                        if alternate { a[i + 3] } else { 0.0 }
+                    )?
+                } else {
+                    type2_curve(
+                        &s,
+                        &path,
+                        first,
+                        a[i],
+                        a[i + 1],
+                        a[i + 2],
+                        if alternate { a[i + 3] } else { 0.0 },
+                        if alternate { last } else { a[i + 3] }
+                    )?
+                }
+                i += 4
+                first = 0.0
+                if alternate {
+                    horizontal = !horizontal
+                }
+            }
+        } else if op >= 0x0c22 && op <= 0x0c25 {
+            let a = s.stack
+            if op == 0x0c22 && n == 7 {
+                type2_curve(&s, &path, a[0], 0.0, a[1], a[2], a[3], 0.0)?
+                type2_curve(&s, &path, a[4], 0.0, a[5], -a[2], a[6], 0.0)?
+            } else if op == 0x0c23 && n == 13 {
+                type2_curve(&s, &path, a[0], a[1], a[2], a[3], a[4], a[5])?
+                type2_curve(&s, &path, a[6], a[7], a[8], a[9], a[10], a[11])?
+            } else if op == 0x0c24 && n == 9 {
+                type2_curve(&s, &path, a[0], a[1], a[2], a[3], a[4], 0.0)?
+                type2_curve(&s, &path, a[5], 0.0, a[6], a[7], a[8], -(a[1] + a[3] + a[7]))?
+            } else if op == 0x0c25 && n == 11 {
+                let dx = a[0] + a[2] + a[4] + a[6] + a[8]
+                let dy = a[1] + a[3] + a[5] + a[7] + a[9]
+                let horizontal = core.abs(dx) > core.abs(dy)
+                type2_curve(&s, &path, a[0], a[1], a[2], a[3], a[4], a[5])?
+                type2_curve(
+                    &s,
+                    &path,
+                    a[6],
+                    a[7],
+                    a[8],
+                    a[9],
+                    if horizontal { a[10] } else { -dx },
+                    if horizontal { -dy } else { a[10] }
+                )?
+            } else {
+                return .err(failure(.invalid_font, p))
+            }
+        } else {
+            return .err(failure(.unsupported_font, p))
+        }
+        s.count = 0
+        s.width_seen = true
+    }
+    if s.cff2 {
+        if depth != 0 { return .ok(false) }
+        let start = path.start
+        segment(&path, start)?
+        return .ok(true)
+    }
+    return .err(failure(.invalid_font, p))
+}
+func cff_outline(_ face: borrowing FontFace, _ id: Int, _ path: inout Outline) -> Result<(),
+    ShapeError> {
+    let wide = face.has_table(tag("CFF2"))
+    // An emoji font can hold images and no outlines at all.
+    if !wide && !face.has_table(tag("CFF ")) && face.has_table(tag("CBDT")) { return .ok(()) }
+    let r = face.table(if wide { tag("CFF2") } else { tag("CFF ") })?
+    if read_byte(r, 0)? != (if wide { 2 } else { 1 }) { return .err(failure(.invalid_font, 0)) }
+    let header = read_byte(r, 2)?
+    var dict = CffDict()
+    var global_offset = 0
+    if wide {
+        let size = r.u16(3)?
+        dict = cff_dictionary(r.slice(header, size)?)?
+        global_offset = header + size
+    } else {
+        let names = cff_index(r, header)?
+        let top = cff_index(r, names.end)?
+        let strings = cff_index(r, top.end)?
+        global_offset = strings.end
+        dict = cff_dictionary(cff_item(r, top, 0)?)?
+    }
+    let store = if dict.store == 0 { 0 } else { dict.store + 2 }
+    let globals = cff_index(r, global_offset, wide: wide)?
+    let chars = cff_index(r, dict.charstrings, wide: wide)?
+    let code = cff_item(r, chars, id)?
+    if dict.fdarray != 0 {
+        let fds = cff_index(r, dict.fdarray, wide: wide)?
+        let fd = if wide && dict.fdselect == 0 { 0 } else { font_dict_index(r, dict.fdselect, id)? }
+        dict = cff_dictionary(cff_item(r, fds, fd)?)?
+    }
+    let priv = cff_dictionary(r.slice(dict.private_offset, dict.private_size)?)?
+    var locals = CffIndex(count: 0, size: 0, offsets: 0, data: 0, end: 0)
+    if priv.subrs != 0 {
+        locals = cff_index(r, dict.private_offset + priv.subrs, wide: wide)?
+    }
+    var state = Type2(cff2: wide, store: store, vsindex: priv.vsindex, coords: face.coords_, width_seen: wide, locals: locals, globals: globals)
+    if !charstring(r, code, &state, &path, 0)? {
+        return .err(failure(.invalid_font, 0))
+    }
+    return .ok(())
+}

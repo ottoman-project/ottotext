@@ -1,0 +1,77 @@
+import build
+import suites
+import text
+
+func plan(_ b: inout build.Builder) {
+    let tools = suites.compiler_tools(&b)
+    let triple = b.target_triple()
+    let mac = suites.contains(triple.view(), "-apple-")
+    let linux = suites.contains(triple.view(), "linux")
+    let fonts = "system_fonts=native/system_fonts/src"
+    var otto = build.program("otto", "tools/otto/src/main.yugo").module_root(fonts)
+        .description("Lay out and draw text, render subtitles, list font features")
+    var checked = build.program("otto-checked", "tools/otto/src/main.yugo").module_root(fonts).optimization(2)
+        .flag("--profile=debug").description("otto for the tests: it stops when arithmetic overflows").manual()
+    var finder = build.program("otto-font", "tools/font/main.yugo").module_root(fonts).description("Find installed fonts")
+    var inspector = build.program("ottoinspect", "tools/inspector/src/main.yugo").module_root(fonts)
+        .description("Window to try out text, fonts and effects").manual()
+    var editor = build.program("ottofont", "tools/ottofont/src/main.yugo")
+        .sources(["tools/ottofont/src/session.yugo", "tools/ottofont/src/window.yugo"]).module_root("ottofont=ottofont/src")
+        .module_root("font_window=native/font_window/src").description("Glyph editor").manual()
+    var events = suites.WindowTests(inspector: .none, editor: .none)
+    if mac {
+        let finds = b.add(build.native_library("system_fonts").source("native/system_fonts.m").flags(["-fobjc-arc", "-Wall", "-Wextra"])
+            .interface_frameworks(["CoreText", "Foundation"]))
+        otto = otto.link(finds)
+        checked = checked.link(finds)
+        finder = finder.link(finds)
+        let shaders = b.add(build.command("shaders", "sh").input_arg("scripts/compile_shaders.sh").input_arg(tools.compiler)
+            .input_arg("shaders/atlas.yugo").arg("{out}").outputs(["atlas_source.h", "atlas_abi.h", "atlas.metal", "atlas.json"]).manual())
+        let window = b.add(build.native_library("inspector_window").sources(["native/macos.m", "native/metal.m"]).include(shaders.directory())
+            .depends_on(shaders).flags(["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"])
+            .interface_frameworks(["AppKit", "Metal", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers"]).manual())
+        inspector = inspector.link(window).link(finds)
+        let canvas = b.add(build.native_library("ottofont_window").source("native/ottofont.m")
+            .flags(["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"])
+            .interface_frameworks(["AppKit", "CoreGraphics", "ImageIO", "UniformTypeIdentifiers"]).manual())
+        editor = editor.link(canvas)
+        events = suites.WindowTests(
+            inspector: .some(b.add(build.native_program("inspector-events").source("tests/inspector_events.m").include("native")
+                .flag("-fobjc-arc").link(window).manual())),
+            editor: .some(b.add(build.native_program("ottofont-events").source("tests/ottofont_events.m").include("native")
+                .flag("-fobjc-arc").link(canvas).manual())))
+    } else if linux {
+        let warnings = ["-Wall", "-Wextra"]
+        let fontconfig = b.add(build.pkg_config("fontconfig", package: "fontconfig").minimum("2.14"))
+        let finds = b.add(build.native_library("system_fonts").source("native/linux/system_fonts.c").standard("gnu11").optimization(2)
+            .flags(warnings).link(fontconfig))
+        otto = otto.link(finds)
+        checked = checked.link(finds)
+        finder = finder.link(finds)
+        let gtk = b.add(build.pkg_config("gtk", package: "gtk4").minimum("4.14").manual())
+        let window = b.add(build.native_library("inspector_window").source("native/linux/inspector.c").standard("gnu11").optimization(2)
+            .flags(warnings).link(gtk).interface_libraries(["m"]).manual())
+        // The window lists the installed fonts, so it comes before the library that finds them.
+        inspector = inspector.link(window).link(finds)
+        let canvas = b.add(build.native_library("ottofont_window").source("native/linux/ottofont.c").standard("gnu11").optimization(2)
+            .flags(warnings).link(gtk).interface_libraries(["m"]).manual())
+        editor = editor.link(canvas)
+        if let x11 = suites.library(b, "libX11.so.6") {
+            if let xtst = suites.library(b, "libXtst.so.6") {
+                events = suites.WindowTests(
+                    inspector: .some(b.add(build.native_program("inspector-events").source("tests/inspector_events_linux.c").standard("gnu11")
+                        .flags(warnings).link(finds).link(gtk).link_file(x11).link_file(xtst).system_libraries(["m"]).manual())),
+                    editor: .some(b.add(build.native_program("ottofont-events").source("tests/ottofont_events_linux.c").standard("gnu11")
+                        .flags(warnings).link(gtk).link_file(x11).link_file(xtst).system_libraries(["m"]).manual())))
+            }
+        }
+    }
+    // The bindings are made with Clang 22: the one Yugo was built with, unless `--clang` names another.
+    let platform = b.add(tools.bindings("platform", "native/platform.h").allow(["OT*", "ot_*"]).manual())
+    _ = b.add(otto.publish())
+    let programs = suites.Programs(
+        otto: b.add(checked), finder: b.add(finder.publish()), inspector: b.add(inspector.bindings(platform).publish()),
+        editor: b.add(editor.publish()))
+    _ = b.add(build.program("ottoshape", "tools/shape/src/main.yugo").description("Shape text and print its glyphs").publish())
+    suites.plan(&b, programs, events, mac, tools)
+}

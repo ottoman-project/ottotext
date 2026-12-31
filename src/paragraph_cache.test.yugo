@@ -1,0 +1,55 @@
+import core
+import test
+import text
+
+func thai_weight(_ face: borrowing FontFace, _ weight: f64) -> FontFace {
+    let values = [AxisValue(tag: tag("wght"), value: weight)]
+    return test.expect_ok(face.instance(core.read_span(values)))
+}
+@test
+func cached_layouts_match_plain_ones() {
+    let data = core.static_bytes(#embed_bytes("../tests/fonts/thai/NotoSansThai[wdth,wght].ttf"))
+    var bytes = core.buffer<u8>(capacity: data.count)
+    for b in data { bytes.append(b) }
+    let thai = test.expect_ok(load_face(consume bytes))
+    let light = thai_weight(thai, 100.0)
+    let bold = thai_weight(thai, 900.0)
+    let arabic = naskh_test_face()
+    let lists = [[light, arabic], [bold, arabic], [arabic, light], [arabic, arabic]]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let off = [FeatureSetting(tag: tag("kern"), value: 0)]
+    let part = [FeatureSetting(tag: tag("kern"), value: 0, range: .some(text.ByteRange(start: 0, end: 6)))]
+    let settings: [core.Array<FeatureSetting>?; 3] = [.none, .some(test.expect_ok(freeze_copy(core.read_span(off)))), .some(test.expect_ok(freeze_copy(core.read_span(part))))]
+    let words = [text.literal("AVATAR"), text.literal("ที่นี่ To"), text.literal("بسم AV\nسلام"), text.literal("123456")]
+    for i in 0..<4 {
+        let word = words[i]
+        let mode: WritingMode = if i == 3 { .vertical_rl } else { .horizontal_tb }
+        let limit = if i == 1 { 2 } else { 16 }
+        var cache = test.expect_ok(paragraph_cache(max_plans: limit))
+        for features in settings { for list in lists {
+            let kept = test.expect_ok(cache.layout_paragraph(word, fonts: core.read_span(list), styles: styles.span(), inline_extent: 90.0,
+                writing_mode: mode, size: 20.0, features: features, justification: .arabic))
+            let plain = test.expect_ok(layout_paragraph(word, fonts: core.read_span(list), styles: styles.span(), inline_extent: 90.0,
+                writing_mode: mode, size: 20.0, features: features, justification: .arabic))
+            expect_layout(kept, plain)
+            assert(cache.plan_count() <= limit)
+        } }
+    }
+}
+@test
+func a_cache_reuses_plans_and_drops_the_oldest() {
+    let first = [naskh_test_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    var cache = test.expect_ok(paragraph_cache(max_plans: 2))
+    let words = [text.literal("سلام"), text.literal("بسم"), text.literal("12"), text.literal("سلام"), text.literal("AB"), text.literal("سلام")]
+    let counts = [1, 1, 2, 2, 2, 2]
+    for i in 0..<6 {
+        let _ = test.expect_ok(cache.layout_paragraph(words[i], fonts: core.read_span(first), styles: styles.span(), inline_extent: 500.0, size: 20.0))
+        assert(cache.plan_count() <= counts[i] && cache.plan_count() >= 1)
+    }
+    assert(core.is_none(core.ok(cache.layout_paragraph(words[0], fonts: core.read_span(first), styles: styles.span(), inline_extent: -1.0, size: 20.0))))
+    assert(cache.plan_count() >= 1)
+    cache.clear()
+    test.expect_equal(cache.plan_count(), 0)
+    assert(core.is_none(core.ok(paragraph_cache(max_plans: -1))))
+}

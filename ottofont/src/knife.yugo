@@ -1,0 +1,125 @@
+import core
+
+// Cut contours along a straight line. Where the line crosses, both sides are closed along it. This also
+// joins the inner and the outer contour of a ring, so that each half becomes one shape.
+struct Cut {
+    let contour: Int
+    let place: Spot
+    let along: f64
+}
+func line_crossings(_ nodes: ReadSpan<Node>, _ a: Spot, _ b: Spot, _ contour: Int, _ out: inout core.Buffer<Cut>) {
+    let d = b.minus(a)
+    let length = d.x * d.x + d.y * d.y
+    if length == 0.0 { return }
+    for s in segments(nodes).span() {
+        for p in pieces(nodes, s).span() {
+            let steps = switch p { case .line(_, _): 1; default: curve_samples }
+            for i in 0..<steps {
+                var low = f64(i) / f64(steps)
+                var high = f64(i + 1) / f64(steps)
+                // Which side of the line. A point on it counts as one side, so that no crossing counts twice.
+                let from = side(a, d, p.at(low))
+                if (from >= 0.0) == (side(a, d, p.at(high)) >= 0.0) { continue }
+                for _ in 0..<50 {
+                    let t = (low + high) * 0.5
+                    if (side(a, d, p.at(t)) >= 0.0) == (from >= 0.0) { low = t } else { high = t }
+                }
+                let q = p.at((low + high) * 0.5)
+                let along = ((q.x - a.x) * d.x + (q.y - a.y) * d.y) / length
+                if along >= 0.0 && along <= 1.0 { out.append(Cut(contour: contour, place: q, along: along)) }
+            }
+        }
+    }
+}
+func side(_ a: Spot, _ d: Spot, _ p: Spot) -> f64 { return d.x * (p.y - a.y) - d.y * (p.x - a.x) }
+func sorted_cuts(_ cuts: inout core.Buffer<Cut>) {
+    var earlier = { [] (a: borrowing Cut, b: borrowing Cut) -> Bool in return a.along < b.along }
+    core.sort(cuts.mutable_span(), &earlier)
+}
+func cut_contours(_ contours: ReadSpan<Contour>, _ a: Spot, _ b: Spot) -> core.Array<Contour>? {
+    var cuts = core.buffer<Cut>(capacity: 8)
+    for i in 0..<contours.count {
+        let before = cuts.count()
+        if !contours[i].open() { line_crossings(contours[i].nodes.span(), a, b, i, &cuts) }
+        // A line that ends inside a contour does not cut through it.
+        if (cuts.count() - before) % 2 != 0 { cuts.truncate(count: before) }
+    }
+    if cuts.count() < 2 { return .none }
+    sorted_cuts(&cuts)
+    var nodes = core.buffer<Node>(capacity: 64)
+    var next = core.buffer<Int>(capacity: 64)
+    var at = core.buffer_repeating<Int>(-1, count: cuts.count())
+    var touched = core.buffer_repeating<Bool>(false, count: contours.count)
+    for c in cuts.span() { touched[c.contour] = true }
+    for i in 0..<contours.count {
+        if !touched[i] { continue }
+        var list = contours[i].nodes
+        var places = core.buffer<(Int, Spot)>(capacity: 4)
+        for k in 0..<cuts.count() {
+            if cuts[k].contour != i { continue }
+            guard let hit = nearest(list.span(), cuts[k].place) else { continue }
+            var known = -1
+            for n in 0..<list.count() { if list[n].kind != .control && spot(list[n]).minus(cuts[k].place).length() < 0.01 { known = n } }
+            if known < 0 {
+                let made = insert_point(list.span(), hit)
+                list = made.0
+                known = made.1
+            }
+            places.append((k, spot(list[known])))
+        }
+        let first = nodes.count()
+        for n in 0..<list.count() {
+            for p in places.span() { if list[n].kind != .control && list[n].x == p.1.x && list[n].y == p.1.y { at[p.0] = first + n } }
+            nodes.append(list[n])
+            next.append(if n + 1 < list.count() { first + n + 1 } else { first })
+        }
+    }
+    var used = core.buffer_repeating<Bool>(false, count: nodes.count())
+    var i = 0
+    var done = false
+    while i + 1 < cuts.count() {
+        let p = at[i]
+        let q = at[i + 1]
+        i += 2
+        if p < 0 || q < 0 || p == q || used[p] || used[q] { continue }
+        used[p] = true
+        used[q] = true
+        done = true
+        var ends = [nodes[p], nodes[q]]
+        for k in 0..<2 {
+            ends[k].kind = .line
+            ends[k].smooth = false
+            ends[k].name = .none
+            ends[k].identifier = .none
+        }
+        nodes[p].smooth = false
+        nodes[q].smooth = false
+        // What arrives at one point goes straight to the other and on from there.
+        let after_p = next[p]
+        let after_q = next[q]
+        nodes.append(ends[1])
+        next.append(after_q)
+        used.append(true)
+        next[p] = nodes.count() - 1
+        nodes.append(ends[0])
+        next.append(after_p)
+        used.append(true)
+        next[q] = nodes.count() - 1
+    }
+    if !done { return .none }
+    var out = core.buffer<Contour>(capacity: contours.count + 2)
+    for k in 0..<contours.count { if !touched[k] { out.append(contours[k]) } }
+    var seen = core.buffer_repeating<Bool>(false, count: nodes.count())
+    for start in 0..<nodes.count() {
+        if seen[start] { continue }
+        var list = core.buffer<Node>(capacity: 16)
+        var p = start
+        while !seen[p] {
+            seen[p] = true
+            list.append(moved(nodes[p], snapped(spot(nodes[p]))))
+            p = next[p]
+        }
+        out.append(Contour(nodes: core.freeze(consume list)))
+    }
+    return .some(core.freeze(consume out))
+}

@@ -1,0 +1,76 @@
+// Generated ordered UAX 14 rules for significant characters after LB9/LB10.
+func line_opportunity(_ rows: ReadSpan<LineChar>,_ r: Int) -> Bool {
+    let l = r-1
+    if (lb_info(rows,r).kind == lb_wj) { return false } // LB11.01
+    if (lb_info(rows,l).kind == lb_wj) { return false } // LB11.02
+    if (lb_info(rows,l).kind == lb_gl) { return false } // LB12.0
+    if ((l >= 0 && l < rows.count && !(lb_info(rows,l).kind == lb_sp || lb_info(rows,l).kind == lb_ba || lb_info(rows,l).kind == lb_hy || lb_info(rows,l).kind == lb_hh))) && (lb_info(rows,r).kind == lb_gl) { return false } // LB12.1
+    if (lb_info(rows,r).kind == lb_ex) { return false } // LB13.01
+    if (lb_info(rows,r).kind == lb_cl) { return false } // LB13.02
+    if (lb_info(rows,r).kind == lb_cp) { return false } // LB13.03
+    if (lb_info(rows,r).kind == lb_sy) { return false } // LB13.04
+    if (lb_info(rows,lb_info(rows,l).before_spaces).kind == lb_op) { return false } // LB14.0
+    if ((lb_info(rows,lb_info(rows,l).before_spaces).kind == lb_qu && (lb_info(rows,lb_info(rows,l).before_spaces).flags & flag_pi) != 0)) && (lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_bk || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_cr || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_lf || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_nl || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_op || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_qu || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_gl || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_sp || lb_info(rows,lb_info(rows,l).before_spaces - 1).kind == lb_zw || lb_info(rows,l).before_spaces - 1 < 0) { return false } // LB15.11
+    if ((lb_info(rows,r).kind == lb_qu && (lb_info(rows,r).flags & flag_pf) != 0)) && (lb_info(rows,r + 1).kind == lb_sp || lb_info(rows,r + 1).kind == lb_gl || lb_info(rows,r + 1).kind == lb_wj || lb_info(rows,r + 1).kind == lb_cl || lb_info(rows,r + 1).kind == lb_qu || lb_info(rows,r + 1).kind == lb_cp || lb_info(rows,r + 1).kind == lb_ex || lb_info(rows,r + 1).kind == lb_is || lb_info(rows,r + 1).kind == lb_sy || lb_info(rows,r + 1).kind == lb_bk || lb_info(rows,r + 1).kind == lb_cr || lb_info(rows,r + 1).kind == lb_lf || lb_info(rows,r + 1).kind == lb_nl || lb_info(rows,r + 1).kind == lb_zw || r + 1 >= rows.count) { return false } // LB15.21
+    if (lb_info(rows,l).kind == lb_sp) && (lb_info(rows,r).kind == lb_is) && (lb_info(rows,r + 1).kind == lb_nu) { return true } // LB15.3
+    if (lb_info(rows,r).kind == lb_is) { return false } // LB15.4
+    if (lb_info(rows,lb_info(rows,l).before_spaces).kind == lb_cl || lb_info(rows,lb_info(rows,l).before_spaces).kind == lb_cp) && (lb_info(rows,r).kind == lb_ns) { return false } // LB16.0
+    if (lb_info(rows,lb_info(rows,l).before_spaces).kind == lb_b2) && (lb_info(rows,r).kind == lb_b2) { return false } // LB17.0
+    if (lb_info(rows,l).kind == lb_sp) { return true } // LB18.0
+    if ((lb_info(rows,r).kind == lb_qu && (lb_info(rows,r).flags & flag_pi) == 0)) { return false } // LB19.01
+    if ((lb_info(rows,l).kind == lb_qu && (lb_info(rows,l).flags & flag_pf) == 0)) { return false } // LB19.02
+    if ((l >= 0 && l < rows.count && !((lb_info(rows,l).flags & flag_east) != 0))) && (lb_info(rows,r).kind == lb_qu) { return false } // LB19.1
+    if (lb_info(rows,r).kind == lb_qu) && ((r + 1 >= 0 && r + 1 < rows.count && !((lb_info(rows,r + 1).flags & flag_east) != 0)) || r + 1 >= rows.count) { return false } // LB19.11
+    if (lb_info(rows,l).kind == lb_qu) && ((r >= 0 && r < rows.count && !((lb_info(rows,r).flags & flag_east) != 0))) { return false } // LB19.12
+    if (lb_info(rows,l).kind == lb_qu) && ((l - 1 >= 0 && l - 1 < rows.count && !((lb_info(rows,l - 1).flags & flag_east) != 0)) || l - 1 < 0) { return false } // LB19.13
+    if (lb_info(rows,r).kind == lb_cb) { return true } // LB20.01
+    if (lb_info(rows,l).kind == lb_cb) { return true } // LB20.02
+    if (lb_info(rows,l).kind == lb_hy || lb_info(rows,l).kind == lb_hh) && (lb_info(rows,l - 1).kind == lb_bk || lb_info(rows,l - 1).kind == lb_cr || lb_info(rows,l - 1).kind == lb_lf || lb_info(rows,l - 1).kind == lb_nl || lb_info(rows,l - 1).kind == lb_sp || lb_info(rows,l - 1).kind == lb_zw || lb_info(rows,l - 1).kind == lb_cb || lb_info(rows,l - 1).kind == lb_gl || l - 1 < 0) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl) { return false } // LB20.1
+    if (lb_info(rows,r).kind == lb_ba) { return false } // LB21.01
+    if (lb_info(rows,r).kind == lb_hh) { return false } // LB21.02
+    if (lb_info(rows,r).kind == lb_hy) { return false } // LB21.03
+    if (lb_info(rows,r).kind == lb_ns) { return false } // LB21.04
+    if (lb_info(rows,l).kind == lb_bb) { return false } // LB21.05
+    if (lb_info(rows,l).kind == lb_hy || lb_info(rows,l).kind == lb_hh) && (lb_info(rows,l - 1).kind == lb_hl) && ((r >= 0 && r < rows.count && !(lb_info(rows,r).kind == lb_hl))) { return false } // LB21.1
+    if (lb_info(rows,l).kind == lb_sy) && (lb_info(rows,r).kind == lb_hl) { return false } // LB21.2
+    if (lb_info(rows,r).kind == lb_in) { return false } // LB22.0
+    if (lb_info(rows,l).kind == lb_al || lb_info(rows,l).kind == lb_hl) && (lb_info(rows,r).kind == lb_nu) { return false } // LB23.02
+    if (lb_info(rows,l).kind == lb_nu) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl) { return false } // LB23.03
+    if (lb_info(rows,l).kind == lb_pr) && (lb_info(rows,r).kind == lb_id || lb_info(rows,r).kind == lb_eb || lb_info(rows,r).kind == lb_em) { return false } // LB23.12
+    if (lb_info(rows,l).kind == lb_id || lb_info(rows,l).kind == lb_eb || lb_info(rows,l).kind == lb_em) && (lb_info(rows,r).kind == lb_po) { return false } // LB23.13
+    if (lb_info(rows,l).kind == lb_pr || lb_info(rows,l).kind == lb_po) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl) { return false } // LB24.02
+    if (lb_info(rows,l).kind == lb_al || lb_info(rows,l).kind == lb_hl) && (lb_info(rows,r).kind == lb_pr || lb_info(rows,r).kind == lb_po) { return false } // LB24.03
+    if (lb_info(rows,l).kind == lb_cl) && (lb_info(rows,lb_info(rows,l - 1).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_po) { return false } // LB25.01
+    if (lb_info(rows,l).kind == lb_cp) && (lb_info(rows,lb_info(rows,l - 1).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_po) { return false } // LB25.02
+    if (lb_info(rows,l).kind == lb_cl) && (lb_info(rows,lb_info(rows,l - 1).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_pr) { return false } // LB25.03
+    if (lb_info(rows,l).kind == lb_cp) && (lb_info(rows,lb_info(rows,l - 1).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_pr) { return false } // LB25.04
+    if (lb_info(rows,lb_info(rows,l).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_po) { return false } // LB25.05
+    if (lb_info(rows,lb_info(rows,l).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_pr) { return false } // LB25.06
+    if (lb_info(rows,l).kind == lb_po) && (lb_info(rows,r).kind == lb_op) && (lb_info(rows,r + 1).kind == lb_nu) { return false } // LB25.07
+    if (lb_info(rows,l).kind == lb_po) && (lb_info(rows,r).kind == lb_op) && (lb_info(rows,r + 1).kind == lb_is) && (lb_info(rows,r + 1 + 1).kind == lb_nu) { return false } // LB25.08
+    if (lb_info(rows,l).kind == lb_po) && (lb_info(rows,r).kind == lb_nu) { return false } // LB25.09
+    if (lb_info(rows,l).kind == lb_pr) && (lb_info(rows,r).kind == lb_op) && (lb_info(rows,r + 1).kind == lb_nu) { return false } // LB25.1
+    if (lb_info(rows,l).kind == lb_pr) && (lb_info(rows,r).kind == lb_op) && (lb_info(rows,r + 1).kind == lb_is) && (lb_info(rows,r + 1 + 1).kind == lb_nu) { return false } // LB25.11
+    if (lb_info(rows,l).kind == lb_pr) && (lb_info(rows,r).kind == lb_nu) { return false } // LB25.12
+    if (lb_info(rows,l).kind == lb_hy) && (lb_info(rows,r).kind == lb_nu) { return false } // LB25.13
+    if (lb_info(rows,l).kind == lb_is) && (lb_info(rows,r).kind == lb_nu) { return false } // LB25.14
+    if (lb_info(rows,lb_info(rows,l).before_numeric).kind == lb_nu) && (lb_info(rows,r).kind == lb_nu) { return false } // LB25.15
+    if (lb_info(rows,l).kind == lb_jl) && (lb_info(rows,r).kind == lb_jl || lb_info(rows,r).kind == lb_jv || lb_info(rows,r).kind == lb_h2 || lb_info(rows,r).kind == lb_h3) { return false } // LB26.01
+    if (lb_info(rows,l).kind == lb_jv || lb_info(rows,l).kind == lb_h2) && (lb_info(rows,r).kind == lb_jv || lb_info(rows,r).kind == lb_jt) { return false } // LB26.02
+    if (lb_info(rows,l).kind == lb_jt || lb_info(rows,l).kind == lb_h3) && (lb_info(rows,r).kind == lb_jt) { return false } // LB26.03
+    if (lb_info(rows,l).kind == lb_jl || lb_info(rows,l).kind == lb_jv || lb_info(rows,l).kind == lb_jt || lb_info(rows,l).kind == lb_h2 || lb_info(rows,l).kind == lb_h3) && (lb_info(rows,r).kind == lb_po) { return false } // LB27.01
+    if (lb_info(rows,l).kind == lb_pr) && (lb_info(rows,r).kind == lb_jl || lb_info(rows,r).kind == lb_jv || lb_info(rows,r).kind == lb_jt || lb_info(rows,r).kind == lb_h2 || lb_info(rows,r).kind == lb_h3) { return false } // LB27.02
+    if (lb_info(rows,l).kind == lb_al || lb_info(rows,l).kind == lb_hl) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl) { return false } // LB28.0
+    if (lb_info(rows,l).kind == lb_ap) && (lb_info(rows,r).kind == lb_ak || lb_info(rows,r).code == 0x25cc || lb_info(rows,r).kind == lb_as) { return false } // LB28.11
+    if (lb_info(rows,l).kind == lb_ak || lb_info(rows,l).code == 0x25cc || lb_info(rows,l).kind == lb_as) && (lb_info(rows,r).kind == lb_vf || lb_info(rows,r).kind == lb_vi) { return false } // LB28.12
+    if (lb_info(rows,l).kind == lb_vi) && (lb_info(rows,l - 1).kind == lb_ak || lb_info(rows,l - 1).code == 0x25cc || lb_info(rows,l - 1).kind == lb_as) && (lb_info(rows,r).kind == lb_ak || lb_info(rows,r).code == 0x25cc) { return false } // LB28.13
+    if (lb_info(rows,l).kind == lb_ak || lb_info(rows,l).code == 0x25cc || lb_info(rows,l).kind == lb_as) && (lb_info(rows,r).kind == lb_ak || lb_info(rows,r).code == 0x25cc || lb_info(rows,r).kind == lb_as) && (lb_info(rows,r + 1).kind == lb_vf) { return false } // LB28.14
+    if (lb_info(rows,l).kind == lb_is) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl) { return false } // LB29.0
+    if (lb_info(rows,l).kind == lb_al || lb_info(rows,l).kind == lb_hl || lb_info(rows,l).kind == lb_nu) && ((lb_info(rows,r).kind == lb_op && (lb_info(rows,r).flags & flag_east) == 0)) { return false } // LB30.01
+    if ((lb_info(rows,l).kind == lb_cp && (lb_info(rows,l).flags & flag_east) == 0)) && (lb_info(rows,r).kind == lb_al || lb_info(rows,r).kind == lb_hl || lb_info(rows,r).kind == lb_nu) { return false } // LB30.02
+    if rows[l].kind == lb_ri && rows[r].kind == lb_ri { return rows[l].regional % 2 == 0 } // LB30a
+    if (lb_info(rows,l).kind == lb_ri) && (lb_info(rows,r).kind == lb_ri) { return true } // LB30.13
+    if (lb_info(rows,l).kind == lb_eb) && (lb_info(rows,r).kind == lb_em) { return false } // LB30.21
+    if ((lb_info(rows,l).flags & flag_pict_unassigned) != 0) && (lb_info(rows,r).kind == lb_em) { return false } // LB30.22
+    return true
+}

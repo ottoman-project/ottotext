@@ -1,0 +1,234 @@
+import core
+import ottotext
+import text
+
+// A mark's _top attaches to top on a base or to numbered anchors such as top_1 on a ligature.
+// A mark with its own top can also carry other marks.
+struct AnchorName {
+    let stem: text.String
+    let mark: Bool
+    let part: Int
+}
+struct NamedAnchor {
+    let glyph: Int
+    let kind: Int
+    let mark: Bool
+    let part: Int
+    let parts: Int
+    let x: Int
+    let y: Int
+}
+struct AnchorSet {
+    var kinds: core.Buffer<text.String>
+    var list: core.Buffer<NamedAnchor>
+}
+
+func anchor_name(_ name: text.String) -> AnchorName? {
+    let b = text.bytes(name.view())
+    let mark = b.count > 0 && b[0] == b'_'
+    let start = if mark { 1 } else { 0 }
+    var digits = b.count
+    while digits > start && b[digits - 1] >= b'0' && b[digits - 1] <= b'9' { digits -= 1 }
+    if start == b.count { return .none }
+    // A bare _2 reserves the second ligature component without giving it an attachment point.
+    let bare = mark && digits == start
+    var end = b.count
+    var part = 0
+    if (bare || (!mark && digits > 1 && b[digits - 1] == b'_')) && digits < b.count && b.count - digits <= 2 {
+        for i in digits..<b.count { part = part * 10 + Int(b[i] - b'0') }
+        if part > 0 { end = digits - 1 }
+    }
+    if bare { return if part > 0 { .some(AnchorName(stem: named(""), mark: false, part: part)) } else { .none } }
+    guard case .ok(let stem) = text.slice(name.view(), range: text.ByteRange(start: start, end: end)) else { return .none }
+    return .some(AnchorName(stem: own(stem), mark: mark, part: part))
+}
+
+func anchor_set(_ d: borrowing Document, _ order: ReadSpan<Int>) -> AnchorSet {
+    // Only names shared by marks (bit 0) and bases (bit 1) generate attachments.
+    var sides = core.hash_map<text.String, Int>(capacity: 16)
+    var names = core.buffer<text.String>(capacity: 8)
+    for id in order {
+        guard let g = d.glyph(id) else { continue }
+        for a in g.anchors.span() {
+            guard let name = a.name, core.is_none(cursive_name(name)), let n = anchor_name(name) else { continue }
+            let before = if let s = sides.get(n.stem) { s.pointee } else { 0 }
+            if before == 0 { names.append(n.stem) }
+            _ = sides.insert(n.stem, before | (if n.mark { 1 } else { 2 }))
+        }
+    }
+    var used = core.buffer<text.String>(capacity: names.count())
+    for n in names.span() { if let s = sides.get(n), s.pointee == 3 { used.append(n) } }
+    var by_name = { [] (a: borrowing text.String, b: borrowing text.String) -> Bool in return comes_before(a, b) }
+    core.sort(used.mutable_span(), &by_name)
+    var numbers = core.hash_map<text.String, Int>(capacity: used.count() + 4)
+    for i in 0..<used.count() { _ = numbers.insert(used[i], i) }
+    var list = core.buffer<NamedAnchor>(capacity: 64)
+    for i in 0..<order.count {
+        guard let g = d.glyph(order[i]) else { continue }
+        let first = list.count()
+        var parts = 0
+        for a in g.anchors.span() { if let name = a.name, let n = anchor_name(name) { parts = core.max(parts, n.part) } }
+        for a in g.anchors.span() {
+            guard let name = a.name, core.is_none(cursive_name(name)), let n = anchor_name(name), let kind = numbers.get(n.stem) else { continue }
+            let made = NamedAnchor(glyph: i, kind: kind.pointee, mark: n.mark, part: n.part, parts: parts, x: layout_metric(a.x), y: layout_metric(a.y))
+            // The first of several anchors with one name counts.
+            var known = false
+            for j in first..<list.count() { if list[j].kind == made.kind && list[j].mark == made.mark && list[j].part == made.part { known = true } }
+            if !known { list.append(made) }
+        }
+    }
+    return AnchorSet(kinds: consume used, list: consume list)
+}
+func comes_before(_ a: borrowing text.String, _ b: borrowing text.String) -> Bool {
+    let x = text.bytes(a.view())
+    let y = text.bytes(b.view())
+    for i in 0..<core.min(x.count, y.count) { if x[i] != y[i] { return x[i] < y[i] } }
+    return x.count < y.count
+}
+
+func infer_classes(_ d: borrowing Document, _ order: ReadSpan<Int>, _ anchors: borrowing AnchorSet, _ kinds: inout core.Buffer<Int>) {
+    var marks = core.hash_map<Int, Int>(capacity: 64)
+    for a in anchors.list.span() {
+        if a.mark { _ = marks.insert(a.glyph, 1) }
+        if a.part > 0 && kinds[a.glyph] == 0 { kinds[a.glyph] = 2 }
+    }
+    for i in 1..<core.max(1, order.count) {
+        guard let g = d.glyph(order[i]) else { continue }
+        // A variant of a mark, such as shadda.small, is a mark too.
+        var codes = g.codes
+        if codes.count() == 0, let id = d.find(name_stem(g.name)), let base = d.glyph(id) { codes = base.codes }
+        var mark = core.is_some(marks.get(i))
+        // Shapers zero the advance of marks, so spacing glyphs must keep a different class.
+        for code in codes.span() { if ottotext.is_combining_mark(code) && (metric(g.width) == 0 || !ottotext.is_spacing_mark(code)) { mark = true } }
+        if mark && kinds[i] != 1 { kinds[i] = mark_class } else if kinds[i] == 0 { kinds[i] = 1 }
+    }
+}
+
+struct AttachmentLookups {
+    let to_letters: core.Array<Int>
+    let to_marks: core.Array<Int>
+}
+// One lookup for each name and each kind of glyph that carries marks. Marks with several names go by the last.
+func attachment_lookups(_ anchors: borrowing AnchorSet, _ kinds: ReadSpan<Int>, _ lookups: inout core.Buffer<LookupTable>,
+    _ sets: inout core.Buffer<core.Array<Int>>) -> Result<AttachmentLookups, Problem> {
+    var letters = core.buffer<Int>(capacity: 8)
+    var stacks = core.buffer<Int>(capacity: 4)
+    var groups = core.buffer<core.Buffer<NamedAnchor>>(capacity: anchors.kinds.count())
+    for _ in 0..<anchors.kinds.count() { groups.append(core.buffer<NamedAnchor>(capacity: 16)) }
+    for a in anchors.list.span() { groups[a.kind].append(a) }
+    for table in [4, 5, 6] {
+        for k in 0..<groups.count() {
+            var marks = core.buffer<NamedAnchor>(capacity: 16)
+            var carriers = core.buffer<NamedAnchor>(capacity: 16)
+            var seen = core.buffer<Int>(capacity: 16)
+            for a in groups[k].span() {
+                let is_mark = kinds[a.glyph] == mark_class
+                if a.mark { if is_mark { marks.append(a); seen.append(a.glyph) }; continue }
+                if is_mark != (table == 6) || (a.part > 0) != (table == 5) { continue }
+                carriers.append(a)
+                if is_mark { seen.append(a.glyph) }
+            }
+            if marks.count() == 0 || carriers.count() == 0 { continue }
+            let parts = mark_tables(marks.span(), carriers.span(), table == 5)?
+            if table == 6 {
+                // Marks elsewhere, such as below the letter, do not stand between two of these.
+                let wanted = glyph_set(seen.span())
+                var set = 0
+                while set < sets.count() && sets[set] != wanted { set += 1 }
+                if set == sets.count() { sets.append(wanted) }
+                stacks.append(lookups.count())
+                lookups.append(LookupTable(kind: 6, marks: set, subtables: parts))
+            } else {
+                letters.append(lookups.count())
+                lookups.append(LookupTable(kind: table, subtables: parts))
+            }
+        }
+    }
+    return .ok(AttachmentLookups(to_letters: core.freeze(consume letters), to_marks: core.freeze(consume stacks)))
+}
+func put_place(_ w: inout ottotext.TableWriter, _ x: Int, _ y: Int, _ varied: Bool) {
+    w.half(if varied { 3 } else { 1 })
+    w.half(usual_value(x))
+    w.half(usual_value(y))
+    if !varied { return }
+    w.half(if varies(x) { 10 } else { 0 })
+    w.half(if varies(y) { 16 } else { 0 })
+    put_variation(&w, x)
+    put_variation(&w, y)
+}
+func place_size(_ varied: Bool) -> Int { return if varied { 22 } else { 6 } }
+
+// Both lists are in glyph order. Large ones are cut so that 16-bit offsets reach everything.
+func mark_tables(_ marks: ReadSpan<NamedAnchor>, _ carriers: ReadSpan<NamedAnchor>, _ ligature: Bool) -> Result<core.Array<core.Array<u8>>, Problem> {
+    var out = core.buffer<core.Array<u8>>(capacity: 1)
+    var varied = false
+    for list in [marks, carriers] { for a in list { if varies(a.x) || varies(a.y) { varied = true } } }
+    let bytes = place_size(varied)
+    let most = if varied { 2000 } else { 4000 }
+    var first = 0
+    while first < marks.count {
+        let last = core.min(marks.count, first + most)
+        var at = 0
+        while at < carriers.count {
+            var glyphs = core.buffer<Int>(capacity: 64)
+            var starts = core.buffer<Int>(capacity: 64)
+            var size = 2
+            var end = at
+            while end < carriers.count && size < 60000 && glyphs.count() < most {
+                starts.append(end)
+                glyphs.append(carriers[end].glyph)
+                var next = end
+                while next < carriers.count && carriers[next].glyph == carriers[end].glyph { next += 1 }
+                size += 4 + (2 + bytes) * core.max(1, carriers[end].parts)
+                end = next
+            }
+            starts.append(end)
+            var covered = core.buffer<Int>(capacity: last - first)
+            for m in marks[first..<last] { covered.append(m.glyph) }
+            var mark_cover = writer()?
+            put_coverage(&mark_cover, covered.span())
+            var letter_cover = writer()?
+            put_coverage(&letter_cover, glyphs.span())
+            var w = writer()?
+            w.half(1)
+            w.half(12)
+            w.half(12 + mark_cover.count())
+            w.half(1)
+            let mark_array = 12 + mark_cover.count() + letter_cover.count()
+            w.half(mark_array)
+            w.half(mark_array + 2 + (4 + bytes) * (last - first))
+            w.bytes(finished(&mark_cover)?.span())
+            w.bytes(finished(&letter_cover)?.span())
+            w.half(last - first)
+            for i in 0..<(last - first) { w.half(0); w.half(2 + 4 * (last - first) + bytes * i) }
+            for m in marks[first..<last] { put_place(&w, m.x, m.y, varied) }
+            let n = glyphs.count()
+            w.half(n)
+            if !ligature {
+                for i in 0..<n { w.half(2 + 2 * n + bytes * i) }
+                for i in 0..<n { put_place(&w, carriers[starts[i]].x, carriers[starts[i]].y, varied) }
+            } else {
+                var place = 2 + 2 * n
+                for i in 0..<n {
+                    w.half(place)
+                    place += 2 + 2 * carriers[starts[i]].parts + bytes * (starts[i + 1] - starts[i])
+                }
+                for i in 0..<n {
+                    let own = carriers[starts[i]..<starts[i + 1]]
+                    let parts = own[0].parts
+                    w.half(parts)
+                    for p in 1..<(parts + 1) {
+                        var offset = 0
+                        for j in 0..<own.count { if own[j].part == p { offset = 2 + 2 * parts + bytes * j } }
+                        w.half(offset)
+                    }
+                    for c in own { put_place(&w, c.x, c.y, varied) }
+                }
+            }
+            out.append(finished(&w)?)
+            at = end
+        }
+        first = last
+    }
+    return .ok(core.freeze(consume out))
+}

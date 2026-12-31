@@ -1,0 +1,301 @@
+import core
+import simd
+
+public struct GlyphMask {
+    public let left: Int
+    public let top: Int
+    public let width: Int
+    public let height: Int
+    public let coverage: core.Array<u8>
+    // Premultiplied RGBA for an image, whose alpha is the coverage. The ink then supplies only opacity.
+    public let color: core.Array<u8>? = .none
+}
+struct ScanEdge {
+    let low: f64
+    let high: f64
+    let x: f64
+    let slope: f64
+    let winding: Int
+    let order: Int
+}
+struct Crossing {
+    let x: f64
+    let winding: Int
+}
+// Eight vertical samples and continuous horizontal coverage preserve thin diagonal strokes.
+const scan_samples: Int = 8
+const coverage_scale: Int = 256
+const max_mask_pixels: Int = 4 * 1024 * 1024
+const max_raster_work: Int = 64 * 1024 * 1024
+public const max_pixel_size: Int = 1024
+
+func add_span(_ row: inout core.Buffer<Int>, _ from_x: f64, _ to_x: f64) {
+    let lo = core.max(0, Int(core.floor(from_x)))
+    let hi = core.min(row.count(), Int(core.ceil(to_x)))
+    if lo >= hi { return }
+    // Only the pixels at both ends can be covered in part.
+    row[lo] += Int((core.min(to_x, f64(lo + 1)) - core.max(from_x, f64(lo))) * f64(coverage_scale) + 0.5)
+    if hi - lo == 1 { return }
+    for i in (lo + 1)..<(hi - 1) { row[i] += coverage_scale }
+    row[hi - 1] += Int((core.min(to_x, f64(hi)) - core.max(from_x, f64(hi - 1))) * f64(coverage_scale) + 0.5)
+}
+
+// left/top are pixel offsets relative to a baseline in x-right/y-down coordinates.
+public func rasterize(
+    _ face: borrowing FontFace,
+    _ id: Int,
+    size: f64,
+    phase_x: f64 = 0.0,
+    phase_y: f64 = 0.0, sideways: Bool = false,
+    transform: Transform = Transform()
+) -> Result<GlyphMask, ShapeError> {
+    if !transform.valid() || !core.is_finite(size) || size <= 0.0 || size > f64(max_pixel_size) || !(
+        phase_x >= 0.0 && phase_x < 1.0 && phase_y >= 0.0 && phase_y < 1.0
+    ) {
+        return .err(failure(.limit, 0))
+    }
+    let alloc = core.system_allocator()
+    let scale = size / f64(face.units_per_em())
+    var path = Outline(sideways: sideways, keep_all: transform.yx != 0.0, edges: allocate<Edge>(32, alloc)?,
+        tolerance: flatness_pixels / (scale * transform.magnification()))
+    if face.has_table(tag("glyf")) {
+        tt_outline(face, id, &path)?
+    } else {
+        cff_outline(face, id, &path)?
+    }
+    let matrix = if sideways { Transform(xx: 0.0, xy: scale, yx: scale, yy: 0.0) }
+        else { Transform(xx: scale, yy: -scale) }
+    var device = matrix.then(transform)
+    device.tx += phase_x
+    device.ty += phase_y
+    return scan_outline(path, device, id)
+}
+
+// Use zero subpixel offsets on axes already fitted to the pixel grid.
+func rasterize_hinted(_ face: borrowing FontFace, _ id: Int, _ machine: inout HintMachine, _ phase: Point) -> Result<GlyphMask, ShapeError> {
+    let points = hinted_glyph(face, id, &machine)?
+    var path = Outline(edges: allocate<Edge>(32, core.system_allocator())?, tolerance: flatness_pixels * 64.0)
+    trace_points(points.span(), &path)?
+    return scan_outline(path, Transform(xx: 1.0 / 64.0, yy: -1.0 / 64.0, tx: phase[0], ty: phase[1]), id)
+}
+
+func scan_outline(_ path: borrowing Outline, _ matrix: Transform, _ id: Int, _ window: PixelBox? = .none)
+    -> Result<GlyphMask, ShapeError> {
+    let alloc = core.system_allocator()
+    var edges = allocate<ScanEdge>(path.edges.count(), alloc)?
+    var min_x = 0.0
+    var max_x = 0.0
+    var min_y = 0.0
+    var max_y = 0.0
+    for i in 0..<path.edges.count() {
+        let edge = path.edges[i]
+        let a = matrix.apply(edge.a)
+        let b = matrix.apply(edge.b)
+        if i == 0 {
+            min_x = a[0]
+            max_x = a[0]
+            min_y = a[1]
+            max_y = a[1]
+        }
+        min_x = core.min(min_x, core.min(a[0], b[0]))
+        max_x = core.max(max_x, core.max(a[0], b[0]))
+        min_y = core.min(min_y, core.min(a[1], b[1]))
+        max_y = core.max(max_y, core.max(a[1], b[1]))
+        let rising = a[1] < b[1]
+        let low = if rising { a } else { b }
+        let high = if rising { b } else { a }
+        if low[1] < high[1] {
+            let e = ScanEdge(
+                low: low[1],
+                high: high[1],
+                x: low[0],
+                slope: (high[0] - low[0]) / (high[1] -
+                        low[1]),
+                winding: if rising { 1 } else { -1 },
+                order: edges.count()
+            )
+            append(&edges, e)?
+        }
+    }
+    // Keep conversion and placement arithmetic representable even for hostile compound transforms.
+    if !(
+        min_x >= -f64(max_mask_pixels) && max_x <= f64(max_mask_pixels) && min_y >=
+            -f64(max_mask_pixels) && max_y <= f64(max_mask_pixels)
+    ) {
+        return .err(failure(.limit, id))
+    }
+    var left = Int(core.floor(min_x))
+    var top = Int(core.floor(min_y))
+    var right = Int(core.ceil(max_x))
+    var bottom = Int(core.ceil(max_y))
+    if let box = window {
+        left = core.max(left, box.left)
+        top = core.max(top, box.top)
+        right = core.max(left, core.min(right, box.right))
+        bottom = core.max(top, core.min(bottom, box.bottom))
+    }
+    let width = right - left
+    let height = bottom - top
+    if width * height > max_mask_pixels || height * scan_samples *
+        path.edges.count() > max_raster_work {
+        return .err(failure(.limit, id))
+    }
+    guard var pixels = core.try_buffer_zeroed<u8>(count: width * height, allocator: alloc) else { return .err(failure(.allocation, 0)) }
+    var row = allocate<Int>(width, alloc)?
+    for _ in 0..<width {
+        append(&row, 0)?
+    }
+    var crossings = allocate<Crossing>(path.edges.count(), alloc)?
+    // Edges by the first row that they reach. Row and place share a number, so equal rows keep the order of the outline.
+    var starts = allocate<Int>(edges.count(), alloc)?
+    for e in edges.span() {
+        if e.high <= f64(top) || e.low >= f64(bottom) { continue }
+        append(&starts, (core.max(0, Int(core.floor(e.low)) - top) << 32) | e.order)?
+    }
+    var ascending = { [] (a: borrowing Int, b: borrowing Int) -> Bool in return a < b }
+    core.sort(starts.mutable_span(), &ascending)
+    var next = 0
+    var active = allocate<ScanEdge>(16, alloc)?
+    var by_x = { [] (a: borrowing Crossing, b: borrowing Crossing) -> Bool in return a.x < b.x }
+    for y in 0..<height {
+        var kept = 0
+        for i in 0..<active.count() {
+            if active[i].high <= f64(top + y) { continue }
+            if kept != i { active[kept] = active[i] }
+            kept += 1
+        }
+        active.truncate(count: kept)
+        while next < starts.count() && (starts[next] >> 32) <= y {
+            let e = edges[starts[next] & 0xffffffff]
+            next += 1
+            append(&active, e)?
+            var at = active.count() - 1
+            while at > 0 && active[at - 1].order > e.order { active[at] = active[at - 1]; at -= 1 }
+            active[at] = e
+        }
+        if active.count() == 0 { continue }
+        for x in 0..<width { row[x] = 0 }
+        for sample in 0..<scan_samples {
+            let sy = f64(top + y) + (f64(sample) + 0.5) / f64(scan_samples)
+            crossings.truncate(count: 0)
+            for e in active.span() {
+                if sy < e.low || sy >= e.high {
+                    continue
+                }
+                let x = e.x + (sy - e.low) * e.slope
+                append(&crossings, Crossing(x: x - f64(left), winding: e.winding))?
+            }
+            if crossings.count() > 20 { core.sort(crossings.mutable_span(), &by_x) } else {
+                for i in 1..<core.max(1, crossings.count()) {
+                    let hit = crossings[i]
+                    var at = i
+                    while at > 0 && hit.x < crossings[at - 1].x { crossings[at] = crossings[at - 1]; at -= 1 }
+                    if at != i { crossings[at] = hit }
+                }
+            }
+            var start = 0.0
+            var winding = 0
+            for hit in crossings.span() {
+                if winding == 0 {
+                    start = hit.x
+                }
+                winding = if path.even_odd { 1 - winding } else { winding + hit.winding }
+                if winding == 0 {
+                    add_span(&row, start, hit.x)
+                }
+            }
+        }
+        let full = scan_samples * coverage_scale
+        for x in 0..<width { pixels[y * width + x] = u8(core.min(255, (row[x] * 255 + full / 2) / full)) }
+    }
+    return .ok(
+        GlyphMask(
+            left: left,
+            top: top,
+            width: width,
+            height: height,
+            coverage: freeze(consume pixels)?
+        )
+    )
+}
+
+public struct Ink: core.Equatable, core.Format {
+    public var red: u8 = 0
+    public var green: u8 = 0
+    public var blue: u8 = 0
+    public var alpha: u8 = 255
+}
+// Caller supplies premultiplied RGBA8. The mask source and color are straight alpha.
+public func composite(
+    _ mask: borrowing GlyphMask,
+    into surface: WriteSpan<u8>,
+    width: Int,
+    height: Int,
+    stride: Int,
+    x: Int,
+    y: Int,
+    ink: Ink = Ink()
+) -> Result<(), ShapeError> {
+    if mask.width < 0 || mask.height < 0 || (
+        mask.height > 0 && mask.width > max_mask_pixels / mask.height
+    ) || mask.coverage.count() != mask.width * mask.height || mask.left < -max_mask_pixels ||
+        mask.left > max_mask_pixels || mask.top < -max_mask_pixels || mask.top > max_mask_pixels {
+        return .err(failure(.limit, 0))
+    }
+    if width < 0 || height < 0 || stride <= 0 || width > stride / 4 || height > surface.count /
+        stride {
+        return .err(failure(.limit, 0))
+    }
+    if x < -max_mask_pixels || x > width + max_mask_pixels || y < -max_mask_pixels || y > height +
+        max_mask_pixels {
+        return .ok(())
+    }
+    let sx = x + mask.left
+    let sy = y + mask.top
+    let start = core.max(0, -sx)
+    let end = core.min(mask.width, width - sx)
+    let first = core.max(0, -sy)
+    let last = core.min(mask.height, height - sy)
+    if start >= end || first >= last {
+        return .ok(())
+    }
+    var colored = false
+    if let pixels = mask.color {
+        if pixels.count() != mask.coverage.count() * 4 { return .err(failure(.limit, 0)) }
+        colored = true
+    }
+    let source: simd.Vector<u32, 4> = [u32(ink.red), u32(ink.green), u32(ink.blue), 255]
+    for j in first..<last {
+        for i in start..<end {
+            let a = (u32(mask.coverage[j * mask.width + i]) * u32(ink.alpha) + 127) / 255
+            if a == 0 {
+                continue
+            }
+            let p = (sy + j) * stride + (sx + i) * 4
+            if a == 255 && !colored {
+                surface[p] = ink.red
+                surface[p + 1] = ink.green
+                surface[p + 2] = ink.blue
+                surface[p + 3] = 255
+                continue
+            }
+            let dst: simd.Vector<u32, 4> = [
+                u32(surface[p]),
+                u32(surface[p + 1]),
+                u32(surface[p + 2]),
+                u32(surface[p + 3])
+            ]
+            let half: simd.Vector<u32, 4> = [127; 4]
+            var out = (source * a + dst * (255 - a) + half) / 255
+            if colored, let pixels = mask.color {
+                let q = (j * mask.width + i) * 4
+                let own: simd.Vector<u32, 4> = [u32(pixels[q]), u32(pixels[q + 1]), u32(pixels[q + 2]), u32(pixels[q + 3])]
+                out = (own * u32(ink.alpha) + dst * (255 - a) + half) / 255
+            }
+            for c in 0..<4 {
+                surface[p + c] = u8(core.min(u32(255), out[c]))
+            }
+        }
+    }
+    return .ok(())
+}

@@ -1,0 +1,71 @@
+import core
+
+public struct PositionedGlyph: core.Format {
+    public let id: Int
+    public let cluster_start: Int
+    public let cluster_end: Int
+    public let x: f64
+    public let y: f64
+}
+public enum RenderError: core.Equatable, core.Format {
+    case allocation
+    case invalid_geometry
+    case backend
+}
+
+// Coordinates are in points with y increasing upward. A backend that retains the display list must copy it.
+public protocol GlyphCanvas {
+    mutating func draw_glyphs(
+        _ face: borrowing FontFace,
+        _ glyphs: ReadSpan<PositionedGlyph>,
+        size: f64
+    ) -> Result<(), RenderError>
+}
+
+public func draw_run<C: GlyphCanvas>(
+    _ run: borrowing ShapedRun,
+    on canvas: inout C,
+    size: f64,
+    x: f64,
+    y: f64
+) -> Result<(), RenderError> {
+    if !core.is_finite(size) || size <= 0.0 || !core.is_finite(x) || !core.is_finite(y) {
+        return .err(.invalid_geometry)
+    }
+    let scale = size / f64(run.face.units_per_em())
+    switch core.try_buffer<PositionedGlyph>(
+        capacity: run.glyphs.count(),
+        allocator: run.glyphs.allocator()
+    ) {
+        case .none:
+            return .err(.allocation)
+        case .some(var positions):
+            var pen_y = 0
+            var pen: f64 = 0.0
+            for glyph in run.glyphs.span() {
+                let gx = x + (pen + f64(glyph.x_offset)) * scale
+                let gy = y + f64(pen_y + glyph.y_offset) * scale
+                if !core.is_finite(gx) || !core.is_finite(gy) {
+                    return .err(.invalid_geometry)
+                }
+                switch positions.try_append(
+                    PositionedGlyph(
+                        id: glyph.id,
+                        cluster_start: glyph.cluster.start,
+                        cluster_end: glyph.cluster.end,
+                        x: gx,
+                        y: gy
+                    )
+                ) {
+                    case .err(_):
+                        return .err(.allocation)
+                    case .ok(_):
+                        {
+                        }
+                }
+                pen += f64(glyph.x_advance)
+                pen_y += glyph.y_advance
+            }
+            return canvas.draw_glyphs(run.face, positions.span(), size: size)
+    }
+}

@@ -1,0 +1,588 @@
+import core
+
+// After splitting at intersections, keep an edge only if exactly one side is inside the result.
+// Rejoin consecutive pieces from the same curve.
+enum Combination: core.Equatable {
+    case union
+    case subtract
+    case intersect
+    case exclude
+    func inside(_ a: Bool, _ b: Bool) -> Bool {
+        switch self {
+            case .union: return a || b
+            case .subtract: return a && !b
+            case .intersect: return a && b
+            case .exclude: return a != b
+        }
+    }
+}
+struct Source {
+    let curve: Piece2
+    let contour: Int
+    let segment: Segment
+    let part: Int
+    let parts: Int
+    var before: Int
+    var after: Int
+    // Shapes that count on their own. A place is inside a shape if its contours wind around it.
+    let shape: Int
+}
+struct Edge {
+    let source: Int
+    let from: f64
+    let to: f64
+    let a: Int
+    let b: Int
+    let shape: Piece2
+    let box: Extent
+    var settled: Bool = false
+}
+struct CutAt { let edge: Int; let t: f64; let vertex: Int }
+// An edge of the result. Backward ones keep the inside on their left.
+struct Border { let source: Int; let from: f64; let to: f64; let a: Int; let b: Int }
+
+func start_of(_ p: Piece2) -> Spot { switch p { case .line(let a, _): return a; case .quadratic(let a, _, _): return a; case .cubic(let a, _, _, _): return a } }
+func end_of(_ p: Piece2) -> Spot { switch p { case .line(_, let b): return b; case .quadratic(_, _, let c): return c; case .cubic(_, _, _, let d): return d } }
+func part_of(_ p: Piece2, _ s: f64, _ t: f64) -> Piece2 {
+    if s == 0.0 && t == 1.0 { return p }
+    switch p {
+        case .line(let a, let b): return .line(a.toward(b, s), a.toward(b, t))
+        case .quadratic(let a, let b, let c): return .quadratic(p.at(s), a.toward(b, s).toward(b.toward(c, s), t), p.at(t))
+        case .cubic(let a, let b, let c, let d):
+            let one = a.toward(b, s).toward(b.toward(c, s), s)
+            let two = b.toward(c, s).toward(c.toward(d, s), s)
+            let three = a.toward(b, t).toward(b.toward(c, t), t)
+            let four = b.toward(c, t).toward(c.toward(d, t), t)
+            return .cubic(p.at(s), one.toward(two, t), three.toward(four, s), p.at(t))
+    }
+}
+func between(_ p: Piece2, _ a: Spot, _ b: Spot) -> Piece2 {
+    switch p {
+        case .line(_, _): return .line(a, b)
+        case .quadratic(_, let c, _): return .quadratic(a, c, b)
+        case .cubic(_, let c, let d, _): return .cubic(a, c, d, b)
+    }
+}
+func backward(_ p: Piece2) -> Piece2 {
+    switch p {
+        case .line(let a, let b): return .line(b, a)
+        case .quadratic(let a, let b, let c): return .quadratic(c, b, a)
+        case .cubic(let a, let b, let c, let d): return .cubic(d, c, b, a)
+    }
+}
+func box_of(_ p: Piece2) -> Extent {
+    let e = united(.some(united(.none, start_of(p))), end_of(p))
+    switch p {
+        case .line(_, _): return e
+        case .quadratic(_, let b, _): return united(.some(e), b)
+        case .cubic(_, let b, let c, _): return united(.some(united(.some(e), b)), c)
+    }
+}
+func apart(_ a: Extent, _ b: Extent, _ slack: f64) -> Bool {
+    return a.left > b.right + slack || b.left > a.right + slack || a.bottom > b.top + slack || b.bottom > a.top + slack
+}
+func bulge(_ p: Piece2) -> f64 {
+    let a = start_of(p)
+    let d = end_of(p)
+    switch p {
+        case .line(_, _): return 0.0
+        case .quadratic(_, let b, _): return b.minus(a.toward(d, 0.5)).length()
+        case .cubic(_, let b, let c, _): return core.max(b.minus(a.toward(d, 1.0 / 3.0)).length(), c.minus(a.toward(d, 2.0 / 3.0)).length())
+    }
+}
+struct Hit { let s: f64; let t: f64; let place: Spot }
+struct Span2 { let a0: f64; let a1: f64; let b0: f64; let b1: f64 }
+const max_crossing_steps: Int = 20000
+func pace(_ p: Piece2, _ t: f64) -> Spot {
+    switch p {
+        case .line(let a, let b): return b.minus(a)
+        case .quadratic(let a, let b, let c): return b.minus(a).toward(c.minus(b), t).times(2.0)
+        case .cubic(let a, let b, let c, let d): return b.minus(a).toward(c.minus(b), t).toward(c.minus(b).toward(d.minus(c), t), t).times(3.0)
+    }
+}
+// Follow both curves to where they meet. Nearly parallel ones stay as they are when this leads away.
+func refined(_ a: Piece2, _ b: Piece2, _ hit: Hit) -> Hit {
+    var s = hit.s
+    var t = hit.t
+    for _ in 0..<4 {
+        let w = b.at(t).minus(a.at(s))
+        let d = pace(a, s)
+        let e = pace(b, t)
+        let cross = d.x * e.y - d.y * e.x
+        if core.abs(cross) <= 1.0e-6 * d.length() * e.length() { break }
+        s += (w.x * e.y - w.y * e.x) / cross
+        t += (w.x * d.y - w.y * d.x) / cross
+    }
+    if s < 0.0 || s > 1.0 || t < 0.0 || t > 1.0 { return hit }
+    let p = a.at(s)
+    return if p.minus(b.at(t)).length() < 1.0e-6 && p.minus(hit.place).length() < 0.1 { Hit(s: s, t: t, place: p) } else { hit }
+}
+func crossings(_ a: Piece2, _ b: Piece2, _ out: inout core.Buffer<Hit>) {
+    var waiting = core.buffer<Span2>(capacity: 32)
+    waiting.append(Span2(a0: 0.0, a1: 1.0, b0: 0.0, b1: 1.0))
+    var steps = 0
+    while let s = waiting.pop() {
+        steps += 1
+        // Curves that run along each other meet everywhere. The ends of the pieces decide then.
+        if steps > max_crossing_steps { return }
+        let p = part_of(a, s.a0, s.a1)
+        let q = part_of(b, s.b0, s.b1)
+        if apart(box_of(p), box_of(q), 1.0e-7) { continue }
+        let one = bulge(p)
+        let two = bulge(q)
+        if one < 0.004 && two < 0.004 {
+            let start = start_of(p)
+            let d = end_of(p).minus(start)
+            let e = end_of(q).minus(start_of(q))
+            let cross = d.x * e.y - d.y * e.x
+            if core.abs(cross) <= 1.0e-9 * d.length() * e.length() { continue }
+            let w = start_of(q).minus(start)
+            let u = (w.x * e.y - w.y * e.x) / cross
+            let v = (w.x * d.y - w.y * d.x) / cross
+            if u < -0.001 || u > 1.001 || v < -0.001 || v > 1.001 { continue }
+            out.append(refined(a, b, Hit(s: s.a0 + (s.a1 - s.a0) * core.min(1.0, core.max(0.0, u)), t: s.b0 + (s.b1 - s.b0) * core.min(1.0, core.max(0.0, v)), place: start.plus(d.times(u)))))
+            continue
+        }
+        if one >= two {
+            let m = (s.a0 + s.a1) * 0.5
+            waiting.append(Span2(a0: s.a0, a1: m, b0: s.b0, b1: s.b1))
+            waiting.append(Span2(a0: m, a1: s.a1, b0: s.b0, b1: s.b1))
+        } else {
+            let m = (s.b0 + s.b1) * 0.5
+            waiting.append(Span2(a0: s.a0, a1: s.a1, b0: s.b0, b1: m))
+            waiting.append(Span2(a0: s.a0, a1: s.a1, b0: m, b1: s.b1))
+        }
+    }
+}
+func closest(_ p: Piece2, _ to: Spot) -> (f64, f64) {
+    if case .line(let a, let b) = p {
+        let d = b.minus(a)
+        let w = to.minus(a)
+        let t = core.min(1.0, core.max(0.0, (w.x * d.x + w.y * d.y) / core.max(1.0e-12, d.x * d.x + d.y * d.y)))
+        return (t, p.at(t).minus(to).length())
+    }
+    var best = 0
+    var least = f64.infinity
+    for i in 0...16 {
+        let d = p.at(f64(i) / 16.0).minus(to).length()
+        if d < least { least = d; best = i }
+    }
+    var low = f64(core.max(0, best - 1)) / 16.0
+    var high = f64(core.min(16, best + 1)) / 16.0
+    for _ in 0..<45 {
+        let u = low + (high - low) / 3.0
+        let v = high - (high - low) / 3.0
+        if p.at(u).minus(to).length() < p.at(v).minus(to).length() { high = v } else { low = u }
+    }
+    let t = (low + high) * 0.5
+    return (t, p.at(t).minus(to).length())
+}
+// Whether a line from a place to the right, or upward, meets an edge, and which way the edge goes around the place there.
+// None if the edge passes too close to the place to tell.
+func meets(_ e: Edge, _ p: Spot, _ upward: Bool) -> Int? {
+    let a = start_of(e.shape)
+    let b = end_of(e.shape)
+    let from = if upward { a.x } else { a.y }
+    let to = if upward { b.x } else { b.y }
+    let at = if upward { p.x } else { p.y }
+    if (from <= at) == (to <= at) { return .some(0) }
+    let sign = if (to > from) != upward { 1 } else { -1 }
+    let height = if upward { p.y } else { p.x }
+    if (if upward { e.box.top } else { e.box.right }) <= height { return .some(0) }
+    if (if upward { e.box.bottom } else { e.box.left }) > height { return .some(sign) }
+    var low = 0.0
+    var high = 1.0
+    if case .line(_, _) = e.shape { low = (at - from) / (to - from); high = low } else {
+        for _ in 0..<50 {
+            let t = (low + high) * 0.5
+            let q = e.shape.at(t)
+            if ((if upward { q.x } else { q.y }) <= at) == (from <= at) { low = t } else { high = t }
+        }
+    }
+    let q = e.shape.at((low + high) * 0.5)
+    let far = (if upward { q.y } else { q.x }) - height
+    if core.abs(far) < 0.0005 { return .none }
+    return .some(if far > 0.0 { sign } else { 0 })
+}
+
+struct Combiner {
+    var sources: core.Buffer<Source>
+    var places: core.Buffer<Spot>
+    var edges: core.Buffer<Edge>
+    let second: core.Array<Bool>
+    let near: f64
+}
+extension Combiner {
+    mutating func vertex(_ p: Spot) -> Int {
+        for i in 0..<self.places.count() {
+            let q = self.places[i]
+            if core.abs(q.x - p.x) < self.near && core.abs(q.y - p.y) < self.near { return i }
+        }
+        self.places.append(p)
+        return self.places.count() - 1
+    }
+    func edge(_ source: Int, _ from: f64, _ to: f64, _ a: Int, _ b: Int) -> Edge {
+        let shape = between(part_of(self.sources[source].curve, from, to), self.places[a], self.places[b])
+        return Edge(source: source, from: from, to: to, a: a, b: b, shape: shape, box: box_of(shape))
+    }
+    mutating func add(_ nodes: ReadSpan<Node>, _ contour: Int, _ shape: Int) {
+        let first = self.sources.count()
+        for s in segments(nodes).span() {
+            let list = pieces(nodes, s)
+            for k in 0..<list.count() {
+                let at = self.sources.count()
+                self.sources.append(Source(curve: list[k], contour: contour, segment: s, part: k, parts: list.count(), before: at - 1, after: at + 1, shape: shape))
+            }
+        }
+        let last = self.sources.count() - 1
+        if last < first { return }
+        self.sources[first].before = last
+        self.sources[last].after = first
+        // Curves that never turn back cannot cross themselves, and a line crosses them only once in each direction.
+        for i in first...last {
+            var cuts = core.buffer<f64>(capacity: 6)
+            cuts.append(0.0)
+            cuts.append(1.0)
+            for axis in 0..<2 { for t in turning_points(self.sources[i].curve, axis) { if t > 1.0e-6 && t < 1.0 - 1.0e-6 { cuts.append(t) } } }
+            var earlier = { [] (a: borrowing f64, b: borrowing f64) -> Bool in return a < b }
+            core.sort(cuts.mutable_span(), &earlier)
+            var from = cuts[0]
+            var a = self.vertex(self.sources[i].curve.at(from))
+            for k in 1..<cuts.count() {
+                let b = self.vertex(self.sources[i].curve.at(cuts[k]))
+                // Whatever is too short to have two ends goes to its neighbor.
+                if a == b && k + 1 < cuts.count() { continue }
+                if a != b { self.edges.append(self.edge(i, from, cuts[k], a, b)) }
+                from = cuts[k]
+                a = b
+            }
+        }
+    }
+    func along(_ i: Int, _ j: Int) -> Int {
+        let a = self.edges[i]
+        let b = self.edges[j]
+        let same = a.a == b.a && a.b == b.b
+        if !same && !(a.a == b.b && a.b == b.a) { return 0 }
+        for t in [0.25, 0.5, 0.75] { if closest(b.shape, a.shape.at(t)).1 > self.near * 2.0 { return 0 } }
+        return if same { 1 } else { -1 }
+    }
+    mutating func cut() -> Bool {
+        for _ in 0..<12 {
+            var cuts = core.buffer<CutAt>(capacity: 16)
+            let n = self.edges.count()
+            if n > 20000 { return false }
+            for i in 0..<n {
+                for j in (i + 1)..<n {
+                    let a = self.edges[i]
+                    let b = self.edges[j]
+                    if (a.settled && b.settled) || apart(a.box, b.box, self.near) { continue }
+                    for pair in [(i, b.a), (i, b.b), (j, a.a), (j, a.b)] {
+                        let e = self.edges[pair.0]
+                        if e.a == pair.1 || e.b == pair.1 { continue }
+                        let p = self.places[pair.1]
+                        if apart(e.box, Extent(left: p.x, bottom: p.y, right: p.x, top: p.y), self.near) { continue }
+                        let c = closest(e.shape, p)
+                        if c.1 < self.near { cuts.append(CutAt(edge: pair.0, t: c.0, vertex: pair.1)) }
+                    }
+                    if self.along(i, j) != 0 { continue }
+                    var hits = core.buffer<Hit>(capacity: 4)
+                    crossings(a.shape, b.shape, &hits)
+                    for h in hits.span() {
+                        // At an end of one of them, the test above has cut the other.
+                        var end = false
+                        for v in [a.a, a.b, b.a, b.b] {
+                            let q = self.places[v]
+                            if core.abs(q.x - h.place.x) < self.near && core.abs(q.y - h.place.y) < self.near { end = true }
+                        }
+                        if end { continue }
+                        let v = self.vertex(h.place)
+                        cuts.append(CutAt(edge: i, t: h.s, vertex: v))
+                        cuts.append(CutAt(edge: j, t: h.t, vertex: v))
+                    }
+                }
+            }
+            if cuts.count() == 0 { return true }
+            var earlier = { [] (a: borrowing CutAt, b: borrowing CutAt) -> Bool in return a.edge < b.edge || (a.edge == b.edge && a.t < b.t) }
+            core.sort(cuts.mutable_span(), &earlier)
+            var next = core.buffer<Edge>(capacity: n + cuts.count())
+            var c = 0
+            for i in 0..<n {
+                let e = self.edges[i]
+                var from = e.from
+                var a = e.a
+                while c < cuts.count() && cuts[c].edge == i {
+                    let k = cuts[c]
+                    c += 1
+                    if k.vertex == a || k.vertex == e.b { continue }
+                    let t = e.from + (e.to - e.from) * k.t
+                    next.append(self.edge(e.source, from, t, a, k.vertex))
+                    from = t
+                    a = k.vertex
+                }
+                if a == e.a { var old = e; old.settled = true; next.append(old) } else { next.append(self.edge(e.source, from, e.to, a, e.b)) }
+            }
+            self.edges = consume next
+        }
+        return false
+    }
+    func covered(_ around: ReadSpan<Int>) -> (Bool, Bool) {
+        var out = (false, false)
+        for k in 0..<around.count { if around[k] != 0 { if self.second[k] { out.1 = true } else { out.0 = true } } }
+        return out
+    }
+    func border(_ how: Combination) -> core.Buffer<Border> {
+        var out = core.buffer<Border>(capacity: self.edges.count())
+        let n = self.edges.count()
+        var around = core.buffer_repeating<Int>(0, count: self.second.count())
+        var done = core.buffer_repeating<Bool>(false, count: n)
+        var by_vertex = core.hash_map<Int, core.Array<Int>>(capacity: n)
+        for i in 0..<n {
+            let e = self.edges[i]
+            let key = core.min(e.a, e.b) * 1048576 + core.max(e.a, e.b)
+            var list = core.buffer<Int>(capacity: 1)
+            if let old = by_vertex.get(key) { list = core.copy_to_buffer(old.pointee) }
+            list.append(i)
+            _ = by_vertex.insert(key, core.freeze(consume list))
+        }
+        for i in 0..<n {
+            if done[i] { continue }
+            let e = self.edges[i]
+            var group = core.buffer<Int>(capacity: 2)
+            var sums = core.buffer<(Int, Int)>(capacity: 2)
+            if let same = by_vertex.get(core.min(e.a, e.b) * 1048576 + core.max(e.a, e.b)) {
+                for j in same.pointee.span() {
+                    if done[j] { continue }
+                    let way = if i == j { 1 } else { self.along(i, j) }
+                    if way == 0 { continue }
+                    done[j] = true
+                    group.append(j)
+                    let shape = self.sources[self.edges[j].source].shape
+                    var known = false
+                    for k in 0..<sums.count() { if sums[k].0 == shape { sums[k].1 += way; known = true } }
+                    if !known { sums.append((shape, way)) }
+                }
+            }
+            let d = self.places[e.b].minus(self.places[e.a])
+            let upward = core.abs(d.x) > core.abs(d.y)
+            // Another curve can touch this one just where the sides are tested. Then a different place tells.
+            for t in [0.5, 0.37, 0.68, 0.21, 0.83, 0.06, 0.94] {
+                let p = e.shape.at(t)
+                for k in 0..<around.count() { around[k] = 0 }
+                var sure = true
+                for j in 0..<n {
+                    if includes(group.span(), j) { continue }
+                    guard let m = meets(self.edges[j], p, upward) else { sure = false; break }
+                    if m != 0 { around[self.sources[self.edges[j].source].shape] += m }
+                }
+                if sure { break }
+            }
+            // From one of its sides, the line above also meets the edge itself.
+            let positive = if upward { d.x < 0.0 } else { d.y > 0.0 }
+            for sum in sums.span() { if positive { around[sum.0] += sum.1 } }
+            let left = self.covered(around.span())
+            for sum in sums.span() { around[sum.0] -= sum.1 }
+            let right = self.covered(around.span())
+            let one = how.inside(left.0, left.1)
+            if one == how.inside(right.0, right.1) { continue }
+            out.append(if one { Border(source: e.source, from: e.from, to: e.to, a: e.a, b: e.b) } else { Border(source: e.source, from: e.to, to: e.from, a: e.b, b: e.a) })
+        }
+        return consume out
+    }
+    func shape(_ s: Border) -> Piece2 {
+        let whole = self.sources[s.source].curve
+        let p = if s.from < s.to { part_of(whole, s.from, s.to) } else { backward(part_of(whole, s.to, s.from)) }
+        return between(p, self.places[s.a], self.places[s.b])
+    }
+    // Which way an edge leaves its start, seen from about a unit away. Tangents alone cannot tell curves that touch apart.
+    func leaving(_ p: Piece2) -> Spot {
+        let length = end_of(p).minus(start_of(p)).length()
+        return p.at(core.min(1.0, 1.0 / core.max(1.0, length))).minus(start_of(p))
+    }
+    func loops(_ steps: ReadSpan<Border>) -> core.Buffer<core.Array<Border>>? {
+        var out = core.buffer<core.Array<Border>>(capacity: 4)
+        var starts = core.buffer<core.Buffer<Int>>(capacity: self.places.count())
+        for _ in 0..<self.places.count() { starts.append(core.buffer<Int>(capacity: 1)) }
+        for i in 0..<steps.count { starts[steps[i].a].append(i) }
+        var used = core.buffer_repeating<Bool>(false, count: steps.count)
+        for first in 0..<steps.count {
+            if used[first] { continue }
+            var loop = core.buffer<Border>(capacity: 8)
+            var i = first
+            while true {
+                used[i] = true
+                loop.append(steps[i])
+                let at = steps[i].b
+                if at == steps[first].a { break }
+                // Stay with the same area: take the first edge clockwise from the one that led here.
+                let back = self.leaving(backward(self.shape(steps[i])))
+                var best = -1
+                var least = f64.infinity
+                for j in starts[at].span() {
+                    if used[j] { continue }
+                    let way = self.leaving(self.shape(steps[j]))
+                    let turn = clockwise_turn(back, way)
+                    if turn < least { least = turn; best = j }
+                }
+                if best < 0 { return .none }
+                i = best
+            }
+            out.append(core.freeze(consume loop))
+        }
+        return .some(consume out)
+    }
+}
+// How far to turn clockwise from one direction to the other: 0 to 4, growing with the angle.
+func clockwise_turn(_ a: Spot, _ b: Spot) -> f64 {
+    let size = core.max(1.0e-12, a.length() * b.length())
+    let dot = (a.x * b.x + a.y * b.y) / size
+    let cross = (a.x * b.y - a.y * b.x) / size
+    return if cross <= 0.0 { 1.0 - dot } else { 3.0 + dot }
+}
+func loop_nodes(_ c: borrowing Combiner, _ loop: core.Array<Border>, _ contours: ReadSpan<Contour>) -> Contour {
+    let n = loop.count()
+    var start = 0
+    var rank = 1 << 40
+    for i in 0..<n {
+        let s = loop[i]
+        let p = loop[(i + n - 1) % n]
+        if p.source == s.source && p.to == s.from { continue }
+        let whole = s.from == 0.0 || s.from == 1.0
+        let place = (if whole { 0 } else { 1 << 30 }) + (if s.from < s.to { s.source } else { c.sources[s.source].after }) * 2
+        if place < rank { rank = place; start = i }
+    }
+    var runs = core.buffer<Border>(capacity: n)
+    for k in 0..<n {
+        let s = loop[(start + k) % n]
+        if runs.count() > 0 {
+            let last = runs[runs.count() - 1]
+            if last.source == s.source && last.to == s.from && (last.from < last.to) == (s.from < s.to) {
+                runs[runs.count() - 1] = Border(source: s.source, from: last.from, to: s.to, a: last.a, b: s.b)
+                continue
+            }
+        }
+        runs.append(s)
+    }
+    let m = runs.count()
+    let forward = runs[0].from < runs[0].to
+    let contour = c.sources[runs[0].source].contour
+    var whole = true
+    for i in 0..<m {
+        let r = runs[i]
+        let next = runs[(i + 1) % m].source
+        if core.abs(r.to - r.from) != 1.0 || (r.from < r.to) != forward || (if forward { c.sources[r.source].after } else { c.sources[r.source].before }) != next { whole = false }
+    }
+    if whole { return if forward { contours[contour] } else { Contour(nodes: reverse_contour(contours[contour].nodes.span()), identifier: contours[contour].identifier) } }
+    var out = core.buffer<Node>(capacity: m * 3)
+    for i in 0..<m {
+        let r = runs[i]
+        let next = runs[(i + 1) % m]
+        let shape = c.shape(r)
+        let s = c.sources[r.source]
+        let ahead = r.from < r.to
+        let goes_on = ahead == (next.from < next.to) && (if ahead { r.to == 1.0 && next.from == 0.0 && s.after == next.source } else { r.to == 0.0 && next.from == 1.0 && s.before == next.source })
+        let inner = goes_on && (if ahead { s.part + 1 < s.parts } else { s.part > 0 })
+        var end = Node(x: end_of(shape).x, y: end_of(shape).y)
+        if goes_on && !inner {
+            let nodes = contours[s.contour].nodes
+            let old = nodes[if ahead { s.segment.to } else { s.segment.from }]
+            end.smooth = old.smooth
+            end.name = old.name
+            end.identifier = old.identifier
+        }
+        if inner { end.smooth = true }
+        switch shape {
+            case .line(let a, let b):
+                if !goes_on {
+                    let following = c.shape(next)
+                    if case .line(_, let e) = following {
+                        let one = b.minus(a)
+                        let two = e.minus(b)
+                        if core.abs(one.x * two.y - one.y * two.x) < c.near * core.max(one.length(), two.length()) && one.x * two.x + one.y * two.y > 0.0 { continue }
+                    }
+                }
+            case .quadratic(_, let b, _):
+                out.append(Node(x: b.x, y: b.y, kind: .control))
+                end.kind = .quadratic
+                // The middle between two control points needs no point of its own.
+                if inner && core.abs(r.to - r.from) == 1.0 && core.abs(next.to - next.from) == 1.0 { continue }
+            case .cubic(_, let b, let d, _):
+                out.append(Node(x: b.x, y: b.y, kind: .control))
+                out.append(Node(x: d.x, y: d.y, kind: .control))
+                end.kind = .curve
+        }
+        out.append(end)
+    }
+    var turned = core.buffer<Node>(capacity: out.count())
+    if out.count() > 0 && out[out.count() - 1].kind != .control { turned.append(out[out.count() - 1]) }
+    for i in 0..<(if turned.count() > 0 { out.count() - 1 } else { out.count() }) { turned.append(out[i]) }
+    return Contour(nodes: tidied(rounded_nodes(turned.span()).span()))
+}
+func combined(_ contours: ReadSpan<Contour>, _ shapes: ReadSpan<Int>, _ second: core.Array<Bool>, _ how: Combination, _ clockwise: Bool) -> core.Array<Contour>? {
+    // Where the pieces do not fit together, curves that nearly touch may have been taken for the same, or the other way around.
+    for near in [0.02, 0.005, 0.05, 0.01, 0.1, 0.002, 0.25] {
+        var c = Combiner(sources: core.buffer<Source>(capacity: 64), places: core.buffer<Spot>(capacity: 64), edges: core.buffer<Edge>(capacity: 64), second: second, near: near)
+        for i in 0..<contours.count { if !contours[i].open() { c.add(contours[i].nodes.span(), i, shapes[i]) } }
+        if !c.cut() { continue }
+        let steps = c.border(how)
+        guard let loops = c.loops(steps.span()) else { continue }
+        var out = core.buffer<Contour>(capacity: contours.count)
+        for l in loops.span() {
+            let made = loop_nodes(c, l, contours)
+            if made.nodes.count() < 2 || core.abs(signed_area(made.nodes.span())) < 2.0 { continue }
+            out.append(if clockwise { Contour(nodes: reverse_contour(made.nodes.span()), identifier: made.identifier) } else { made })
+        }
+        for open in contours { if open.open() { out.append(open) } }
+        return .some(core.freeze(consume out))
+    }
+    return .none
+}
+
+func two_sets() -> core.Array<Bool> {
+    var out = core.buffer<Bool>(capacity: 2)
+    out.append(false)
+    out.append(true)
+    return core.freeze(consume out)
+}
+extension Editor {
+    // Remove overlap works on the selected contours, or on all. The others take the selected contours as the second set.
+    // Without a choice, the first contour is combined with the rest.
+    mutating func combine(_ g: Glyph, _ how: Combination) {
+        let n = g.contours.count()
+        var picked = core.buffer<Bool>(capacity: n)
+        var some = 0
+        var closed = 0
+        for i in 0..<n {
+            let own = !g.contours[i].open() && self.chosen(i).count() > 0
+            picked.append(own)
+            if own { some += 1 }
+            if !g.contours[i].open() { closed += 1 }
+        }
+        if closed == 0 { self.say("There are no closed contours"); return }
+        var used = core.buffer<Contour>(capacity: n)
+        var left = core.buffer<Contour>(capacity: n)
+        var shapes = core.buffer<Int>(capacity: n)
+        for i in 0..<n {
+            let c = g.contours[i]
+            if how == .union {
+                if c.open() || (some > 0 && !picked[i]) { left.append(c); continue }
+                shapes.append(0)
+            } else {
+                if c.open() { left.append(c); continue }
+                shapes.append(if (if some == 0 || some == closed { used.count() > 0 } else { picked[i] }) { 1 } else { 0 })
+            }
+            used.append(c)
+        }
+        if how != .union && used.count() < 2 { self.say("This needs two contours"); return }
+        guard let made = combined(used.span(), shapes.span(), two_sets(), how, self.clockwise) else {
+            self.say("These contours could not be combined. Move one of them by a unit and try again")
+            return
+        }
+        var list = core.copy_to_buffer(made)
+        for c in left.span() { list.append(c) }
+        var next = g
+        next.contours = core.freeze(consume list)
+        if next.contours == g.contours { self.say("Nothing overlaps"); return }
+        self.selection.clear()
+        self.change(next)
+    }
+}

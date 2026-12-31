@@ -1,0 +1,50 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+@extern("C") unsafe func ot_bench_cpu_ns() -> i64
+
+func cpu() -> Int { unsafe { return Int(ot_bench_cpu_ns()) } }
+
+func copy_of(_ b: ReadSpan<u8>) -> core.Buffer<u8> { var out = core.buffer<u8>(capacity: b.count); for v in b { out.append(v) }; return consume out }
+
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc), args.count() == 5,
+        case .ok(let path) = text.validate(args[1].span()), case .ok(let source) = text.validate(args[2].span()),
+        case .ok(let stage) = text.validate(args[3].span()), case .ok(let number) = text.validate(args[4].span()), case .ok(let count) = text.parse_integer<Int>(number), count > 0,
+        case .ok(let bytes) = io.read_file(path, max_bytes: ottotext.max_font_bytes, allocator: alloc) else { return 2 }
+    guard case .ok(let face) = ottotext.load_face(copy_of(bytes.span())) else { return 1 }
+    let fonts = [face]
+    let styles = core.buffer<ottotext.StyleSpan>(capacity: 0)
+    let kind = text.bytes(stage)[0]
+    let justification: ottotext.Justification = if kind == b'j' { .arabic } else { .none }
+    guard case .ok(let layout) = ottotext.layout_paragraph(source, fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 480.0, size: 24.0) else { return 1 }
+    var sum = 0
+    var spent = 0
+    guard case .ok(var plans) = ottotext.paragraph_cache() else { return 1 }
+    let start = cpu()
+    for _ in 0..<count {
+        if text.bytes(stage)[1] == b'o' {
+            let data = copy_of(bytes.span())
+            let from = cpu()
+            guard case .ok(let f) = ottotext.load_face(consume data) else { return 1 }
+            spent += cpu() - from
+            sum += f.units_per_em()
+        } else if kind == b'c' {
+            guard case .ok(let made) = plans.layout_paragraph(source, fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 480.0, size: 24.0) else { return 1 }
+            sum += made.runs.count()
+        } else if kind == b'd' {
+            guard case .ok(var cache) = ottotext.renderer(), case .ok(let shown) = cache.display(layout) else { return 1 }
+            sum += shown.stamps.count()
+        } else {
+            guard case .ok(let made) = ottotext.layout_paragraph(source, fonts: core.read_span(fonts), styles: styles.span(), inline_extent: 480.0, size: 24.0, justification: justification) else { return 1 }
+            sum += made.runs.count()
+        }
+    }
+    if spent == 0 { spent = cpu() - start }
+    io.print_line("\(spent / count) \(sum / count)")
+    return 0
+}

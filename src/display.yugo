@@ -1,0 +1,450 @@
+import core
+import text
+
+public struct MaskStamp {
+    public let mask: GlyphMask
+    public let x: Int
+    public let y: Int
+    public let key: Int
+    public let face_index: Int
+    public let ink: Ink? = .none
+}
+public struct DisplayList {
+    public let stamps: core.Array<MaskStamp>
+    public let ink: Rect
+    let paragraph: Paragraph? = .none
+    let transform: Transform = Transform()
+}
+struct RasterFace {
+    let face: FontFace
+    let size: f64
+}
+struct FittedFace {
+    let slot: Int
+    var machine: HintMachine?
+}
+const max_fitted_faces: Int = 16
+// Four subpixel phases per axis keep antialiasing stable during scrolling.
+const phase_count: Int = 4
+public const default_cache_bytes: Int = 8 * 1024 * 1024
+const mask_entry_cost: Int = 128 // Include per-entry bookkeeping even for empty glyphs.
+// Keep face lookup bounded even when every source cluster has a different size.
+const max_cached_faces: Int = 256
+struct Painting {
+    let mask: GlyphMask
+    let key: Int
+}
+struct CachedMask {
+    let mask: GlyphMask
+    let cost: Int
+}
+public struct Renderer {
+    private var masks_: core.HashMap<Int, CachedMask>
+    private var faces_: core.Buffer<RasterFace>
+    private var used_: Int = 0
+    private let budget_: Int
+    private var documents_: SvgCache
+    private let hinting_: Hinting
+    private var fitted_: core.Buffer<FittedFace>
+    public var hits: Int = 0
+    public var misses: Int = 0
+
+    mutating func face_slot(_ face: borrowing FontFace, _ size: f64) -> Result<Int, ShapeError> {
+        for i in 0..<self.faces_.count() {
+            if size == self.faces_[i].size && same_face(face, self.faces_[i].face) {
+                return .ok(i)
+            }
+        }
+        if self.faces_.count() == max_cached_faces { return .ok(-1) }
+        append(&self.faces_, RasterFace(face: face, size: size))?
+        return .ok(self.faces_.count() - 1)
+    }
+    mutating func fitted(_ face: borrowing FontFace, _ id: Int, _ slot: Int, _ size: f64, _ phase: Point) -> Result<GlyphMask?, ShapeError> {
+        var at = 0
+        while at < self.fitted_.count() && self.fitted_[at].slot != slot { at += 1 }
+        if at == self.fitted_.count() {
+            if at == max_fitted_faces { self.fitted_.truncate(count: 0); at = 0 }
+            append(&self.fitted_, FittedFace(slot: slot, machine: hint_machine(face, size, self.hinting_)?))?
+        }
+        guard var machine = core.replace(&self.fitted_[at].machine, .none) else { return .ok(.none) }
+        let mask = rasterize_hinted(face, id, &machine, phase)
+        self.fitted_[at].machine = .some(consume machine)
+        // Instructions that tear a glyph apart leave it unfitted.
+        guard case .ok(let result) = mask else { return .ok(.none) }
+        return .ok(.some(result))
+    }
+    mutating func glyph(_ face: borrowing FontFace, _ id: Int, _ key: Int, _ px: Int, _ py: Int,
+        _ sideways: Bool, _ size: f64, _ style: StyleSpan, _ linear: Transform, _ cacheable: Bool, _ slot: Int)
+        -> Result<GlyphMask, ShapeError> {
+        if cacheable, let hit = self.masks_.get(key) {
+            let result = hit.pointee
+            self.hits += 1
+            return .ok(result.mask)
+        }
+        self.misses += 1
+        let slant = if sideways { Transform(yx: 0.2) } else { Transform(xy: -0.2) }
+        let phase: Point = [f64(px) / f64(phase_count), f64(py) / f64(phase_count)]
+        var fitted: GlyphMask? = .none
+        // Slanting a fitted glyph would undo the fit.
+        if slot >= 0 && !style.italic { fitted = self.fitted(face, id, slot, size, phase)? }
+        let raw = if let ready = fitted { ready } else {
+            rasterize(face, id, size: size, phase_x: phase[0], phase_y: phase[1], sideways: sideways,
+                transform: if style.italic { slant.then(linear) } else { linear })?
+        }
+        let mask = if style.bold { expanded_mask(raw, core.min(32.0, size / 36.0))? } else { raw }
+        if cacheable { self.keep(key, mask)? }
+        return .ok(mask)
+    }
+    // Images ignore synthetic bold and italic.
+    mutating func picture(_ face: borrowing FontFace, _ glyph: BitmapGlyph, _ key: Int, _ size: f64, _ phase: Point,
+        _ linear: Transform, _ snap: Bool, _ cacheable: Bool) -> Result<GlyphMask, ShapeError> {
+        if cacheable, let hit = self.masks_.get(key) {
+            let result = hit.pointee
+            self.hits += 1
+            return .ok(result.mask)
+        }
+        self.misses += 1
+        let mask = bitmap_mask(face, glyph, size, phase, linear, snap)?
+        if cacheable { self.keep(key, mask)? }
+        return .ok(mask)
+    }
+    // A key of -1 disables reuse of this picture.
+    mutating func painting(_ face: borrowing FontFace, _ id: Int, _ key: Int, _ size: f64, _ phase: Point, _ sideways: Bool,
+        _ style: StyleSpan, _ linear: Transform, _ ink: Ink, _ cacheable: Bool) -> Result<Painting?, ShapeError> {
+        if cacheable, let hit = self.masks_.get(key) {
+            let result = hit.pointee
+            // An outline shares the key when the font has no graph for this glyph.
+            if let _ = result.mask.color { self.hits += 1; return .ok(.some(Painting(mask: result.mask, key: key))) }
+            return .ok(.none)
+        }
+        let scale = size / f64(face.units_per_em())
+        let slant = if sideways { Transform(yx: 0.2) } else { Transform(xy: -0.2) }
+        let matrix = if sideways { Transform(xx: 0.0, xy: scale, yx: scale, yy: 0.0) } else { Transform(xx: scale, yy: -scale) }
+        let place = matrix.then(if style.italic { slant.then(linear) } else { linear }).then(Transform(tx: phase[0], ty: phase[1]))
+        guard let painted = face.painted_glyph(id, place, style.palette, ink, &self.documents_)? else { return .ok(.none) }
+        self.misses += 1
+        let reusable = cacheable && !painted.inked && style.palette == 0
+        if reusable { self.keep(key, painted.mask)? }
+        return .ok(.some(Painting(mask: painted.mask, key: if reusable { key } else { -1 })))
+    }
+    mutating func keep(_ key: Int, _ mask: borrowing GlyphMask) -> Result<(), ShapeError> {
+        var cost = mask_entry_cost + mask.width * mask.height
+        if let _ = mask.color { cost += mask.width * mask.height * 4 }
+        let result = CachedMask(mask: mask, cost: cost)
+        if cost <= self.budget_ {
+            if self.used_ > self.budget_ - cost {
+                self.masks_.clear()
+                self.used_ = 0
+            }
+            switch self.masks_.try_insert(key, result) {
+                case .err(_):
+                    return .err(failure(.allocation, 0))
+                case .ok(_):
+                    self.used_ += cost
+            }
+        }
+        return .ok(())
+    }
+}
+func same_face(_ a: borrowing FontFace, _ b: borrowing FontFace) -> Bool {
+    if a.collection_index_ != b.collection_index_ || a.axis_count() != b.axis_count() { return false }
+    for i in 0..<a.axis_count() {
+        if a.coordinate(i) != b.coordinate(i) { return false }
+    }
+    return same_font(a, b)
+}
+// Instances of one font share its bytes.
+func same_font(_ a: borrowing FontFace, _ b: borrowing FontFace) -> Bool {
+    if a.collection_index_ != b.collection_index_ { return false }
+    let aa = a.bytes()
+    let bb = b.bytes()
+    // Both immutable buffers stay owned throughout the identity comparison.
+    unsafe {
+        let x: *u8 = &aa[0]
+        let y: *u8 = &bb[0]
+        return x == y
+    }
+}
+func mask_key(_ id: Int, _ slot: Int, _ px: Int, _ py: Int, _ sideways: Bool) -> Int {
+    // OpenType glyph IDs occupy 16 bits. Keep face and subpixel phase in disjoint bits.
+    return (((slot * 65536 + id) * phase_count + px) * phase_count + py) * 2 + (if sideways { 1 } else { 0 })
+}
+// Hinting applies to upright text that isn't scaled or rotated, and puts its glyphs on whole pixels.
+public func renderer(cache_bytes: Int = default_cache_bytes, hinting: Hinting = .none) -> Result<Renderer, ShapeError> {
+    if cache_bytes < 0 {
+        return .err(failure(.limit, 0))
+    }
+    let a = core.system_allocator()
+    guard let masks = core.try_hash_map<Int, CachedMask>(capacity: 0, allocator: a) else {
+        return .err(failure(.allocation, 0))
+    }
+    return .ok(
+        Renderer(masks_: consume masks, faces_: allocate<RasterFace>(4, a)?, budget_: cache_bytes, documents_: svg_cache()?,
+            hinting_: hinting, fitted_: allocate<FittedFace>(0, a)?)
+    )
+}
+public func prepare_display(_ renderer: inout Renderer, _ p: borrowing Paragraph)
+    -> Result<DisplayList, ShapeError> {
+    return renderer.display(p)
+}
+extension Renderer {
+    // Drop faces unused by the next paragraph before assigning new face IDs.
+    // Previously returned display lists own their masks and remain valid.
+    private func retired_face(_ p: borrowing Paragraph) -> Bool {
+        for face in self.faces_.span() {
+            var found = false
+            for run in p.runs.span() {
+                if face.size == run.size && same_face(face.face, run.shape.face) {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return true
+            }
+        }
+        return false
+    }
+    // Highlights are sorted and do not overlap. The ink is the paint color of text without its own.
+    // Set split for a gradient fill, so that a highlight stays apart from the text beside it.
+    public mutating func display(_ p: borrowing Paragraph, transform: Transform = Transform(),
+        highlights: core.Array<Highlight>? = .none, ink: Ink = Ink(), split: Bool = false,
+        path: TextPath? = .none) -> Result<DisplayList, ShapeError> {
+        if !transform.valid() { return .err(failure(.limit, 0)) }
+        var brush = highlight_brush(p, highlights, ink, transform)?
+        brush.split = split
+        if self.retired_face(p) {
+            self.masks_.clear()
+            self.faces_.truncate(count: 0)
+            self.fitted_.truncate(count: 0)
+            self.used_ = 0
+        }
+        let guide = path_guide(p, path)?
+        var list = display_builder(p.cells.count())?
+        let vertical = p.writing_mode != .horizontal_tb
+        var local = Transform()
+        var placed = transform
+        var linear = Transform(xx: transform.xx, xy: transform.xy, yx: transform.yx, yy: transform.yy)
+        var strokes = [LineStroke(), LineStroke()]
+        var normal = linear.xx == 1.0 && linear.xy == 0.0 && linear.yx == 0.0 && linear.yy == 1.0
+        if let _ = guide { normal = false }
+        for run in p.runs.span() {
+            let scale = run.size / f64(run.shape.face.units_per_em())
+            let slot = self.face_slot(run.shape.face, run.size)?
+            let cacheable = normal && slot >= 0
+            let layered = run.shape.face.has_color_layers()
+            let pictured = run.shape.face.has_bitmaps()
+            let graphed = run.shape.face.has_color_paints()
+            var pen_x = 0
+            var pen_y = 0
+            brush.begin(p, run)?
+            for i in 0..<run.shape.glyphs.count() {
+                let g = run.shape.glyphs[i]
+                if let curve = guide, i == 0 || run.shape.glyphs[i - 1].cluster.start != g.cluster.start {
+                    let half = f64(cluster_advance(run.shape, i)) * scale * 0.5
+                    local = curve.cluster(run.x + f64(pen_x) * scale + half, half)
+                    placed = local.then(transform)
+                    linear = Transform(xx: placed.xx, xy: placed.xy, yx: placed.yx, yy: placed.yy)
+                    brush.aim(placed, true)
+                }
+                let style = painted_style(p, run, g.cluster.start)
+                if !run.generated() { brush.cluster(p, run.source.start + g.cluster.start, run.source.start + g.cluster.end)? }
+                if let size = run.object {
+                    if let object = style.object, let image = object.image {
+                        let box = object_bounds(run, size, vertical)
+                        var corner = Transform(xx: box.width / f64(image.width), yy: box.height / f64(image.height), tx: box.x, ty: box.y)
+                            .then(placed)
+                        if normal { corner.tx = core.floor(corner.tx + 0.5); corner.ty = core.floor(corner.ty + 0.5) }
+                        brush.add(&list, image_mask(image.pixels, corner, false)?, 0, 0, -1, run.face_index, style.ink, true)?
+                    }
+                    continue
+                }
+                let dx = f64(pen_x + g.x_offset) * scale
+                let dy = f64(pen_y + g.y_offset) * scale
+                let x = run.x + (if run.sideways { dy } else { dx })
+                let y = run.y + (if run.sideways { dx } else { -dy })
+                let origin = placed.apply([x, y])
+                if !(core.abs(origin[0]) <= f64(max_surface_pixels) && core.abs(origin[1]) <= f64(max_surface_pixels)) {
+                    return .err(failure(.limit, run.source.start))
+                }
+                var image: BitmapGlyph? = .none
+                if pictured { image = run.shape.face.bitmap_glyph(g.id, run.size * transform.magnification())? }
+                if let picture = image {
+                    let snap = normal && !run.sideways
+                    let turn = if run.sideways { Transform(xx: 0.0, xy: -1.0, yx: 1.0, yy: 0.0).then(linear) } else { linear }
+                    let shift = if snap { 0.5 } else { 0.0 }
+                    let left = Int(core.floor(origin[0] + shift))
+                    let top = Int(core.floor(origin[1] + shift))
+                    let phase: Point = if snap { [0.0, 0.0] } else { [origin[0] - f64(left), origin[1] - f64(top)] }
+                    // A glyph with an image never draws an outline at this size, so the key stays unique.
+                    let key = mask_key(g.id, slot, 0, 0, false) * 8
+                    let mask = self.picture(run.shape.face, picture, key, run.size, phase, turn, snap, cacheable && snap)?
+                    brush.add(&list, mask, left, top, if cacheable && snap { key } else { -1 }, run.face_index,
+                        style.ink, true)?
+                }
+                let ix = Int(core.floor(origin[0]))
+                let iy = Int(core.floor(origin[1]))
+                let px = Int(core.floor((origin[0] - f64(ix)) * f64(phase_count)))
+                let py = Int(core.floor((origin[1] - f64(iy)) * f64(phase_count)))
+                var drawing: Painting? = .none
+                if graphed {
+                    let key = mask_key(g.id, slot, px, py, run.sideways) * 8 + (if style.italic { 2 } else { 0 })
+                    var text_ink = ink
+                    if let own = style.ink { text_ink = own }
+                    drawing = self.painting(run.shape.face, g.id, key, run.size, [f64(px) / f64(phase_count),
+                        f64(py) / f64(phase_count)], run.sideways, style, linear, text_ink, cacheable && style.palette == 0)?
+                }
+                if let picture = drawing { brush.add(&list, picture.mask, ix, iy, picture.key, run.face_index, style.ink, true)? }
+                var layers: ColorGlyph? = .none
+                if layered { layers = run.shape.face.color_glyph(g.id)? }
+                var drawn = style
+                var count = 1
+                if let _ = image { count = 0 }
+                if let _ = drawing { count = 0; layers = .none }
+                if let stack = layers {
+                    count = stack.count
+                    // Emboldening each layer would spread its color over the neighboring ones.
+                    drawn.bold = false
+                    if list.stamps.count() + count > max_color_stamps { return .err(failure(.limit, run.source.start)) }
+                }
+                var left = ix
+                var top = iy
+                var across = px
+                var down = py
+                var fit = self.hinting_ != .none && normal && !run.sideways
+                if let _ = layers { fit = false }
+                if fit {
+                    top = Int(core.floor(origin[1] + 0.5))
+                    down = 0
+                    if self.hinting_ == .full { left = Int(core.floor(origin[0] + 0.5)); across = 0 }
+                }
+                for n in 0..<count {
+                    var id = g.id
+                    var ink = style.ink
+                    var fixed = false
+                    if let stack = layers {
+                        let layer = run.shape.face.color_layer(stack.first + n, style.palette)?
+                        id = layer.glyph
+                        if let own = layer.ink { ink = .some(own); fixed = true }
+                    }
+                    let key = mask_key(id, slot, across, down, run.sideways) * 8 +
+                        (if drawn.bold { 1 } else { 0 }) + (if drawn.italic { 2 } else { 0 }) + (if fit { 4 } else { 0 })
+                    let mask = self.glyph(run.shape.face, id, key, across, down, run.sideways, run.size,
+                        drawn, linear, cacheable, if fit { slot } else { -1 })?
+                    brush.add(&list, mask, left, top, if cacheable { key } else { -1 }, run.face_index, ink, fixed)?
+                }
+                // A line belongs to the text below, not to its reading.
+                if let _ = run.ruby { drawn.underline = false; drawn.strikethrough = false }
+                let before = if vertical && !run.sideways { -pen_y } else { pen_x }
+                pen_x += g.x_advance
+                pen_y += g.y_advance
+                let after = if vertical && !run.sideways { -pen_y } else { pen_x }
+                if (drawn.underline || drawn.strikethrough) && after > before {
+                    let start = if vertical { run.y } else { run.x }
+                    let a = core.floor(start + f64(before) * scale + 0.5)
+                    let b = core.floor(start + f64(after) * scale + 0.5)
+                    for strike in [false, true] {
+                        if !(if strike { drawn.strikethrough } else { drawn.underline }) { continue }
+                        let kind = if strike { LineStyle.solid } else { drawn.underline_style }
+                        let across = line_across(run, vertical, strike)
+                        let n = if strike { 1 } else { 0 }
+                        let joined = strokes[n].continues(a, across.0, across.1, kind, 1.0)
+                        strokes[n] = LineStroke(style: kind, origin: if joined { strokes[n].origin } else { a }, end: b,
+                            cross: across.0, thickness: across.1)
+                        let mark = stroke_mask(strokes[n], a, b, vertical, placed, guide, local)?
+                        var color = style.ink
+                        var fixed = false
+                        if !strike, let own = style.underline_ink { color = .some(own); fixed = true }
+                        brush.add(&list, mark, 0, 0, -1, run.face_index, color, fixed)?
+                    }
+                }
+            }
+        }
+        let plain = finish_display(consume list)?
+        let layout = Paragraph(styles: p.styles, writing_mode: p.writing_mode, size: p.size, lines: p.lines, runs: p.runs,
+            elided: p.elided, cells: p.cells)
+        // Boxes behind the lines would not follow a curve, so effects use the ink of bent text.
+        if let _ = guide { return .ok(DisplayList(stamps: plain.stamps, ink: plain.ink)) }
+        return .ok(DisplayList(stamps: plain.stamps, ink: plain.ink, paragraph: .some(layout), transform: transform))
+    }
+}
+
+// Look up paint at the source cluster, without breaking ligatures or cursive joins.
+func style_at(_ p: borrowing Paragraph, _ at: Int) -> StyleSpan {
+    if let spans = p.styles {
+        var lo = 0
+        var hi = spans.count()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if spans[mid].range.end <= at { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < spans.count() && spans[lo].range.start <= at { return spans[lo] }
+    }
+    return StyleSpan(range: text.ByteRange(start: at, end: at))
+}
+
+struct DisplayBuilder {
+    var stamps: core.Buffer<MaskStamp>
+    var xmin: Int = 0
+    var ymin: Int = 0
+    var xmax: Int = 0
+    var ymax: Int = 0
+    func unique_key() -> Int { return -1 - self.stamps.count() }
+    mutating func add(_ mask: borrowing GlyphMask, _ x: Int, _ y: Int, _ key: Int, _ face_index: Int,
+        _ ink: Ink?) -> Result<(), ShapeError> {
+        if mask.width == 0 || mask.height == 0 { return .ok(()) }
+        let left = x + mask.left
+        let top = y + mask.top
+        if self.stamps.count() == 0 {
+            self.xmin = left
+            self.xmax = left
+            self.ymin = top
+            self.ymax = top
+        }
+        self.xmin = core.min(self.xmin, left)
+        self.ymin = core.min(self.ymin, top)
+        self.xmax = core.max(self.xmax, left + mask.width)
+        self.ymax = core.max(self.ymax, top + mask.height)
+        return append(&self.stamps, MaskStamp(mask: mask, x: x, y: y, key: key, face_index: face_index, ink: ink))
+    }
+}
+func display_builder(_ capacity: Int) -> Result<DisplayBuilder, ShapeError> {
+    return .ok(DisplayBuilder(stamps: allocate<MaskStamp>(capacity, core.system_allocator())?))
+}
+func finish_display(_ list: DisplayBuilder) -> Result<DisplayList, ShapeError> {
+    let bounds = Rect(x: f64(list.xmin), y: f64(list.ymin),
+        width: f64(list.xmax - list.xmin), height: f64(list.ymax - list.ymin))
+    var owned = consume list
+    let stamps = core.replace(&owned.stamps, allocate<MaskStamp>(0, core.system_allocator())?)
+    return .ok(DisplayList(stamps: freeze(consume stamps)?, ink: bounds))
+}
+public func paint(
+    _ display: borrowing DisplayList,
+    into surface: WriteSpan<u8>,
+    width: Int,
+    height: Int,
+    stride: Int,
+    x: Int = 0,
+    y: Int = 0,
+    ink: Ink = Ink()
+) -> Result<(), ShapeError> {
+    if x < -max_surface_pixels || x > max_surface_pixels || y < -max_surface_pixels ||
+        y > max_surface_pixels {
+        return .err(failure(.limit, 0))
+    }
+    for stamp in display.stamps.span() {
+        var color = ink
+        if let override = stamp.ink { color = override }
+        composite(
+            stamp.mask,
+            into: inout surface[0..<surface.count],
+            width: width,
+            height: height,
+            stride: stride,
+            x: x + stamp.x,
+            y: y + stamp.y,
+            ink: color
+        )?
+    }
+    return .ok(())
+}

@@ -1,0 +1,4 @@
+import test
+
+@test
+func long_random_input_is_safe() { for seed in 1...4 { random_input(u64(seed) * 7919, 2000) } }

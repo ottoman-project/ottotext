@@ -1,0 +1,77 @@
+import core
+import text
+
+const max_combined_digits: Int = 4
+const combine_all: Int = -1
+
+func ascii_digit(_ u: Unit) -> Bool { return u.code >= 48 && u.code <= 57 && u.end == u.start + 1 }
+
+// In columns, set short horizontal text upright in the space of one character. The text becomes
+// one unit, so lines, carets and justification treat it like an ideograph.
+func combine_units(_ input: text.View, _ fonts: ReadSpan<FontFace>, _ units: inout core.Buffer<Unit>) -> Result<(), ShapeError> {
+    var out = 0
+    var i = 0
+    while i < units.count() {
+        var u = units[i]
+        var end = i + 1
+        let all = u.combine == combine_all
+        if u.combine != 0 && u.level % 2 == 0 && !u.skip && !u.hard && u.bidi != bidi_ws && (all || ascii_digit(u)) {
+            while end < units.count() {
+                let v = units[end]
+                if v.style_boundary || v.skip || v.hard || v.level != u.level || (!all && !ascii_digit(v)) { break }
+                end += 1
+            }
+            if !all && end - i > u.combine {
+                while i < end { units[out] = units[i]; out += 1; i += 1 }
+                continue
+            }
+            while end > i + 1 && units[end - 1].bidi == bidi_ws { end -= 1 }
+            let last = units[end - 1]
+            u.end = last.end
+            u.can_break = last.can_break
+            u.hyphen = false
+            u.upright = true
+            u.probe_vertical = false
+            u.combined = u.size
+            let face = choose_face(fonts, u.preferred, split_text(input, u.start, u.end)?)?
+            if face >= 0 { u.face = face }
+        }
+        units[out] = u
+        out += 1
+        i = end
+    }
+    units.truncate(count: out)
+    return .ok(())
+}
+func fit_combined(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ k: Int) -> Result<(), ShapeError> {
+    let u = work.units[k]
+    let plan = worker_index(&work, fonts, u)?
+    let shape = work.plans[plan].worker.shape_with_cache(split_text(input, u.start, u.end)?, allow_gpu: false, source_offset: u.start)?
+    let em = f64(shape.face.units_per_em())
+    work.units[k].size = u.combined * core.min(1.0, em / core.max(1.0, f64(shape.advance)))
+    return .ok(())
+}
+func combined_shape(_ u: Unit, _ shape: borrowing ShapedRun) -> Result<ShapedRun, ShapeError> {
+    let em = f64(shape.face.units_per_em())
+    let block = Int(core.floor(em * u.combined / u.size + 0.5))
+    // Ideographs reach from 0.12 below the baseline to 0.88 above it.
+    var height = if (scalar_props(u.code).flags & flag_east) != 0 { em * 0.76 } else { em * 0.7 }
+    if (scalar_props(u.code).flags & flag_east) == 0 && shape.face.has_table(tag("OS/2")) {
+        let os = shape.face.table(tag("OS/2"))?
+        if os.u16(0)? >= 2 {
+            let capitals = f64(os.i16(88)?)
+            if capitals > em * 0.4 && capitals < em { height = capitals }
+        }
+    }
+    let drop = (block + Int(height)) / 2
+    var glyphs = allocate<Glyph>(shape.glyphs.count(), core.system_allocator())?
+    var pen = -(shape.advance / 2)
+    for i in 0..<shape.glyphs.count() {
+        let g = shape.glyphs[i]
+        append(&glyphs, Glyph(id: g.id, cluster: text.ByteRange(start: 0, end: u.end - u.start), x_advance: 0,
+            y_advance: if i + 1 == shape.glyphs.count() { -block } else { 0 }, x_offset: pen + g.x_offset, y_offset: g.y_offset - drop,
+            missing: g.missing))?
+        pen += g.x_advance
+    }
+    return .ok(ShapedRun(backend: shape.backend, face: shape.face, glyphs: freeze(consume glyphs)?, advance: block))
+}

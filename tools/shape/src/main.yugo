@@ -1,0 +1,267 @@
+import core
+import io
+import system
+import text
+import ottotext
+
+func run() -> Int uses system.Environment, system.Files {
+    let allocator = core.system_allocator()
+    switch system.Environment.arguments(allocator: allocator) {
+        case .err(let error):
+            io.eprint_line(error)
+            return 1
+        case .ok(let args):
+            if args.count() < 3 {
+                io.eprint_line(
+                    "usage: ottoshape FONT TEXT [--script latn|arab|hebr|cyrl|hani|kana|hang|deva|beng|orya|thai|khmr|sinh|tibt|...] [--direction ltr|rtl|ttb] [--language 'TAG '] [--face-index N] [--no-liga] [--features TAG[START:END]=N] [--variations TAG=VALUE] [--instance N] [--gpu-shaping] [--png FILE]"
+                )
+                return 2
+            }
+            var typography = ottotext.typography_options()
+            var script = ottotext.Script.arabic
+            var direction: ottotext.Direction? = .none
+            var index = 0
+            var png_path = text.literal("")
+            var shaping = ottotext.ShapingMode.cpu
+            var liga = true
+            var language = 0
+            var option = 3
+            while option < args.count() {
+                switch text.validate(args[option].span()) {
+                    case .err(_):
+                        return 2
+                    case .ok(let flag):
+                        if ottotext.typography_flag(flag) {
+                            option += 1
+                            guard option < args.count(), case .ok(let value) = text.validate(args[option].span()),
+                                case .ok(_) = typography.set(flag, value) else { return 2 }
+                        } else if text.equal(flag, text.literal("--gpu-shaping")) {
+                            shaping = .gpu
+                        } else if text.equal(flag, text.literal("--no-liga")) {
+                            liga = false
+                        } else if text.equal(flag, text.literal("--png")) {
+                            option += 1
+                            if option >= args.count() {
+                                return 2
+                            }
+                            switch text.validate(args[option].span()) {
+                                case .err(_):
+                                    return 2
+                                case .ok(let out):
+                                    png_path = out
+                            }
+                        } else if text.equal(flag, text.literal("--direction")) {
+                            option += 1
+                            guard option < args.count(), case .ok(let name) = text.validate(args[option].span()) else { return 2 }
+                            if text.equal(name, text.literal("ttb")) { direction = .some(.ttb) }
+                            else if text.equal(name, text.literal("ltr")) { direction = .some(.ltr) }
+                            else if text.equal(name, text.literal("rtl")) { direction = .some(.rtl) }
+                            else { return 2 }
+                        } else if text.equal(flag, text.literal("--script")) {
+                            option += 1
+                            if option >= args.count() {
+                                return 2
+                            }
+                            switch text.validate(args[option].span()) {
+                                case .err(_):
+                                    return 2
+                                case .ok(let name):
+                                    if text.equal(name, text.literal("latn")) {
+                                        script = .latin
+                                    } else if text.equal(name, text.literal("arab")) {
+                                        script = .arabic
+                                    } else if text.equal(name, text.literal("hebr")) {
+                                        script = .hebrew
+                                    } else if text.equal(name, text.literal("thai")) {
+                                        script = .thai
+                                    } else if text.equal(name, text.literal("beng")) {
+                                        script = .bengali
+                                    } else if text.equal(name, text.literal("taml")) {
+                                        script = .tamil
+                                    } else if text.equal(name, text.literal("gujr")) {
+                                        script = .gujarati
+                                    } else if text.equal(name, text.literal("guru")) {
+                                        script = .gurmukhi
+                                    } else if text.equal(name, text.literal("telu")) {
+                                        script = .telugu
+                                    } else if text.equal(name, text.literal("knda")) {
+                                        script = .kannada
+                                    } else if text.equal(name, text.literal("mlym")) {
+                                        script = .malayalam
+                                    } else if text.equal(name, text.literal("khmr")) {
+                                        script = .khmer
+                                    } else if text.equal(name, text.literal("mymr")) {
+                                        script = .myanmar
+                                    } else if text.equal(name, text.literal("orya")) {
+                                        script = .odia
+                                    } else if text.equal(name, text.literal("syrc")) {
+                                        script = .syriac
+                                    } else if text.equal(name, text.literal("thaa")) {
+                                        script = .thaana
+                                    } else if text.equal(name, text.literal("laoo")) {
+                                        script = .lao
+                                    } else if text.equal(name, text.literal("cyrl")) {
+                                        script = .cyrillic
+                                    } else if text.equal(name, text.literal("hani")) {
+                                        script = .han
+                                    } else if text.equal(name, text.literal("kana")) {
+                                        script = .kana
+                                    } else if text.equal(name, text.literal("hang")) {
+                                        script = .hangul
+                                    } else if text.equal(name, text.literal("deva")) {
+                                        script = .devanagari
+                                    } else if case .ok(let wanted) = ottotext.opentype_tag(name), let found = ottotext.universal_script_for(wanted) {
+                                        script = found
+                                    } else {
+                                        return 2
+                                    }
+                            }
+                        } else if text.equal(flag, text.literal("--face-index")) {
+                            option += 1
+                            if option >= args.count() || args[option].count() == 0 {
+                                return 2
+                            }
+                            for digit in args[option].span() {
+                                if digit < 48 || digit > 57 || index > 4096 {
+                                    return 2
+                                }
+                                index = index * 10 + Int(digit) - 48
+                            }
+                        } else if text.equal(flag, text.literal("--language")) {
+                            option += 1
+                            if option >= args.count() || args[option].count() != 4 {
+                                io.eprint_line("language needs a four-byte OpenType tag")
+                                return 2
+                            }
+                            language = 0
+                            for byte in args[option].span() {
+                                if byte < 32 || byte > 126 {
+                                    return 2
+                                }
+                                language = language * 256 + Int(byte)
+                            }
+                        } else {
+                            io.eprint_line("unknown option")
+                            return 2
+                        }
+                }
+                option += 1
+            }
+            let path = text.validate(args[1].span())
+            let input = text.validate(args[2].span())
+            switch path {
+                case .err(let error):
+                    io.eprint_line(error)
+                    return 2
+                case .ok(let path):
+                    switch input {
+                        case .err(let error):
+                            io.eprint_line(error)
+                            return 2
+                        case .ok(let input):
+                            switch io.read_file(
+                                path,
+                                max_bytes: ottotext.max_font_bytes,
+                                allocator: allocator
+                            ) {
+                                case .err(let error):
+                                    io.eprint_line(error)
+                                    return 1
+                                case .ok(let bytes):
+                                    return shape(
+                                        consume bytes,
+                                        input,
+                                        liga,
+                                        language,
+                                        script, direction ?? (if ottotext.script_is_right_to_left(script) { .rtl } else { .ltr }),
+                                        index,
+                                        png_path, shaping, &typography
+                                    )
+                            }
+                    }
+            }
+    }
+}
+
+func shape(
+    _ bytes: core.Buffer<u8>,
+    _ input: text.View,
+    _ liga: Bool,
+    _ language: Int,
+    _ script: ottotext.Script, _ direction: ottotext.Direction,
+    _ index: Int,
+    _ png_path: text.View, _ shaping: ottotext.ShapingMode, _ typography: inout ottotext.TypographyOptions
+) -> Int uses system.Files {
+    switch ottotext.load_face(consume bytes, index: index) {
+        case .err(let error):
+            io.eprint_line(error)
+            return 1
+        case .ok(let loaded):
+            guard case .ok(let face) = typography.select(loaded) else { io.eprint_line("Invalid font instance"); return 2 }
+            switch ottotext.shape_run(
+                face,
+                input,
+                options: ottotext.ShapeOptions(
+                    shaping: shaping, script: script,
+                    direction: direction,
+                    language_tag: language,
+                    standard_ligatures: liga
+                ), features: typography.take_features()
+            ) {
+                case .err(let error):
+                    io.eprint_line(error)
+                    return 1
+                case .ok(let run):
+                    if shaping == .gpu {
+                        io.eprint_line("Shaping backend \(run.backend)")
+                    }
+                    if text.byte_count(png_path) > 0 {
+                        switch ottotext.render_run(run, size: 54.0) {
+                            case .err(let e):
+                                io.eprint_line(e)
+                                return 1
+                            case .ok(let image):
+                                switch ottotext.encode_png(
+                                    image.rgba.span(),
+                                    width: image.width,
+                                    height: image.height
+                                ) {
+                                    case .err(let e):
+                                        io.eprint_line(e)
+                                        return 1
+                                    case .ok(let png):
+                                        switch io.write_file(
+                                            png_path,
+                                            png.span(),
+                                            mode: .truncate,
+                                            allocator: core.system_allocator()
+                                        ) {
+                                            case .err(let e):
+                                                io.eprint_line(e)
+                                                return 1
+                                            case .ok(_):
+                                                return 0
+                                        }
+                                }
+                        }
+                    }
+                    io.print_line("[")
+                    var first = true
+                    for glyph in run.glyphs.span() {
+                        if !first {
+                            io.print_line(",")
+                        }
+                        first = false
+                        io.print_line(
+                            "{\"g\":\(glyph.id),\"cl\":\(glyph.cluster.start),\"end\":\(glyph.cluster.end),\"ax\":\(glyph.x_advance),\"ay\":\(glyph.y_advance),\"dx\":\(glyph.x_offset),\"dy\":\(glyph.y_offset),\"missing\":\(glyph.missing)}"
+                        )
+                    }
+                    io.print_line("]")
+                    return 0
+            }
+    }
+}
+
+func main() -> Int {
+    return run()
+}

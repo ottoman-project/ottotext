@@ -1,0 +1,681 @@
+import core
+
+struct SvgState {
+    var fill: SvgPaint = SvgPaint(kind: paint_color)
+    var stroke: SvgPaint = SvgPaint()
+    var color: SvgPaint = SvgPaint(kind: paint_current)
+    var fill_opacity: f64 = 1.0
+    var stroke_opacity: f64 = 1.0
+    var width: f64 = 1.0
+    var cap: Int = 0
+    var join: Int = 0
+    var miter: f64 = 4.0
+    var dashes: SvgText = SvgText()
+    var dash_offset: f64 = 0.0
+    var even_odd: Bool = false
+    var clip_even_odd: Bool = false
+    var visible: Bool = true
+    var view: Point
+    // Only shapes count inside a clip path, not their colors.
+    let clipping: Bool = false
+    var used: Bool = false
+    var size: Point? = .none
+}
+struct SvgFigure {
+    let commands: core.Buffer<PathCommand>
+    // The corners of the shape without its stroke.
+    let box: [f64; 4]
+}
+struct SvgLayer {
+    var canvas: core.Buffer<u8>
+    let clip: GlyphMask?
+}
+const element_other: Int = 0
+const element_group: Int = 1
+const element_view: Int = 2
+const element_symbol: Int = 3
+const element_use: Int = 4
+const element_image: Int = 5
+const element_shape: Int = 6
+const max_svg_links: Int = 16
+
+func svg_number(_ d: ReadSpan<u8>, _ attributes: ReadSpan<SvgAttribute>, _ name: StaticString, _ whole: f64, _ other: f64 = 0.0) -> f64 {
+    if let v = svg_length(d, svg_find(d, attributes, name), whole) { return v }
+    return other
+}
+func svg_kind(_ d: ReadSpan<u8>, _ name: SvgText) -> Int {
+    if svg_is(d, name, "path") || svg_is(d, name, "circle") || svg_is(d, name, "ellipse") || svg_is(d, name, "rect") ||
+        svg_is(d, name, "line") || svg_is(d, name, "polygon") || svg_is(d, name, "polyline") { return element_shape }
+    if svg_is(d, name, "g") || svg_is(d, name, "a") || svg_is(d, name, "switch") { return element_group }
+    if svg_is(d, name, "use") { return element_use }
+    if svg_is(d, name, "svg") { return element_view }
+    if svg_is(d, name, "symbol") { return element_symbol }
+    return if svg_is(d, name, "image") { element_image } else { element_other }
+}
+func common_box(_ a: PixelBox?, _ b: PixelBox?) -> PixelBox? {
+    guard let x = a else { return b }
+    guard let y = b else { return a }
+    return .some(PixelBox(left: core.max(x.left, y.left), top: core.max(x.top, y.top), right: core.min(x.right, y.right),
+        bottom: core.min(x.bottom, y.bottom)))
+}
+func box_place(_ box: [f64; 4]) -> Transform {
+    return Transform(xx: box[2] - box[0], yy: box[3] - box[1], tx: box[0], ty: box[1])
+}
+
+extension GlyphPainter {
+    func svg_named(_ part: SvgText) -> Int {
+        guard let document = self.svg else { return -1 }
+        return document.node(svg_hash(self.source.data, part))
+    }
+    func svg_target(_ part: SvgText) -> Int {
+        let d = self.source.data
+        guard let name = svg_link_name(d, part) else { return -1 }
+        return self.svg_named(name)
+    }
+    func svg_at(_ node: Int) -> Int {
+        guard let document = self.svg else { return 0 }
+        return document.nodes[node].at
+    }
+    func svg_open(_ at: Int, _ attributes: inout core.Buffer<SvgAttribute>) -> Result<SvgTag?, ShapeError> {
+        let d = self.source.data
+        if let document = self.svg { return svg_styled(d, document.rules.span(), at, &attributes) }
+        let none = allocate<SvgRule>(0, core.system_allocator())?
+        return svg_styled(d, none.span(), at, &attributes)
+    }
+
+    func svg_paint(_ part: SvgText) -> SvgPaint? {
+        let d = self.source.data
+        if svg_is(d, part, "none") { return .some(SvgPaint()) }
+        if svg_is(d, part, "currentColor") || svg_is(d, part, "currentcolor") || svg_starts(d, part.first, "context-") {
+            return .some(SvgPaint(kind: paint_current))
+        }
+        if svg_starts(d, part.first, "url(") {
+            var p = part.first
+            while p < part.end && d[p] != 41 { p += 1 }
+            var spare = SvgPaint()
+            if let other = self.svg_paint(svg_trim(d, SvgText(first: core.min(p + 1, part.end), end: part.end))) { spare = other }
+            return .some(SvgPaint(kind: paint_server, color: spare.color, node: self.svg_target(part), fallback: spare.kind))
+        }
+        if svg_starts(d, part.first, "var(") {
+            // Fonts name the entries of their palette --color0 and so on, with a color for when there is none.
+            var p = part.first + 4
+            while p < part.end && d[p] <= 32 { p += 1 }
+            var comma = p
+            while comma < part.end && d[comma] != 44 { comma += 1 }
+            if svg_starts(d, p, "--color") {
+                var index = 0
+                p += 7
+                while p < part.end && d[p] >= 48 && d[p] <= 57 && index < 65536 { index = index * 10 + Int(d[p]) - 48; p += 1 }
+                if self.face.has_table(tag("CPAL")), case .ok(let own) = palette_color(self.face, index, self.palette) {
+                    return .some(SvgPaint(kind: paint_color, color: [f64(own.red), f64(own.green), f64(own.blue), f64(own.alpha)]))
+                }
+            }
+            if comma >= part.end { return .none }
+            return self.svg_paint(svg_trim(d, SvgText(first: comma + 1, end: core.max(comma + 1, part.end - 1))))
+        }
+        guard let color = svg_color(d, part) else { return .none }
+        return .some(SvgPaint(kind: paint_color, color: color))
+    }
+    func svg_inherit(_ state: inout SvgState, _ attributes: ReadSpan<SvgAttribute>) {
+        let d = self.source.data
+        let whole = core.sqrt((state.view[0] * state.view[0] + state.view[1] * state.view[1]) * 0.5)
+        for a in attributes {
+            let v = svg_trim(d, a.value)
+            if v.first >= v.end || svg_is(d, v, "inherit") { continue }
+            if svg_is(d, a.name, "fill") { if let paint = self.svg_paint(v) { state.fill = paint } }
+            else if svg_is(d, a.name, "stroke") { if let paint = self.svg_paint(v) { state.stroke = paint } }
+            else if svg_is(d, a.name, "color") {
+                if let paint = self.svg_paint(v), paint.kind == paint_color { state.color = paint }
+            } else if svg_is(d, a.name, "fill-opacity") { if let n = svg_share(d, v) { state.fill_opacity = n } }
+            else if svg_is(d, a.name, "stroke-opacity") { if let n = svg_share(d, v) { state.stroke_opacity = n } }
+            else if svg_is(d, a.name, "stroke-width") { if let n = svg_length(d, .some(v), whole), n >= 0.0 { state.width = n } }
+            else if svg_is(d, a.name, "stroke-linecap") {
+                state.cap = if svg_is(d, v, "round") { cap_round } else if svg_is(d, v, "square") { cap_square } else { 0 }
+            } else if svg_is(d, a.name, "stroke-linejoin") {
+                state.join = if svg_is(d, v, "round") { join_round } else if svg_is(d, v, "bevel") { join_bevel } else { 0 }
+            } else if svg_is(d, a.name, "stroke-miterlimit") { if let n = svg_length(d, .some(v), 1.0), n >= 1.0 { state.miter = n } }
+            else if svg_is(d, a.name, "stroke-dasharray") { state.dashes = v }
+            else if svg_is(d, a.name, "stroke-dashoffset") { if let n = svg_length(d, .some(v), whole) { state.dash_offset = n } }
+            else if svg_is(d, a.name, "fill-rule") { state.even_odd = svg_is(d, v, "evenodd") }
+            else if svg_is(d, a.name, "clip-rule") { state.clip_even_odd = svg_is(d, v, "evenodd") }
+            else if svg_is(d, a.name, "visibility") { state.visible = svg_is(d, v, "visible") }
+        }
+    }
+
+    mutating func svg_children(_ from: Int, _ state: SvgState, _ place: Transform) -> Result<Int, ShapeError> {
+        let d = self.source.data
+        var scratch = allocate<SvgAttribute>(8, core.system_allocator())?
+        var p = from
+        while true {
+            guard let next = svg_tag(d, p, &scratch)? else { return .ok(d.count) }
+            if next.closing { return .ok(next.next) }
+            p = self.svg_element(next.at, state, place, -1)?
+        }
+    }
+    func svg_step(_ step: Int) -> Int {
+        guard step >= 0, let trail = self.trail else { return -1 }
+        return if step < trail.count() { trail[step] } else { -1 }
+    }
+    // Follow only the branch leading to the requested glyph. A trail index of -1 draws the whole subtree.
+    mutating func svg_element(_ at: Int, _ inherited: SvgState, _ outer: Transform, _ step: Int) -> Result<Int, ShapeError> {
+        let d = self.source.data
+        var attributes = allocate<SvgAttribute>(16, core.system_allocator())?
+        guard let found = self.svg_open(at, &attributes)? else { return .ok(d.count) }
+        let kind = svg_kind(d, found.name)
+        let shown = kind != element_other && (kind != element_symbol || inherited.used)
+        if !(shown || (step >= 0 && self.svg_step(step + 1) >= 0)) || !self.enter(at)? { return svg_skip(d, found) }
+        let limit = self.limit
+        let clip = self.clip
+        let next = self.svg_draw(found, kind, attributes, inherited, outer, if step < 0 { -1 } else { step + 1 })?
+        self.limit = limit
+        self.clip = clip
+        self.leave()
+        return .ok(next)
+    }
+    mutating func svg_draw(_ found: SvgTag, _ kind: Int, _ list: borrowing core.Buffer<SvgAttribute>, _ inherited: SvgState,
+        _ outer: Transform, _ step: Int) -> Result<Int, ShapeError> {
+        let d = self.source.data
+        let attributes = list.span()
+        var state = inherited
+        state.used = false
+        state.size = .none
+        self.svg_inherit(&state, attributes)
+        if let display = svg_find(d, attributes, "display"), svg_is(d, display, "none") { return svg_skip(d, found) }
+        var place = svg_transform(d, svg_find(d, attributes, "transform")).then(outer)
+        var opacity = 1.0
+        if !state.clipping, let value = svg_find(d, attributes, "opacity"), let n = svg_share(d, value) { opacity = n }
+        var figure: SvgFigure? = .none
+        var box: [f64; 4]? = .none
+        if kind == element_shape {
+            let made = svg_figure(d, found.name, attributes, state.view)?
+            box = .some(made.box)
+            figure = .some(consume made)
+        }
+        if let value = svg_find(d, attributes, "clip-path"), svg_starts(d, value.first, "url(") {
+            let node = self.svg_target(value)
+            if node >= 0 && !self.svg_clip(self.svg_at(node), state, place, box)? { return svg_skip(d, found) }
+        }
+        var mask: GlyphMask? = .none
+        if !self.measuring && !state.clipping, let value = svg_find(d, attributes, "mask"), svg_starts(d, value.first, "url(") {
+            let node = self.svg_target(value)
+            if node >= 0 { mask = self.svg_mask(self.svg_at(node), state, place, box)? }
+        }
+        var grouped = opacity < 1.0 && (kind != element_shape || (state.fill.kind != paint_none && state.stroke.kind != paint_none))
+        if let _ = mask { grouped = true }
+        var layer: SvgLayer? = .none
+        if grouped && !self.measuring { layer = .some(self.svg_begin()?) }
+        let share = if grouped { 1.0 } else { opacity }
+
+        var next = found.next
+        if kind == element_view || kind == element_symbol {
+            var size = state.view
+            if let w = svg_length(d, svg_find(d, attributes, "width"), state.view[0]), w > 0.0 { size[0] = w }
+            if let h = svg_length(d, svg_find(d, attributes, "height"), state.view[1]), h > 0.0 { size[1] = h }
+            if let own = inherited.size { size = own }
+            if kind == element_view {
+                var corner = Transform()
+                if let x = svg_length(d, svg_find(d, attributes, "x"), state.view[0]) { corner.tx = x }
+                if let y = svg_length(d, svg_find(d, attributes, "y"), state.view[1]) { corner.ty = y }
+                place = corner.then(place)
+            }
+            state.view = size
+            if let view = svg_box(d, svg_find(d, attributes, "viewBox")) {
+                place = svg_fit(d, view, size[0], size[1], svg_find(d, attributes, "preserveAspectRatio")).then(place)
+                state.view = [view[2], view[3]]
+            }
+        }
+        let inside = self.svg_step(step)
+        if inside >= 0 {
+            next = self.svg_element(inside, state, place, step)?
+        } else if kind == element_group || kind == element_view || kind == element_symbol {
+            if !found.empty { next = self.svg_children(found.next, state, place)? }
+        } else {
+            if let made = borrow figure { self.svg_shape(made.pointee, state, place, share)? }
+            else if kind == element_image { self.svg_picture(list, state, place)? }
+            else if kind == element_use, let link = svg_link(d, attributes) {
+                let node = self.svg_target(link)
+                var shift = Transform()
+                if let x = svg_length(d, svg_find(d, attributes, "x"), state.view[0]) { shift.tx = x }
+                if let y = svg_length(d, svg_find(d, attributes, "y"), state.view[1]) { shift.ty = y }
+                state.used = true
+                if let w = svg_length(d, svg_find(d, attributes, "width"), state.view[0]),
+                    let h = svg_length(d, svg_find(d, attributes, "height"), state.view[1]) { state.size = .some([w, h]) }
+                if node >= 0 { let _ = self.svg_element(self.svg_at(node), state, shift.then(place), -1)? }
+            }
+            next = svg_skip(d, found)?
+        }
+        if let below = core.replace(&layer, .none) { self.svg_end(consume below, mask, opacity)? }
+        return .ok(next)
+    }
+
+    mutating func svg_begin() -> Result<SvgLayer, ShapeError> {
+        self.spend(self.width() * self.height() * 4)?
+        let clip = self.clip
+        self.clip = .none
+        let fresh = blank_mask(self.width() * 4, self.height())?
+        return .ok(SvgLayer(canvas: core.replace(&self.canvas, consume fresh), clip: clip))
+    }
+    mutating func svg_end(_ below: SvgLayer, _ mask: GlyphMask?, _ opacity: f64) -> Result<(), ShapeError> {
+        var layer = consume below
+        self.clip = layer.clip
+        var canvas = core.replace(&layer.canvas, allocate<u8>(0, core.system_allocator())?)
+        let drawn = core.replace(&self.canvas, allocate<u8>(0, core.system_allocator())?)
+        for y in 0..<self.height() {
+            for x in 0..<self.width() {
+                let q = (y * self.width() + x) * 4
+                if drawn[q + 3] == 0 { continue }
+                let cover = mask_at(self.clip, self.box.left + x, self.box.top + y) * mask_at(mask, self.box.left + x, self.box.top + y)
+                if cover == 0 { continue }
+                let color: Color = [f64(drawn[q]), f64(drawn[q + 1]), f64(drawn[q + 2]), f64(drawn[q + 3])]
+                cover_pixel(&canvas, q, color * (f64(cover) * opacity / 65025.0))
+            }
+        }
+        self.canvas = consume canvas
+        return .ok(())
+    }
+    mutating func svg_stencil(_ at: Int, _ state: SvgState, _ outer: Transform, _ box: [f64; 4]?, _ units: StaticString, _ light: Bool)
+        -> Result<GlyphMask?, ShapeError> {
+        let d = self.source.data
+        var attributes = allocate<SvgAttribute>(8, core.system_allocator())?
+        guard let found = self.svg_open(at, &attributes)? else { return .ok(.none) }
+        var own = state
+        self.svg_inherit(&own, attributes.span())
+        var place = if light { outer } else { svg_transform(d, svg_find(d, attributes.span(), "transform")).then(outer) }
+        if let value = svg_find(d, attributes.span(), units), svg_is(d, value, "objectBoundingBox"), let corners = box {
+            place = box_place(corners).then(place)
+        }
+        if self.measuring {
+            if !found.empty { let _ = self.svg_children(found.next, own, place)? }
+            return .ok(.none)
+        }
+        var layer = self.svg_begin()?
+        // A clip path can itself be clipped.
+        var open = true
+        if let value = svg_find(d, attributes.span(), "clip-path"), svg_starts(d, value.first, "url(") {
+            let node = self.svg_target(value)
+            if node >= 0 { open = self.svg_clip(self.svg_at(node), state, place, box)? }
+        }
+        if open && !found.empty { let _ = self.svg_children(found.next, own, place)? }
+        self.clip = layer.clip
+        let canvas = core.replace(&layer.canvas, allocate<u8>(0, core.system_allocator())?)
+        let drawn = core.replace(&self.canvas, consume canvas)
+        var alpha = !light
+        if let value = svg_find(d, attributes.span(), "mask-type") { alpha = svg_is(d, value, "alpha") }
+        var coverage = blank_mask(self.width(), self.height())?
+        for i in 0..<coverage.count() {
+            let q = i * 4
+            coverage[i] = if alpha { drawn[q + 3] }
+                else { u8(Int(f64(drawn[q]) * 0.2126 + f64(drawn[q + 1]) * 0.7152 + f64(drawn[q + 2]) * 0.0722 + 0.5)) }
+        }
+        return .ok(.some(GlyphMask(left: self.box.left, top: self.box.top, width: self.width(), height: self.height(),
+            coverage: freeze(consume coverage)?)))
+    }
+    mutating func svg_clip(_ at: Int, _ state: SvgState, _ place: Transform, _ box: [f64; 4]?) -> Result<Bool, ShapeError> {
+        if !self.enter(at)? { return .ok(false) }
+        let inner = SvgState(view: state.view, clipping: true)
+        let found = self.found
+        let limit = self.limit
+        self.found = .none
+        let stencil = self.svg_stencil(at, inner, place, box, "clipPathUnits", false)?
+        let area = self.found
+        self.found = found
+        self.limit = limit
+        self.leave()
+        if self.measuring {
+            guard let inside = area else { return .ok(false) }
+            self.limit = common_box(limit, .some(inside))
+            return .ok(true)
+        }
+        guard let shape = stencil else { return .ok(false) }
+        return self.narrow(shape)
+    }
+    mutating func svg_mask(_ at: Int, _ state: SvgState, _ place: Transform, _ box: [f64; 4]?) -> Result<GlyphMask?, ShapeError> {
+        if !self.enter(at)? { return .ok(.none) }
+        let stencil = self.svg_stencil(at, SvgState(view: state.view), place, box, "maskContentUnits", true)?
+        self.leave()
+        return .ok(stencil)
+    }
+
+    mutating func svg_shape(_ figure: borrowing SvgFigure, _ state: SvgState, _ place: Transform, _ opacity: f64) -> Result<(), ShapeError> {
+        if !state.visible { return .ok(()) }
+        let scale = core.max(core.abs(place.xx) + core.abs(place.xy), core.abs(place.yx) + core.abs(place.yy))
+        let tolerance = flatness_pixels / core.max(scale, 1.0e-6)
+        if state.fill.kind != paint_none || state.clipping {
+            var path = Outline(keep_all: true, even_odd: if state.clipping { state.clip_even_odd } else { state.even_odd },
+                edges: allocate<Edge>(32, core.system_allocator())?, tolerance: tolerance)
+            for c in figure.commands.span() {
+                if c.kind == path_move || c.kind == path_close {
+                    let first = path.start
+                    if path.moved { segment(&path, first)? }
+                    if c.kind == path_move { move_to(&path, c.end) }
+                } else if c.kind == path_line { segment(&path, c.end)? } else { cubic(&path, c.a, c.b, c.end, 0)? }
+            }
+            let first = path.start
+            if path.moved { segment(&path, first)? }
+            self.svg_area(path, if state.clipping { SvgPaint(kind: paint_color) } else { state.fill },
+                if state.clipping { 1.0 } else { opacity * state.fill_opacity }, figure.box, place, state)?
+        }
+        if state.stroke.kind == paint_none || state.clipping || !(state.width > 0.0) { return .ok(()) }
+        let d = self.source.data
+        let style = StrokeStyle(half: state.width * 0.5, cap: state.cap, join: state.join, miter: state.miter)
+        var lengths = allocate<f64>(4, core.system_allocator())?
+        var r = PathReader(bytes: d[state.dashes.first..<state.dashes.end])
+        while lengths.count() < 64, let n = r.number() {
+            // A negative length turns dashes off.
+            if n < 0.0 { lengths.truncate(count: 0); break }
+            append(&lengths, n)?
+        }
+        var out = Outline(keep_all: true, edges: allocate<Edge>(64, core.system_allocator())?, tolerance: tolerance)
+        var points = allocate<Point>(32, core.system_allocator())?
+        var flat = Outline(keep_all: true, edges: allocate<Edge>(32, core.system_allocator())?, tolerance: tolerance)
+        let count = figure.commands.count()
+        for i in 0..<(count + 1) {
+            let kind = if i < count { figure.commands[i].kind } else { path_move }
+            if kind == path_move || kind == path_close {
+                if points.count() > 0 {
+                    let closed = kind == path_close
+                    if lengths.count() > 0 { stroke_dashes(&out, points.span(), closed, style, lengths.span(), state.dash_offset)? }
+                    else { stroke_line(&out, points.span(), closed, style)? }
+                }
+                points.truncate(count: 0)
+                if i < count && !(kind == path_close) { append(&points, figure.commands[i].end)?; flat.current = figure.commands[i].end }
+                continue
+            }
+            let c = figure.commands[i]
+            flat.edges.clear()
+            if kind == path_line { segment(&flat, c.end)? } else { cubic(&flat, c.a, c.b, c.end, 0)? }
+            for e in flat.edges.span() { append(&points, e.b)? }
+        }
+        return self.svg_area(out, state.stroke, opacity * state.stroke_opacity, figure.box, place, state)
+    }
+    mutating func svg_area(_ path: borrowing Outline, _ paint: SvgPaint, _ opacity: f64, _ box: [f64; 4], _ place: Transform, _ state: SvgState)
+        -> Result<(), ShapeError> {
+        self.spend(path.edges.count())?
+        if path.edges.count() == 0 { return .ok(()) }
+        if self.measuring {
+            var low = place.apply(path.edges[0].a)
+            var high = low
+            for e in path.edges.span() {
+                let p = place.apply(e.b)
+                for axis in 0..<2 { low[axis] = core.min(low[axis], p[axis]); high[axis] = core.max(high[axis], p[axis]) }
+            }
+            return self.svg_note(low, high)
+        }
+        let mask = self.scan(path, place, .some(self.box))?
+        let before = self.clip
+        if self.narrow(mask)? { self.svg_fill(paint, opacity, box, place, state)? }
+        self.clip = before
+        return .ok(())
+    }
+    mutating func svg_note(_ low: Point, _ high: Point) -> Result<(), ShapeError> {
+        guard let area = placed_box([low[0], low[1], high[0], high[1]], Transform())? else { return .ok(()) }
+        guard let inside = common_box(self.limit, .some(area)) else { return .ok(()) }
+        if !inside.empty() { self.found = joined(self.found, .some(inside)) }
+        return .ok(())
+    }
+    mutating func svg_solid(_ kind: Int, _ color: Color, _ opacity: f64, _ place: Transform, _ state: SvgState) -> Result<(), ShapeError> {
+        var own = color
+        if kind == paint_none { return .ok(()) }
+        if kind == paint_current {
+            if state.color.kind == paint_color { own = state.color.color } else {
+                self.inked = true
+                own = [f64(self.ink.red), f64(self.ink.green), f64(self.ink.blue), 255.0]
+            }
+        }
+        for c in 0..<3 { own[c] *= own[3] / 255.0 }
+        return self.fill(PaintFill(kind: fill_solid, color: own, opacity: opacity), .none, place)
+    }
+    mutating func svg_fill(_ paint: SvgPaint, _ opacity: f64, _ box: [f64; 4], _ place: Transform, _ state: SvgState) -> Result<(), ShapeError> {
+        if paint.kind != paint_server { return self.svg_solid(paint.kind, paint.color, opacity, place, state) }
+        if paint.node < 0 { return self.svg_solid(paint.fallback, paint.color, opacity, place, state) }
+        let d = self.source.data
+        // A gradient takes what it does not say from the one it refers to.
+        var all = allocate<SvgAttribute>(32, core.system_allocator())?
+        var own = allocate<SvgAttribute>(16, core.system_allocator())?
+        var stops = allocate<PaintStop>(8, core.system_allocator())?
+        var node = paint.node
+        var radial = false
+        for step in 0..<max_svg_links {
+            if node < 0 { break }
+            guard let found = self.svg_open(self.svg_at(node), &own)? else { break }
+            let round = svg_is(d, found.name, "radialGradient")
+            if !round && !svg_is(d, found.name, "linearGradient") { break }
+            if step == 0 { radial = round }
+            // The last value wins, so put earlier elements after later ones.
+            var merged = allocate<SvgAttribute>(own.count() + all.count(), core.system_allocator())?
+            for a in own.span() { append(&merged, a)? }
+            for a in all.span() { append(&merged, a)? }
+            all = consume merged
+            if stops.count() == 0 && !found.empty { self.svg_stops(found.next, &stops, state)? }
+            node = if let link = svg_link(d, own.span()) { self.svg_target(link) } else { -1 }
+        }
+        let n = stops.count()
+        if n == 0 { return .ok(()) }
+        let last = stops[n - 1].color
+        if n == 1 { return self.svg_solid(paint_color, last, opacity, place, state) }
+        var shared = true
+        if let value = svg_find(d, all.span(), "gradientUnits") { shared = !svg_is(d, value, "userSpaceOnUse") }
+        if shared && !(box[2] > box[0] && box[3] > box[1]) { return .ok(()) }
+        var wide = 1.0
+        var tall = 1.0
+        var whole = 1.0
+        if !shared { wide = state.view[0]; tall = state.view[1]; whole = core.sqrt((wide * wide + tall * tall) * 0.5) }
+        var extend = 0
+        if let value = svg_find(d, all.span(), "spreadMethod") {
+            extend = if svg_is(d, value, "repeat") { 1 } else if svg_is(d, value, "reflect") { 2 } else { 0 }
+        }
+        var inner = svg_transform(d, svg_find(d, all.span(), "gradientTransform"))
+        if shared { inner = inner.then(box_place(box)) }
+        inner = inner.then(place)
+        let ramp = ColorRamp(extend: extend, stops: freeze(consume stops)?, straight: true)
+        if !radial {
+            let x = svg_number(d, all.span(), "x1", wide, 0.0)
+            let y = svg_number(d, all.span(), "y1", tall, 0.0)
+            let dx = svg_number(d, all.span(), "x2", wide, wide) - x
+            let dy = svg_number(d, all.span(), "y2", tall, 0.0) - y
+            let length = dx * dx + dy * dy
+            if !(length > 0.0) { return self.svg_solid(paint_color, last, opacity, place, state) }
+            return self.fill(PaintFill(kind: fill_linear, values: [x, y, dx / length, dy / length, 0.0, 0.0], opacity: opacity), .some(ramp), inner)
+        }
+        let cx = svg_number(d, all.span(), "cx", wide, wide * 0.5)
+        let cy = svg_number(d, all.span(), "cy", tall, tall * 0.5)
+        let r = svg_number(d, all.span(), "r", whole, whole * 0.5)
+        if !(r > 0.0) { return self.svg_solid(paint_color, last, opacity, place, state) }
+        return self.fill(PaintFill(kind: fill_radial, values: [svg_number(d, all.span(), "fx", wide, cx), svg_number(d, all.span(), "fy", tall, cy), core.max(0.0, svg_number(d, all.span(), "fr", whole, 0.0)),
+            cx, cy, r], opacity: opacity), .some(ramp), inner)
+    }
+    mutating func svg_stops(_ from: Int, _ stops: inout core.Buffer<PaintStop>, _ state: SvgState) -> Result<(), ShapeError> {
+        let d = self.source.data
+        var attributes = allocate<SvgAttribute>(8, core.system_allocator())?
+        var p = from
+        while true {
+            guard let found = self.svg_open(p, &attributes)? else { return .ok(()) }
+            if found.closing { return .ok(()) }
+            p = svg_skip(d, found)?
+            if !svg_is(d, found.name, "stop") { continue }
+            self.spend(1)?
+            var own = state
+            var color: Color = [0.0, 0.0, 0.0, 255.0]
+            self.svg_inherit(&own, attributes.span())
+            if let value = svg_find(d, attributes.span(), "stop-color"), let paint = self.svg_paint(value) {
+                if paint.kind == paint_color { color = paint.color }
+                else if paint.kind == paint_current {
+                    if own.color.kind == paint_color { color = own.color.color } else {
+                        self.inked = true
+                        color = [f64(self.ink.red), f64(self.ink.green), f64(self.ink.blue), 255.0]
+                    }
+                }
+            }
+            if let value = svg_find(d, attributes.span(), "stop-opacity"), let n = svg_share(d, value) { color[3] *= n }
+            var at = 0.0
+            if let value = svg_find(d, attributes.span(), "offset"), let n = svg_share(d, value) { at = n }
+            if stops.count() > 0 { at = core.max(at, stops[stops.count() - 1].at) }
+            append(&stops, PaintStop(at: at, color: color))?
+        }
+    }
+
+    mutating func svg_picture(_ list: borrowing core.Buffer<SvgAttribute>, _ state: SvgState, _ place: Transform) -> Result<(), ShapeError> {
+        let d = self.source.data
+        let attributes = list.span()
+        guard state.visible && !state.clipping, let link = svg_link(d, attributes), svg_starts(d, link.first, "data:image/png;base64,") else {
+            return .ok(())
+        }
+        let bytes = base64(d, SvgText(first: link.first + 22, end: link.end))?
+        guard case .ok(let image) = decode_png(Reader(data: bytes.span(), memo: nil)) else { return .ok(()) }
+        self.spend(image.width * image.height)?
+        let x = if let v = svg_length(d, svg_find(d, attributes, "x"), state.view[0]) { v } else { 0.0 }
+        let y = if let v = svg_length(d, svg_find(d, attributes, "y"), state.view[1]) { v } else { 0.0 }
+        // One missing side follows the picture's shape.
+        let across = svg_length(d, svg_find(d, attributes, "width"), state.view[0])
+        let down = svg_length(d, svg_find(d, attributes, "height"), state.view[1])
+        var width = f64(image.width)
+        var height = f64(image.height)
+        if let w = across { height = if let h = down { h } else { height * w / width }; width = w }
+        else if let h = down { width = width * h / height; height = h }
+        if !(width > 0.0 && height > 0.0) { return .ok(()) }
+        let fit = svg_fit(d, [0.0, 0.0, f64(image.width), f64(image.height)], width, height, svg_find(d, attributes, "preserveAspectRatio"))
+            .then(Transform(tx: x, ty: y)).then(place)
+        if self.measuring {
+            var low = fit.apply([0.0, 0.0])
+            var high = low
+            for n in 1..<4 {
+                let p = fit.apply([if n == 2 { 0.0 } else { f64(image.width) }, if n == 1 { 0.0 } else { f64(image.height) }])
+                for axis in 0..<2 { low[axis] = core.min(low[axis], p[axis]); high[axis] = core.max(high[axis], p[axis]) }
+            }
+            return self.svg_note(low, high)
+        }
+        let mask = image_mask(image, fit, false, sharp: true)?
+        guard let pixels = mask.color else { return .ok(()) }
+        self.spend(mask.width * mask.height)?
+        for row in 0..<mask.height {
+            for column in 0..<mask.width {
+                let px = mask.left + column
+                let py = mask.top + row
+                if px < self.box.left || px >= self.box.right || py < self.box.top || py >= self.box.bottom { continue }
+                let cover = mask_at(self.clip, px, py)
+                let q = (row * mask.width + column) * 4
+                if cover == 0 || pixels[q + 3] == 0 { continue }
+                let color: Color = [f64(pixels[q]), f64(pixels[q + 1]), f64(pixels[q + 2]), f64(pixels[q + 3])]
+                let at = ((py - self.box.top) * self.width() + px - self.box.left) * 4
+                cover_pixel(&self.canvas, at, color * (f64(cover) / 255.0))
+            }
+        }
+        return .ok(())
+    }
+}
+
+func svg_figure(_ d: ReadSpan<u8>, _ name: SvgText, _ attributes: ReadSpan<SvgAttribute>, _ view: Point) -> Result<SvgFigure, ShapeError> {
+    var list = allocate<PathCommand>(8, core.system_allocator())?
+    let whole = core.sqrt((view[0] * view[0] + view[1] * view[1]) * 0.5)
+    if svg_is(d, name, "path") {
+        if let value = svg_find(d, attributes, "d") {
+            // A path is drawn up to its first mistake.
+            var path = path_data(d[value.first..<value.end])?
+            list = core.replace(&path.commands, allocate<PathCommand>(0, core.system_allocator())?)
+        }
+    } else if svg_is(d, name, "line") {
+        append(&list, PathCommand(kind: path_move, end: [svg_number(d, attributes, "x1", view[0]), svg_number(d, attributes, "y1", view[1])]))?
+        append(&list, PathCommand(kind: path_line, end: [svg_number(d, attributes, "x2", view[0]), svg_number(d, attributes, "y2", view[1])]))?
+    } else if svg_is(d, name, "polygon") || svg_is(d, name, "polyline") {
+        if let value = svg_find(d, attributes, "points") {
+            var r = PathReader(bytes: d[value.first..<value.end])
+            while list.count() < max_outline_elements, let x = r.number(), let y = r.number() {
+                let kind = if list.count() == 0 { path_move } else { path_line }
+                append(&list, PathCommand(kind: kind, end: [x, y]))?
+            }
+            if list.count() > 0 && svg_is(d, name, "polygon") {
+                let first = list[0].end
+                append(&list, PathCommand(kind: path_close, end: first))?
+            }
+        }
+    } else {
+        var x = svg_number(d, attributes, "x", view[0])
+        var y = svg_number(d, attributes, "y", view[1])
+        var w = svg_number(d, attributes, "width", view[0])
+        var h = svg_number(d, attributes, "height", view[1])
+        var rx = 0.0
+        var ry = 0.0
+        if svg_is(d, name, "rect") {
+            let across = svg_length(d, svg_find(d, attributes, "rx"), view[0])
+            let down = svg_length(d, svg_find(d, attributes, "ry"), view[1])
+            if let v = across { rx = v; ry = if let other = down { other } else { v } } else if let v = down { rx = v; ry = v }
+            rx = core.max(0.0, core.min(rx, w * 0.5))
+            ry = core.max(0.0, core.min(ry, h * 0.5))
+        } else {
+            let round = svg_is(d, name, "circle")
+            rx = if round { svg_number(d, attributes, "r", whole) } else { svg_number(d, attributes, "rx", view[0]) }
+            ry = if round { rx } else { svg_number(d, attributes, "ry", view[1]) }
+            x = svg_number(d, attributes, "cx", view[0]) - rx
+            y = svg_number(d, attributes, "cy", view[1]) - ry
+            w = rx * 2.0
+            h = ry * 2.0
+        }
+        if w > 0.0 && h > 0.0 {
+            let round = rx > 0.0 && ry > 0.0
+            if !round { rx = 0.0; ry = 0.0 }
+            let ends: [Point; 8] = [[x + w - rx, y], [x + w, y + ry], [x + w, y + h - ry], [x + w - rx, y + h], [x + rx, y + h],
+                [x, y + h - ry], [x, y + ry], [x + rx, y]]
+            append(&list, PathCommand(kind: path_move, end: ends[7]))?
+            for i in 0..<4 {
+                append(&list, PathCommand(kind: path_line, end: ends[i * 2]))?
+                if round { arc_curves(&list, ends[i * 2], [rx, ry], 0.0, false, true, ends[i * 2 + 1])? }
+            }
+            append(&list, PathCommand(kind: path_close, end: ends[7]))?
+        }
+    }
+    var box = [0.0; 4]
+    if list.count() > 0 {
+        var flat = Outline(keep_all: true, edges: allocate<Edge>(32, core.system_allocator())?, tolerance: whole * 0.0005)
+        flat.current = list[0].end
+        for c in list.span() {
+            if c.kind == path_curve { cubic(&flat, c.a, c.b, c.end, 0)? } else if c.kind == path_line { segment(&flat, c.end)? }
+            else { flat.current = c.end }
+        }
+        for i in 0..<2 { box[i] = if flat.edges.count() > 0 { flat.edges[0].a[i] } else { list[0].end[i] }; box[i + 2] = box[i] }
+        for e in flat.edges.span() {
+            for p in [e.a, e.b] { for i in 0..<2 { box[i] = core.min(box[i], p[i]); box[i + 2] = core.max(box[i + 2], p[i]) } }
+        }
+    }
+    return .ok(SvgFigure(commands: consume list, box: box))
+}
+
+extension FontFace {
+    func svg_glyph(_ glyph: Int, _ place: Transform, _ palette: Int, _ ink: Ink, _ cache: inout SvgCache) -> Result<PaintedGlyph?, ShapeError> {
+        let alloc = core.system_allocator()
+        let index = self.svg_index(glyph, &cache)?
+        if index < 0 { return .ok(.none) }
+        let document = cache.documents[index]
+        var hash = hash_start
+        for b in core.string_bytes("glyph") { hash = hash_byte(hash, b) }
+        var power = 1
+        while power * 10 <= glyph { power *= 10 }
+        while power > 0 { hash = hash_byte(hash, u8(48 + glyph / power % 10)); power /= 10 }
+        var node = document.node(hash)
+        if node < 0 { return .ok(.none) }
+        var up = allocate<Int>(4, alloc)?
+        while node >= 0 { append(&up, document.nodes[node].at)?; node = document.nodes[node].parent }
+        var chain = allocate<Int>(up.count(), alloc)?
+        for i in 0..<up.count() { append(&chain, up[up.count() - 1 - i])? }
+
+        var painter = GlyphPainter(face: self, source: Reader(data: document.bytes.span(), memo: nil), palette: palette, ink: ink,
+            box: PixelBox(left: 0, top: 0, right: 0, bottom: 0), canvas: allocate<u8>(0, alloc)?, active: allocate<Int>(16, alloc)?,
+            svg: .some(document), measuring: true, trail: .some(freeze(consume chain)?))
+        // A document has one unit for each unit of the font, and y runs down from the baseline.
+        let em = f64(self.units_per_em())
+        let state = SvgState(view: [em, em])
+        let base = Transform(yy: -1.0).then(place)
+        let root = up[up.count() - 1]
+        let _ = painter.svg_element(root, state, base, 0)?
+        guard let box = painter.found else {
+            return .ok(.some(PaintedGlyph(mask: GlyphMask(left: 0, top: 0, width: 0, height: 0, coverage: freeze(blank_mask(0, 0)?)?), inked: false)))
+        }
+        if box.right - box.left > max_mask_pixels / 4 / (box.bottom - box.top) { return .err(failure(.limit, glyph)) }
+        painter.measuring = false
+        painter.nodes = 0
+        painter.limit = .none
+        painter.box = box
+        painter.canvas = blank_mask(painter.width() * 4, painter.height())?
+        let _ = painter.svg_element(root, state, base, 0)?
+        return .ok(.some(painter.picture()?))
+    }
+}

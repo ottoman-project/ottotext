@@ -1,0 +1,152 @@
+import core
+import test
+import text
+
+@test
+func wrapped_rtl_graphemes_keep_source_ranges_and_affinity() {
+    let fonts = [edirne_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let p = test.expect_ok(
+        layout_paragraph(
+            text.literal("بَت"),
+            fonts: fonts[0..<1],
+            styles: styles.span(),
+            width: 1.0,
+            size: 40.0
+        )
+    )
+    test.expect_equal(p.lines.count(), 2)
+    test.expect_equal(p.lines[0].source.end, 4)
+    test.expect_equal(hit_test(p, x: -10.0, y: p.lines[0].baseline).offset, 4)
+    test.expect_equal(hit_test(p, x: 90.0, y: p.lines[0].baseline).offset, 0)
+    let before = Caret(offset: 4, affinity: .upstream)
+    let after = Caret(offset: 4, affinity: .downstream)
+    guard let a = caret_rect(p, before), let b = caret_rect(p, after) else {
+        assert(false)
+        return
+    }
+    assert(a.y < b.y)
+    test.expect_none(caret_rect(p, Caret(offset: 2, affinity: .upstream)))
+    test.expect_equal(move_caret(p, before, right: true).offset, 0)
+    test.expect_equal(
+        test.expect_ok(selection_rects(p, text.ByteRange(start: 0, end: 6))).count(),
+        2
+    )
+}
+
+@test
+func consecutive_empty_lines_have_distinct_carets() {
+    let fonts = [edirne_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let p = test.expect_ok(
+        layout_paragraph(
+            text.literal("\n\n"),
+            fonts: fonts[0..<1],
+            styles: styles.span(),
+            width: 100.0,
+            size: 40.0
+        )
+    )
+    test.expect_equal(p.lines.count(), 3)
+    for i in 0..<3 {
+        let pos = hit_test(p, x: 0.0, y: p.lines[i].baseline)
+        test.expect_equal(pos.offset, i)
+    }
+}
+
+@test
+func atlas_deduplicates_stamps_and_enforces_page_budget() {
+    var pixels = core.buffer<u8>(capacity: 1)
+    pixels.append(255)
+    let mask = GlyphMask(
+        left: -1,
+        top: -2,
+        width: 1,
+        height: 1,
+        coverage: test.expect_ok(freeze(consume pixels))
+    )
+    var stamps = core.buffer<MaskStamp>(capacity: 2)
+    for i in 0..<2 {
+        stamps.append(MaskStamp(mask: mask, x: i + 3, y: 8, key: 67, face_index: 0))
+    }
+    let d = DisplayList(
+        stamps: test.expect_ok(freeze(consume stamps)),
+        ink: Rect(x: 2.0, y: 6.0, width: 2.0, height: 1.0)
+    )
+    let atlas = test.expect_ok(build_atlas(d))
+    test.expect_equal(atlas.tiles.count(), 1)
+    test.expect_equal(atlas.quads.count(), 2)
+    test.expect_equal(atlas.quads[1].x, 3)
+    test.expect_equal(test.expect_err(build_atlas(d, budget: 1)).kind, ErrorKind.limit)
+}
+
+@test
+func worker_queries_are_independent_of_previous_text() {
+    let face = edirne_face()
+    let plan = test.expect_ok(prepare_shape(face))
+    var worker = test.expect_ok(shape_worker(plan))
+    for sample in ["بتَ", "ت", "ب", "بَّت", "", "بتَ"] {
+        let input = text.literal(sample)
+        let got = test.expect_ok(worker.shape(input))
+        let expected = test.expect_ok(shape_prepared(plan, input))
+        test.expect_equal(got.advance, expected.advance)
+        test.expect_equal(got.glyphs.count(), expected.glyphs.count())
+        for i in 0..<got.glyphs.count() {
+            test.expect_equal(got.glyphs[i], expected.glyphs[i])
+        }
+    }
+}
+
+@test
+func tight_mask_budget_evicts_old_entries() {
+    let fonts = [edirne_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let a = test.expect_ok(
+        layout_paragraph(
+            text.literal("ب"),
+            fonts: fonts[0..<1],
+            styles: styles.span(),
+            width: 100.0,
+            size: 20.0
+        )
+    )
+    let b = test.expect_ok(
+        layout_paragraph(
+            text.literal("ت"),
+            fonts: fonts[0..<1],
+            styles: styles.span(),
+            width: 100.0,
+            size: 20.0
+        )
+    )
+    // The fixture has empty outlines. Exactly one bookkeeping entry fits.
+    var cache = test.expect_ok(renderer(cache_bytes: mask_entry_cost))
+    let _ = test.expect_ok(cache.display(a))
+    let _ = test.expect_ok(cache.display(a))
+    test.expect_equal(cache.hits, 1)
+    let _ = test.expect_ok(cache.display(b))
+    let _ = test.expect_ok(cache.display(a))
+    test.expect_equal(cache.misses, 3)
+}
+
+@test
+func vertical_carets_hit_test_and_move_in_physical_columns() {
+    let fonts = [variable_latin_face()]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    for mode in [WritingMode.vertical_lr, WritingMode.vertical_rl] {
+        let p = test.expect_ok(layout_paragraph(text.literal("AB\nCD"), fonts: core.read_span(fonts),
+            styles: styles.span(), inline_extent: 200.0, writing_mode: mode, size: 32.0))
+        test.expect_equal(p.lines.count(), 2)
+        let start = Caret(offset: 0, affinity: .downstream)
+        let here = test.expect_some(caret_rect(p, start))
+        assert(here.width > 1.0 && here.height == 1.0)
+        test.expect_equal(hit_test(p, x: here.x + here.width * 0.5, y: here.y).offset, 0)
+        test.expect_equal(move_caret_visually(p, start, movement: .down).offset, 1)
+        let across: CaretMovement = if mode == .vertical_lr { .right } else { .left }
+        test.expect_equal(move_caret_visually(p, start, movement: across).offset, 3)
+        let selection = test.expect_ok(selection_rects(p, text.ByteRange(start: 0, end: 5)))
+        test.expect_equal(selection.count(), 2)
+        assert(selection[0].x == here.x && selection[0].height == p.lines[0].advance)
+        assert((selection[1].x > here.x) == (mode == .vertical_lr))
+    }
+}

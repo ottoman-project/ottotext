@@ -1,0 +1,391 @@
+import core
+
+struct Table {
+    let tag: Int
+    let offset: Int
+    let length: Int
+}
+
+public struct FontFace {
+    var design_: core.Array<f64>? = .none
+    var varied_: Bool = false
+    var coords_: core.Array<Int>? = .none
+    let axis_count_: Int = 0
+    let instance_count_: Int = 0
+    let collection_index_: Int = 0
+    let index_: Optional<FaceIndex> = .none
+    private let metric_offset_: Int = 0
+    private let cmap_: Int = 0
+    private let score_: Int = 0
+    let variation_: Int = 0
+    private let bytes_: core.Array<u8>
+    let tables_: core.Array<Table>
+    private let units_: Int
+    private let glyphs_: Int
+    private let metrics_: Int
+
+    public func bytes() -> ReadSpan<u8> from self {
+        return self.bytes_.span()
+    }
+    public func units_per_em() -> Int {
+        return self.units_
+    }
+    public func glyph_count() -> Int {
+        return self.glyphs_
+    }
+
+    func has_table(_ tag: Int) -> Bool {
+        for table in self.tables_.span() {
+            if table.tag == tag {
+                return true
+            }
+        }
+        return false
+    }
+
+    func table(_ tag: Int) -> Result<Reader, ShapeError> from self {
+        for table in self.tables_.span() {
+            if table.tag == tag {
+                switch core.slice_read(
+                    self.bytes_.span(),
+                    start: table.offset,
+                    count: table.length
+                ) {
+                    case .some(let data):
+                        return .ok(Reader(data: data, memo: nil))
+                    case .none:
+                        return .err(failure(.invalid_font, table.offset))
+                }
+            }
+        }
+        return .err(failure(.invalid_font, 0))
+    }
+
+    func character_table() -> (Int, Bool) { return (self.cmap_, self.score_ == 2) }
+
+    func nominal_advance(_ glyph: Int) -> Int {
+        let index = core.min(glyph, self.metrics_ - 1)
+        let p = self.metric_offset_ + index * 4
+        let b = self.bytes_.span()
+        return (Int(b[p]) << 8) | Int(b[p + 1])
+    }
+
+    // Where the default outline of a glyph starts, less the space that the metrics leave before it.
+    // Glyphs are drawn with the space from the metrics. Zero when the font leaves that out.
+    func origin_shift(_ glyph: Int, _ header: Reader) -> Int {
+        guard case .ok(let table) = self.table(tag("hmtx")), case .ok(let low) = header.i16(2) else { return 0 }
+        let p = if glyph < self.metrics_ { glyph * 4 + 2 } else { self.metrics_ * 4 + (glyph - self.metrics_) * 2 }
+        guard case .ok(let bearing) = table.i16(p) else { return 0 }
+        return low - bearing
+    }
+
+    public func advance(_ glyph: Int) -> Result<Int, ShapeError> {
+        if glyph < 0 || glyph >= self.glyphs_ {
+            return .err(failure(.invalid_font, glyph))
+        }
+        let base = self.nominal_advance(glyph)
+        if let coords = self.coords_ {
+            if self.has_table(tag("HVAR")) {
+                let h = self.table(tag("HVAR"))?
+                let item = delta_index(h, h.u32(8)?, glyph)?
+                return .ok(base + ot_round(store_delta(h, h.u32(4)?, item, coords.span())?))
+            }
+            if self.varied_ && self.has_table(tag("gvar")) {
+                var points = allocate<TTPoint>(8, core.system_allocator())?
+                var budget = max_outline_elements
+                return .ok(base + tt_points(self, glyph, &points, 0, &budget)?.advance)
+            }
+        }
+        return .ok(base)
+    }
+
+    public func nominal_glyph(_ scalar: Char) -> Result<Int, ShapeError> {
+        let code = Int(scalar)
+        if code < bmp_limit {
+            if let index = self.index_ {
+                let page = Int(index.pages[code >> 8])
+                return .ok(Int(index.glyphs[page * cmap_page_size + (code & 255)]))
+            }
+        }
+        let data = self.table(tag("cmap"))?
+        let selected = self.cmap_
+        let score = self.score_
+        var glyph = 0
+        if score == 2 {
+            glyph = cmap12(data, selected, Int(scalar))?
+        } else {
+            glyph = cmap4(data, selected, Int(scalar))?
+        }
+        if glyph >= self.glyphs_ {
+            return .err(failure(.invalid_font, selected))
+        }
+        return .ok(glyph)
+    }
+}
+
+func cmap12(_ table: Reader, _ offset: Int, _ scalar: Int) -> Result<Int, ShapeError> {
+    let length = table.u32(offset + 4)?
+    let data = table.slice(offset, length)?
+    let count = data.u32(12)?
+    if count > (data.data.count - 16) / 12 || data.data.count < 16 {
+        return .err(failure(.invalid_font, offset))
+    }
+    var low = 0
+    var high = count
+    while low < high {
+        let mid = low + (high - low) / 2
+        let p = 16 + mid * 12
+        let first = data.u32(p)?
+        let last = data.u32(p + 4)?
+        if first > last || last > 0x10FFFF {
+            return .err(failure(.invalid_font, p))
+        }
+        if scalar < first {
+            high = mid
+        } else if scalar > last {
+            low = mid + 1
+        } else {
+            return .ok(data.u32(p + 8)? + scalar - first)
+        }
+    }
+    return .ok(0)
+}
+
+func cmap4(_ table: Reader, _ offset: Int, _ scalar: Int) -> Result<Int, ShapeError> {
+    // The stated length is too short in some fonts, so the table's own end is the limit.
+    let data = table.slice(offset, table.data.count - offset)?
+    let segments = data.u16(6)?
+    if segments == 0 || segments % 2 != 0 {
+        return .err(failure(.invalid_font, offset))
+    }
+    let count = segments / 2
+    if !data.contains(14, count * 8 + 2) {
+        return .err(failure(.invalid_font, offset))
+    }
+    // The last segment only ends the list. Some fonts point it past the table.
+    if scalar >= 65535 {
+        return .ok(0)
+    }
+    var low = 0
+    var high = count
+    while low < high {
+        let mid = low + (high - low) / 2
+        if data.u16(14 + mid * 2)? < scalar {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == count {
+        return .ok(0)
+    }
+    let first = data.u16(16 + count * 2 + low * 2)?
+    if scalar < first {
+        return .ok(0)
+    }
+    let delta = data.u16(16 + count * 4 + low * 2)?
+    let range_pos = 16 + count * 6 + low * 2
+    let range = data.u16(range_pos)?
+    if range == 0 {
+        return .ok((scalar + delta) % 65536)
+    }
+    let glyph = data.u16(range_pos + range + (scalar - first) * 2)?
+    if glyph == 0 {
+        return .ok(0)
+    }
+    return .ok((glyph + delta) % 65536)
+}
+
+public func load_font(_ bytes: core.Buffer<u8>) -> Result<FontFace, ShapeError> {
+    return load_face(consume bytes, index: 0)
+}
+
+public func load_face(_ bytes: core.Buffer<u8>, index: Int = 0) -> Result<FontFace, ShapeError> {
+    if bytes.count() > max_font_bytes {
+        return .err(failure(.limit, 0))
+    }
+    let data = Reader(data: bytes.span(), memo: nil)
+    let signature = data.u32(0)?
+    if signature == tag("wOF2") {
+        let sfnt = decode_woff2(data, index, bytes.allocator())?
+        drop(bytes)
+        return load_sfnt(consume sfnt, index)
+    }
+    if signature == tag("wOFF") {
+        if index != 0 {
+            return .err(failure(.invalid_font, index))
+        }
+        let sfnt = decode_woff(data, bytes.allocator())?
+        drop(bytes)
+        return load_sfnt(consume sfnt, 0)
+    }
+    return load_sfnt(consume bytes, index)
+}
+
+func load_sfnt(_ bytes: core.Buffer<u8>, _ index: Int) -> Result<FontFace, ShapeError> {
+    let alloc = bytes.allocator()
+    let data = Reader(data: bytes.span(), memo: nil)
+    var base = 0
+    if data.u32(0)? == tag("ttcf") {
+        let version = data.u32(4)?
+        if version != 0x10000 && version != 0x20000 {
+            return .err(failure(.unsupported_font, 4))
+        }
+        let faces = data.u32(8)?
+        if faces == 0 || faces > max_collection_faces || !data.contains(12, faces * 4) || index <
+            0 || index >= faces {
+            return .err(failure(.invalid_font, 8))
+        }
+        base = data.u32(12 + index * 4)?
+    } else if index != 0 {
+        return .err(failure(.invalid_font, index))
+    }
+    let signature = data.u32(base)?
+    if signature != 0x00010000 && signature != tag("OTTO") {
+        return .err(failure(.unsupported_font, 0))
+    }
+    let count = data.u16(base + 4)?
+    if count > max_sfnt_tables || !data.contains(base + 12, count * 16) {
+        return .err(failure(.invalid_font, 4))
+    }
+    var tables = allocate<Table>(count, bytes.allocator())?
+    for i in 0..<count {
+        let p = base + 12 + i * 16
+        let table_tag = data.u32(p)?
+        let offset = data.u32(p + 8)?
+        let length = data.u32(p + 12)?
+        if !data.contains(offset, length) {
+            return .err(failure(.invalid_font, p + 8))
+        }
+        for prior in tables.span() {
+            if prior.tag == table_tag {
+                return .err(failure(.invalid_font, p))
+            }
+        }
+        append(&tables, Table(tag: table_tag, offset: offset, length: length))?
+    }
+    let indexed = freeze(consume tables)?
+    let owned = freeze(consume bytes)?
+    let provisional = FontFace(
+        bytes_: owned,
+        tables_: indexed,
+        units_: 0,
+        glyphs_: 0,
+        metrics_: 0
+    )
+    let head = provisional.table(tag("head"))?
+    let units = head.u16(18)?
+    if units < min_units_per_em || units > max_units_per_em || head.u32(12)? != sfnt_head_magic {
+        return .err(failure(.invalid_font, 18))
+    }
+    let maxp = provisional.table(tag("maxp"))?
+    let glyphs = maxp.u16(4)?
+    let hhea = provisional.table(tag("hhea"))?
+    let metrics = hhea.u16(34)?
+    let hmtx = provisional.table(tag("hmtx"))?
+    if glyphs == 0 || metrics == 0 || metrics > glyphs || !hmtx.contains(
+        0,
+        metrics * 4 + (glyphs - metrics) * 2
+    ) {
+        return .err(failure(.invalid_font, 0))
+    }
+    if !provisional.has_table(tag("cmap")) || (
+        !provisional.has_table(tag("glyf")) && !provisional.has_table(tag("CFF ")) && !provisional.has_table(tag("CFF2")) &&
+            !provisional.has_table(tag("CBDT"))
+    ) {
+        return .err(failure(.unsupported_font, 0))
+    }
+    var axes = 0
+    var instances = 0
+    if provisional.has_table(tag("fvar")) {
+        let v = provisional.table(tag("fvar"))?
+        axes = v.u16(8)?
+        instances = v.u16(12)?
+        let stride = v.u16(10)?
+        let record = v.u16(14)?
+        let start = v.u16(4)?
+        if axes > 64 { return .err(failure(.limit, 8)) }
+        if v.u32(0)? != 0x10000 || axes == 0 || stride < 20 || start < 16 ||
+            record < 4 + axes * 4 || !v.contains(start, stride * axes + instances * record) {
+            return .err(failure(.invalid_font, 0))
+        }
+        for i in 0..<axes {
+            let p = start + i * stride
+            let d = fixed_value(v, p + 8)?
+            if fixed_value(v, p + 4)? > d || d > fixed_value(v, p + 12)? { return .err(failure(.invalid_font, p)) }
+            for j in 0..<i {
+                if v.u32(start + j * stride)? == v.u32(p)? { return .err(failure(.invalid_font, p)) }
+            }
+        }
+    }
+    let cmap = provisional.table(tag("cmap"))?
+    var variation = 0
+    let encodings = cmap.u16(2)?
+    var selected = -1
+    var score = -1
+    var symbols = -1
+    var symbol_score = -1
+    for i in 0..<encodings {
+        let p = 4 + i * 8
+        let platform = cmap.u16(p)?
+        let encoding = cmap.u16(p + 2)?
+        let offset = cmap.u32(p + 4)?
+        if platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10)) {
+            let format = cmap.u16(offset)?
+            if platform == 0 && format == 14 {
+                variation = offset
+            }
+            var candidate = -1
+            if format == 4 {
+                candidate = 1
+            }
+            if format == 12 {
+                candidate = 2
+            }
+            if candidate > score {
+                score = candidate
+                selected = offset
+            }
+        } else if platform == 3 && encoding == 0 {
+            let format = cmap.u16(offset)?
+            if format == 4 || format == 12 {
+                symbols = offset
+                symbol_score = if format == 12 { 2 } else { 1 }
+            }
+        }
+    }
+    // Fonts such as Wingdings have no Unicode map, only one of private symbols.
+    let symbolic = selected < 0 && symbols >= 0
+    if symbolic {
+        selected = symbols
+        score = symbol_score
+    }
+    if selected < 0 {
+        return .err(failure(.unsupported_font, 0))
+    }
+    let cache = face_index(provisional, cmap, selected, score == 2, symbolic, glyphs, alloc)?
+    var hmtx_offset = 0
+    for t in indexed.span() {
+        if t.tag == tag("hmtx") {
+            hmtx_offset = t.offset
+        }
+    }
+    let face = FontFace(
+            axis_count_: axes, instance_count_: instances, collection_index_: index,
+            index_: .some(cache),
+            metric_offset_: hmtx_offset,
+            cmap_: selected,
+            score_: score,
+            variation_: variation,
+            bytes_: owned,
+            tables_: indexed,
+            units_: units,
+            glyphs_: glyphs,
+            metrics_: metrics
+        )
+    if axes != 0 {
+        let empty = allocate<AxisValue>(0, alloc)?
+        return face.instance(empty.span())
+    }
+    return .ok(face)
+}

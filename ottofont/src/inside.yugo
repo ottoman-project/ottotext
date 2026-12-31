@@ -1,0 +1,144 @@
+import core
+
+struct Host {
+    let glyph: Int
+    let part: Int
+}
+func inverse(_ p: Placement) -> Placement? {
+    let size = p.xx * p.yy - p.xy * p.yx
+    if core.abs(size) < 1.0e-9 { return .none }
+    let xx = p.yy / size
+    let xy = -p.xy / size
+    let yx = -p.yx / size
+    let yy = p.xx / size
+    return .some(Placement(xx: xx, xy: xy, yx: yx, yy: yy, dx: -(xx * p.dx + yx * p.dy), dy: -(xy * p.dx + yy * p.dy)))
+}
+extension Editor {
+    func host_part() -> (Glyph, Int)? {
+        if self.hosts.count() == 0 { return .none }
+        let h = self.hosts[self.hosts.count() - 1]
+        guard let g = self.document.glyph(h.glyph), let now = self.open_glyph(), h.part < g.components.count(), g.components[h.part].base == now.name else { return .none }
+        return .some((g, h.part))
+    }
+    mutating func enter(_ g: Glyph, _ part: Int) {
+        guard let host = self.glyph, let id = self.document.find(g.components[part].base) else { self.say("This component’s glyph is not in the font"); return }
+        let place = g.components[part].place
+        var all = core.buffer<Host>(capacity: self.hosts.count() + 1)
+        for h in self.hosts.span() { all.append(h) }
+        all.append(Host(glyph: host, part: part))
+        var v = self.view
+        self.open(id)
+        v.x += place.dx * v.scale
+        v.y -= place.dy * v.scale
+        self.view = v
+        self.hosts = consume all
+        self.say("Changes reach every glyph with this part. Escape goes back")
+    }
+    mutating func leave() {
+        let around = self.host_part()
+        guard let h = self.hosts.pop() else { return }
+        var rest = core.buffer<Host>(capacity: self.hosts.count())
+        for r in self.hosts.span() { rest.append(r) }
+        guard let found = around else { self.show_grid(); return }
+        let (g, part) = found
+        var v = self.view
+        v.x -= g.components[part].place.dx * v.scale
+        v.y += g.components[part].place.dy * v.scale
+        self.open(h.glyph)
+        self.view = v
+        self.hosts = consume rest
+        self.selection.append(Item(kind: .component, index: part))
+    }
+    func draw_around(_ s: inout Scene) {
+        guard let found = self.host_part() else { return }
+        let (g, part) = found
+        guard let back = inverse(g.components[part].place) else { return }
+        var rest = g
+        var parts = core.buffer<Component>(capacity: g.components.count())
+        for i in 0..<g.components.count() { if i != part { parts.append(g.components[i]) } }
+        rest.components = core.freeze(consume parts)
+        var list = core.buffer<Contour>(capacity: 8)
+        flattened(self.document, rest, back, &list)
+        if list.count() == 0 { return }
+        s.contours(list.span(), self.view)
+        s.fill(.fill)
+    }
+
+    mutating func select_lasso(_ g: borrowing Glyph, _ base: ReadSpan<Item>) {
+        self.selection.clear()
+        for s in base { self.selection.append(s) }
+        for c in 0..<g.contours.count() {
+            for i in 0..<g.contours[c].nodes.count() {
+                let n = g.contours[c].nodes[i]
+                let item = Item(kind: .node, index: i, contour: c)
+                if n.kind != .control && encloses(self.lasso.span(), spot(n)) && !self.is_selected(item) { self.selection.append(item) }
+            }
+        }
+        for i in 0..<g.anchors.count() {
+            let item = Item(kind: .anchor, index: i)
+            if encloses(self.lasso.span(), Spot(x: g.anchors[i].x, y: g.anchors[i].y)) && !self.is_selected(item) { self.selection.append(item) }
+        }
+    }
+    func draw_lasso(_ s: inout Scene) {
+        for i in 0..<self.lasso.count() {
+            let p = self.view.screen(self.lasso[i])
+            if i == 0 { s.move(p.x, p.y) } else { s.line(p.x, p.y) }
+        }
+        s.close()
+        s.stroke(.accent)
+    }
+
+    // Lines that stand on the outside of each bend. They are longer where the outline bends more, so jumps show where two curves do not meet evenly.
+    func draw_curvature(_ s: inout Scene, _ g: borrowing Glyph) {
+        let units = self.document.info().units
+        for c in g.contours.span() {
+            let nodes = c.nodes.span()
+            for segment in segments(nodes).span() {
+                if segment.controls == 0 { continue }
+                for p in pieces(nodes, segment).span() {
+                    var ends = core.buffer<Spot>(capacity: 24)
+                    for i in 0...20 {
+                        guard let found = bend_at(p, f64(i) / 20.0) else { continue }
+                        let (place, side, bend) = found
+                        let length = core.max(-0.5, core.min(0.5, -bend * units * 0.015)) * units
+                        let a = self.view.screen(place)
+                        let b = self.view.screen(place.plus(side.times(length)))
+                        s.move(a.x, a.y)
+                        s.line(b.x, b.y)
+                        ends.append(b)
+                    }
+                    s.stroke(.guide, width: 0.5)
+                    for i in 0..<ends.count() { if i == 0 { s.move(ends[i].x, ends[i].y) } else { s.line(ends[i].x, ends[i].y) } }
+                    s.stroke(.guide)
+                }
+            }
+        }
+    }
+}
+func encloses(_ line: ReadSpan<Spot>, _ p: Spot) -> Bool {
+    var inside = false
+    for i in 0..<line.count {
+        let a = line[i]
+        let b = line[(i + 1) % line.count]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) { inside = !inside }
+    }
+    return inside
+}
+// The place on a curve, the direction to its left, and the curvature: positive where it turns left. None where it stands still.
+func bend_at(_ p: Piece2, _ t: f64) -> (Spot, Spot, f64)? {
+    var first = Spot()
+    var second = Spot()
+    let u = 1.0 - t
+    switch p {
+        case .line(_, _): return .none
+        case .quadratic(let a, let b, let c):
+            first = b.minus(a).times(2.0 * u).plus(c.minus(b).times(2.0 * t))
+            second = c.minus(b).minus(b.minus(a)).times(2.0)
+        case .cubic(let a, let b, let c, let d):
+            first = b.minus(a).times(3.0 * u * u).plus(c.minus(b).times(6.0 * u * t)).plus(d.minus(c).times(3.0 * t * t))
+            second = c.minus(b).minus(b.minus(a)).times(6.0 * u).plus(d.minus(c).minus(c.minus(b)).times(6.0 * t))
+    }
+    let speed = first.length()
+    if speed < 1.0e-6 { return .none }
+    return .some((p.at(t), Spot(x: -first.y / speed, y: first.x / speed), (first.x * second.y - first.y * second.x) / (speed * speed * speed)))
+}

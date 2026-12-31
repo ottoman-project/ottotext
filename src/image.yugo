@@ -1,0 +1,98 @@
+import core
+
+public struct Bitmap {
+    public let width: Int
+    public let height: Int
+    public var rgba: core.Buffer<u8>
+}
+// Fit the bitmap to actual ink, including the overhangs and descending joins of Nastaliq.
+struct Stamp {
+    let x: Int
+    let y: Int
+    let mask: GlyphMask
+    let ink: Ink
+}
+public func render_run(_ run: borrowing ShapedRun, size: f64) -> Result<Bitmap, ShapeError> {
+    let alloc = core.system_allocator()
+    if !(size > 0.0 && size <= f64(max_pixel_size)) {
+        return .err(failure(.limit, 0))
+    }
+    var stamps = allocate<Stamp>(run.glyphs.count(), alloc)?
+    let scale = size / f64(run.face.units_per_em())
+    var xmin = 0
+    var xmax = 1
+    var ymin = 0
+    var ymax = 1
+    var pen = 0
+    var pen_y = 0
+    var area = 0
+    let layered = run.face.has_color_layers()
+    let pictured = run.face.has_bitmaps()
+    var documents = svg_cache()?
+    let graphed = run.face.has_color_paints()
+    for glyph in run.glyphs.span() {
+        let x = f64(pen + glyph.x_offset) * scale
+        let y = -f64(pen_y + glyph.y_offset) * scale
+        let ix = Int(core.floor(x))
+        let iy = Int(core.floor(y))
+        var layers: ColorGlyph? = .none
+        if layered { layers = run.face.color_glyph(glyph.id)? }
+        var count = 1
+        if let stack = layers { count = stack.count }
+        if stamps.count() + count > max_color_stamps { return .err(failure(.limit, 0)) }
+        var image: BitmapGlyph? = .none
+        if pictured { image = run.face.bitmap_glyph(glyph.id, size)? }
+        var drawing: PaintedGlyph? = .none
+        if graphed {
+            let place = Transform(xx: scale, yy: -scale, tx: x - f64(ix), ty: y - f64(iy))
+            drawing = run.face.painted_glyph(glyph.id, place, 0, Ink(), &documents)?
+            if let _ = drawing { count = 1; layers = .none }
+        }
+        for n in 0..<count {
+            var id = glyph.id
+            var ink = Ink()
+            if let stack = layers {
+                let layer = run.face.color_layer(stack.first + n, 0)?
+                id = layer.glyph
+                if let own = layer.ink { ink = own }
+            }
+            let mask: GlyphMask
+            if let painted = drawing { mask = painted.mask } else if let picture = image {
+                mask = bitmap_mask(run.face, picture, size, [x - f64(ix), y - f64(iy)], Transform(), false)?
+            } else { mask = rasterize(run.face, id, size: size, phase_x: x - f64(ix), phase_y: y - f64(iy))? }
+            area += mask.width * mask.height
+            if area > max_surface_pixels {
+                return .err(failure(.limit, 0))
+            }
+            xmin = core.min(xmin, ix + mask.left)
+            xmax = core.max(xmax, ix + mask.left + mask.width)
+            ymin = core.min(ymin, iy + mask.top)
+            ymax = core.max(ymax, iy + mask.top + mask.height)
+            append(&stamps, Stamp(x: ix, y: iy, mask: mask, ink: ink))?
+        }
+        pen += glyph.x_advance
+        pen_y += glyph.y_advance
+    }
+    let width = xmax - xmin
+    let height = ymax - ymin
+    if width > max_surface_pixels / height {
+        return .err(failure(.limit, 0))
+    }
+    var rgba = allocate<u8>(width * height * 4, alloc)?
+    if !core.try_resize_buffer<u8>(&rgba, count: width * height * 4, fill: 0) {
+        return .err(failure(.allocation, 0))
+    }
+    for stamp in stamps.span() {
+        composite(
+            stamp.mask,
+            into: rgba.mutable_span(),
+            width: width,
+            height: height,
+            stride: width * 4,
+            x: stamp.x - xmin,
+            y: stamp.y - ymin,
+            ink: stamp.ink
+        )?
+    }
+    return .ok(Bitmap(width: width, height: height, rgba: consume rgba))
+}

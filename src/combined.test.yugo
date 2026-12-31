@@ -1,0 +1,42 @@
+import core
+import test
+import text
+
+@test
+func marked_and_combined_edits_match_cold_layout() {
+    let fonts = [variable_latin_face()]
+    let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 18), emphasis: .some(Emphasis()), combine_digits: 2)]
+    var editor = test.expect_ok(layout_session(text.literal("A 12, B 345 C\n7 D9 E"), fonts: core.read_span(fonts),
+        styles: core.read_span(styles), inline_extent: 60.0, writing_mode: .vertical_rl, size: 20.0))
+    for edit in [(4, 4, "6"), (3, 4, ""), (3, 3, " "), (8, 9, ""), (0, 0, "1"), (1, 1, "2")] {
+        let p = test.expect_ok(editor.replace(text.ByteRange(start: edit.0, end: edit.1), text.literal(edit.2)))
+        let kept = editor.styles()
+        let cold = test.expect_ok(layout_paragraph(editor.source().view(), fonts: core.read_span(fonts), styles: kept.span(),
+            inline_extent: 60.0, writing_mode: .vertical_rl, size: 20.0))
+        expect_layout(p, cold)
+    }
+}
+
+@test
+func combined_text_has_one_caret_step_and_one_mark() {
+    let fonts = [variable_latin_face()]
+    let red = Ink(red: 200)
+    let styles = [StyleSpan(range: text.ByteRange(start: 0, end: 3), emphasis: .some(Emphasis(mark: .dot, ink: .some(red))), combine: true)]
+    let p = test.expect_ok(layout_paragraph(text.literal("AAAB"), fonts: core.read_span(fonts), styles: core.read_span(styles),
+        inline_extent: 300.0, writing_mode: .vertical_rl, size: 20.0))
+    let end = test.expect_some(caret_rect(p, Caret(offset: 3, affinity: .upstream)))
+    assert(core.abs(end.y - 20.0) < 0.05)
+    test.expect_none(caret_rect(p, Caret(offset: 1, affinity: .downstream)))
+    assert(p.runs[0].size < 20.0 && !p.runs[0].sideways)
+    var marks = 0
+    for run in p.runs.span() { if run.mark { marks += 1 } }
+    assert(marks == 1)
+    var cache = test.expect_ok(renderer())
+    let drawn = test.expect_ok(cache.display(p))
+    var colored = 0
+    for stamp in drawn.stamps.span() { if let ink = stamp.ink, ink == red { colored += 1 } }
+    assert(colored == 1)
+    let line = test.expect_ok(layout_paragraph(text.literal("AAAB"), fonts: core.read_span(fonts), styles: core.read_span(styles),
+        inline_extent: 300.0, size: 20.0))
+    assert(line.runs[0].size == 20.0)
+}

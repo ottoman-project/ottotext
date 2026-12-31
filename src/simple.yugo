@@ -1,0 +1,57 @@
+import core
+import text
+
+// Directly emit an LTR run when every scalar is already normalized, has a
+// nominal glyph, and is outside the first-input coverage of all selected lookups.
+// Any contextual starter, combining mark or default ignorable takes the full path.
+func simple_run(_ plan: borrowing ShapePlan, _ input: text.View, _ alloc: borrowing Allocator)
+    -> Result<Optional<ShapedRun>, ShapeError> {
+    if plan.kerning.count() > 0 || plan.options.direction != .ltr || arabic_rules(plan.options.script) ||
+        indic_script(plan.options.script) || plan.options.script == .thai || plan.options.script == .lao ||
+        text.byte_count(input) == 0 {
+        return .ok(.none)
+    }
+    guard let index = plan.face.index_ else {
+        return .ok(.none)
+    }
+    let pages = index.pages.span()
+    let ids = index.glyphs.span()
+    let subs = plan.sub_index.span()
+    let pos = plan.pos_index.span()
+    let classes = index.classes.span()
+    let bytes = text.bytes(input)
+    var result = allocate<Glyph>(text.scalar_count(input), alloc)?
+    var at = 0
+    var total = 0
+    while at < bytes.count {
+        let c = core.map_error(text.scalar_at(input, at: at), text_error)?
+        let cp = Int(c.value)
+        if cp >= bmp_limit || (scalar_props(cp).flags & flag_simple_nfc) == 0 ||
+            (properties(cp).flags & 3) != 0 {
+            return .ok(.none)
+        }
+        let id = Int(ids[Int(pages[cp >> 8]) * cmap_page_size + (cp & 255)])
+        if id == 0 || (subs.count > 0 && subs[id] != 0) || (pos.count > 0 && pos[id] != 0) {
+            return .ok(.none)
+        }
+        let advance = if classes.count != 0 && classes[id] ==
+            3 { 0 } else { plan.face.advance(id)? }
+        total += advance
+        append(
+            &result,
+            Glyph(
+                id: id,
+                cluster: text.ByteRange(start: at, end: c.next),
+                x_advance: advance,
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+                missing: false
+            )
+        )?
+        at = c.next
+    }
+    return .ok(
+        .some(ShapedRun(face: plan.face, glyphs: freeze(consume result)?, advance: total))
+    )
+}

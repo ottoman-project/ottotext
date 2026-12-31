@@ -1,0 +1,159 @@
+import core
+import test
+import text
+
+func anchor_at(_ name: StaticString, _ x: f64, _ y: f64) -> Anchor { return Anchor(x: x, y: y, name: .some(named(name))) }
+func lettered(_ name: StaticString, _ code: Int, _ width: f64, _ anchors: core.Array<Anchor>) -> Glyph {
+    var g = blank_glyph(named(name), width: width)
+    if code > 0 { g.codes = one(code) }
+    g.anchors = anchors
+    return g
+}
+func two(_ a: Anchor, _ b: Anchor) -> core.Array<Anchor> {
+    var out = core.buffer<Anchor>(capacity: 2)
+    out.append(a)
+    out.append(b)
+    return core.freeze(consume out)
+}
+func accent_font() -> Editor {
+    var list = core.buffer<Glyph>(capacity: 16)
+    list.append(lettered("a", 0x61, 500.0, two(anchor_at("top", 250.0, 480.0), anchor_at("bottom", 240.0, 0.0))))
+    list.append(lettered("a.sc", 0, 560.0, one(anchor_at("top", 280.0, 520.0))))
+    list.append(lettered("circumflexcomb", 0x302, 0.0, two(anchor_at("_top", 100.0, 500.0), anchor_at("top", 110.0, 650.0))))
+    list.append(lettered("acute", 0xB4, 200.0, one(anchor_at("_top", 90.0, 510.0))))
+    list.append(lettered("dotbelowcomb", 0x323, 0.0, one(anchor_at("_bottom", 50.0, -10.0))))
+    list.append(lettered("aacute", 0xE1, 0.0, empty_array<Anchor>()))
+    list.append(lettered("acircumflexacute", 0x1EA5, 0.0, empty_array<Anchor>()))
+    list.append(lettered("acircumflexdotbelow", 0x1EAD, 0.0, empty_array<Anchor>()))
+    list.append(lettered("aacute.sc", 0, 0.0, empty_array<Anchor>()))
+    list.append(lettered("i", 0x69, 200.0, one(anchor_at("top", 1.0, 1.0))))
+    list.append(lettered("dotlessi", 0x131, 210.0, one(anchor_at("top", 100.0, 480.0))))
+    list.append(lettered("iacute", 0xED, 0.0, empty_array<Anchor>()))
+    list.append(lettered("agrave", 0xE0, 0.0, empty_array<Anchor>()))
+    list.append(lettered("cedilla", 0xB8, 0.0, empty_array<Anchor>()))
+    list.append(lettered("c", 0x63, 0.0, empty_array<Anchor>()))
+    list.append(lettered("ccedilla", 0xE7, 33.0, empty_array<Anchor>()))
+    return editor(test.expect_ok(new_document(consume list, info: default_info())))
+}
+func glyph_named(_ e: borrowing Editor, _ name: StaticString) -> Glyph { return test.expect_some(e.document.glyph(test.expect_some(e.document.find(named(name))))) }
+func check_part(_ g: Glyph, _ index: Int, _ base: StaticString, _ x: f64, _ y: f64) {
+    let c = g.components[index]
+    assert(same(c.base.view(), base) && c.place.dx == x && c.place.dy == y)
+}
+
+@test
+func accents_meet_their_letters_at_the_anchors() {
+    var e = accent_font()
+    e.run(.select_all)
+    e.run(.build_accents)
+    let acute = glyph_named(e, "aacute")
+    assert(acute.width == 500.0 && acute.components.count() == 2)
+    check_part(acute, 0, "a", 0.0, 0.0)
+    check_part(acute, 1, "acute", 160.0, -30.0)
+    let stacked = glyph_named(e, "acircumflexacute")
+    check_part(stacked, 1, "circumflexcomb", 150.0, -20.0)
+    check_part(stacked, 2, "acute", 170.0, 120.0)
+    let below = glyph_named(e, "acircumflexdotbelow")
+    assert(below.components.count() == 3)
+    for c in below.components.span() { if same(c.base.view(), "dotbelowcomb") { assert(c.place.dx == 190.0 && c.place.dy == 10.0) } }
+    let small = glyph_named(e, "aacute.sc")
+    check_part(small, 0, "a.sc", 0.0, 0.0)
+    check_part(small, 1, "acute", 190.0, 10.0)
+    let dotless = glyph_named(e, "iacute")
+    check_part(dotless, 0, "dotlessi", 0.0, 0.0)
+    assert(glyph_named(e, "agrave").components.count() == 0 && glyph_named(e, "ccedilla").width == 33.0)
+    assert(contains_text(text.bytes(e.message.view()), core.string_bytes("Built 5 letters and left 2 alone")))
+    e.run(.undo)
+    assert(glyph_named(e, "aacute").components.count() == 0 && glyph_named(e, "iacute").components.count() == 0)
+}
+
+@test
+func building_keeps_drawn_letters() {
+    var e = accent_font()
+    let id = test.expect_some(e.document.find(named("aacute")))
+    e.open(id)
+    e.run(.tool_rectangle)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    stretch(&e, (0.0, 0.0), (100.0, 100.0))
+    e.run(.build_accents)
+    assert(shown(e).components.count() == 0 && shown(e).contours.count() == 1 && e.message.byte_count() > 0)
+}
+
+@test
+func components_are_edited_in_their_place() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (0.0, 0.0), (100.0, 100.0))
+    e.run(.tool_select)
+    e.open(1)
+    type_in(&e, .part, "a")
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    stretch(&e, (50.0, 50.0), (250.0, 80.0))
+    assert(shown(e).components[0].place.dx == 200.0)
+    click(&e, 250.0, 80.0, false, 2)
+    assert(test.expect_some(e.glyph) == 0 && e.view.x == 300.0 && e.view.y == 370.0)
+    stretch(&e, (300.0, 130.0), (320.0, 160.0))
+    var found = false
+    for n in shown(e).contours[0].nodes.span() { if n.x == 120.0 && n.y == 130.0 { found = true } }
+    assert(found)
+    e.view.x += 40.0
+    e.run(.escape)
+    e.run(.escape)
+    assert(test.expect_some(e.glyph) == 1 && e.view.x == 140.0 && e.view.y == 400.0)
+    test.expect_equal(e.selection.count(), 1)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    click(&e, 250.0, 80.0, false, 2)
+    click(&e, 640.0, 300.0, false, 2)
+    assert(test.expect_some(e.glyph) == 1)
+    click(&e, 250.0, 80.0, false, 2)
+    e.run(.grid)
+    assert(core.is_none(e.glyph) && e.hosts.count() == 0)
+    e.open(1)
+    e.view = View(scale: 1.0, x: 100.0, y: 400.0)
+    click(&e, 250.0, 80.0, false, 2)
+    for _ in 0..<4 { e.run(.undo) }
+    let picture = e.scene()
+    assert(picture.steps.count() > 0)
+    e.run(.escape)
+    e.run(.escape)
+}
+
+@test
+func placements_can_be_turned_around() {
+    let p = Placement(xx: 0.5, xy: 0.25, yx: -2.0, yy: 3.0, dx: 40.0, dy: -7.0)
+    let q = p.then(test.expect_some(inverse(p)))
+    assert(core.abs(q.xx - 1.0) < 1.0e-12 && core.abs(q.xy) < 1.0e-12 && core.abs(q.yx) < 1.0e-12 && core.abs(q.yy - 1.0) < 1.0e-12 && core.abs(q.dx) < 1.0e-12 && core.abs(q.dy) < 1.0e-12)
+    assert(core.is_none(inverse(Placement(xx: 1.0, xy: 2.0, yx: 2.0, yy: 4.0))))
+}
+
+@test
+func the_lasso_selects_what_it_encloses() {
+    var e = test_editor()
+    e.run(.tool_rectangle)
+    stretch(&e, (0.0, 0.0), (300.0, 300.0))
+    e.run(.tool_lasso)
+    let path: [(f64, f64); 6] = [(-50.0, -50.0), (60.0, -40.0), (20.0, 150.0), (70.0, 340.0), (-40.0, 350.0), (-80.0, 100.0)]
+    e.handle(at(.down, path[0].0, path[0].1))
+    for p in path { e.handle(at(.drag, p.0, p.1)) }
+    e.handle(at(.up, -80.0, 100.0))
+    test.expect_equal(e.selection.count(), 2)
+    for s in e.selection.span() { assert(shown(e).contours[0].nodes[s.index].x == 0.0) }
+    e.handle(at(.down, 250.0, 250.0, true))
+    e.handle(at(.drag, 350.0, 250.0, true))
+    e.handle(at(.drag, 300.0, 380.0, true))
+    e.handle(at(.up, 300.0, 380.0, true))
+    test.expect_equal(e.selection.count(), 3)
+}
+
+@test
+func curvature_is_that_of_a_circle() {
+    let k = 55.22847498
+    let p = Piece2.cubic(Spot(x: 100.0, y: 0.0), Spot(x: 100.0, y: k), Spot(x: k, y: 100.0), Spot(x: 0.0, y: 100.0))
+    for i in 0...10 {
+        let (place, side, bend) = test.expect_some(bend_at(p, f64(i) / 10.0))
+        assert(core.abs(bend - 0.01) < 0.0003)
+        let middle = place.plus(side.times(100.0))
+        assert(middle.length() < 1.0)
+    }
+    assert(core.is_none(bend_at(.line(Spot(), Spot(x: 1.0)), 0.5)))
+}

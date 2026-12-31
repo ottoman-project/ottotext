@@ -1,0 +1,326 @@
+import core
+import text
+
+public struct Picture {
+    public let width: Int
+    public let height: Int
+    // One byte for each pixel, from the top left. 0 is black.
+    public let gray: core.Array<u8>
+}
+public const max_picture_side: Int = 1600
+
+// The level that divides the pixels best into two groups, each as even as possible.
+func ink_level(_ gray: ReadSpan<u8>) -> f64? {
+    var counts = core.buffer_repeating<Int>(0, count: 256)
+    for g in gray { counts[Int(g)] += 1 }
+    var sum = 0.0
+    for i in 0..<256 { sum += f64(i) * f64(counts[i]) }
+    let n = f64(gray.count)
+    var below = 0.0
+    var sum_below = 0.0
+    var best = 0.0
+    // Several levels in a row can be equally good, as in a picture without grays. Take the middle.
+    var first = -1
+    var last = -1
+    for i in 0..<255 {
+        below += f64(counts[i])
+        sum_below += f64(i) * f64(counts[i])
+        if below == 0.0 || below == n { continue }
+        let apart = sum_below / below - (sum - sum_below) / (n - below)
+        let good = below * (n - below) * apart * apart
+        if good > best * 1.000001 { best = good; first = i; last = i } else if good >= best * 0.999999 { last = i }
+    }
+    return if first < 0 { .none } else { .some((f64(first) + f64(last)) / 2.0 + 0.5) }
+}
+// The lines where the picture crosses the level, in pixels with y down. Ink lies to the left as seen on the picture.
+func level_lines(_ p: borrowing Picture, _ level: f64) -> core.Buffer<core.Array<Spot>> {
+    // One light pixel around everything closes all lines.
+    let w = p.width + 2
+    let h = p.height + 2
+    let gray = p.gray
+    let at = { [gray, w, h] (x: Int, y: Int) -> f64 in return if x == 0 || y == 0 || x == w - 1 || y == h - 1 { 255.0 } else { f64(gray[(y - 1) * (w - 2) + x - 1]) } }
+    // Every crossing is on a line between two pixels: even numbers to the right of a pixel, odd ones below it.
+    var next = core.buffer_repeating<i32>(-1, count: w * h * 2)
+    for y in 0..<(h - 1) {
+        for x in 0..<(w - 1) {
+            let a = at(x, y)
+            let b = at(x + 1, y)
+            let c = at(x + 1, y + 1)
+            let d = at(x, y + 1)
+            let mask = (if a < level { 1 } else { 0 }) + (if b < level { 2 } else { 0 }) + (if c < level { 4 } else { 0 }) + (if d < level { 8 } else { 0 })
+            if mask == 0 || mask == 15 { continue }
+            let top = (y * w + x) * 2
+            let left = top + 1
+            let right = left + 2
+            let bottom = top + w * 2
+            let joined = (a + b + c + d) / 4.0 < level
+            switch mask {
+                case 1: next[left] = i32(top)
+                case 2: next[top] = i32(right)
+                case 3: next[left] = i32(right)
+                case 4: next[right] = i32(bottom)
+                case 5: if joined { next[right] = i32(top); next[left] = i32(bottom) } else { next[left] = i32(top); next[right] = i32(bottom) }
+                case 6: next[top] = i32(bottom)
+                case 7: next[left] = i32(bottom)
+                case 8: next[bottom] = i32(left)
+                case 9: next[bottom] = i32(top)
+                case 10: if joined { next[top] = i32(left); next[bottom] = i32(right) } else { next[top] = i32(right); next[bottom] = i32(left) }
+                case 11: next[bottom] = i32(right)
+                case 12: next[right] = i32(left)
+                case 13: next[right] = i32(top)
+                default: next[top] = i32(left)
+            }
+        }
+    }
+    var out = core.buffer<core.Array<Spot>>(capacity: 8)
+    for start in 0..<next.count() {
+        if next[start] < 0 { continue }
+        var line = core.buffer<Spot>(capacity: 64)
+        var e = start
+        while next[e] >= 0 {
+            let x = e / 2 % w
+            let y = e / 2 / w
+            let below = e % 2 == 1
+            let a = at(x, y)
+            let b = if below { at(x, y + 1) } else { at(x + 1, y) }
+            let t = core.max(0.0, core.min(1.0, (level - a) / (b - a)))
+            line.append(Spot(x: f64(x) - 0.5 + (if below { 0.0 } else { t }), y: f64(y) - 0.5 + (if below { t } else { 0.0 })))
+            let after = Int(next[e])
+            next[e] = -1
+            e = after
+        }
+        out.append(core.freeze(consume line))
+    }
+    return consume out
+}
+func line_area(_ line: ReadSpan<Spot>) -> f64 {
+    var sum = 0.0
+    for i in 0..<line.count { let a = line[i]; let b = line[(i + 1) % line.count]; sum += a.x * b.y - a.y * b.x }
+    return sum / 2.0
+}
+func evenly(_ line: ReadSpan<Spot>) -> core.Array<Spot> {
+    var length = 0.0
+    for i in 0..<line.count { length += line[(i + 1) % line.count].minus(line[i]).length() }
+    let n = core.max(8, Int(length + 0.5))
+    let step = length / f64(n)
+    var out = core.buffer<Spot>(capacity: n)
+    var gone = 0.0
+    for i in 0..<line.count {
+        let a = line[i]
+        let b = line[(i + 1) % line.count]
+        let far = b.minus(a).length()
+        while out.count() < n && f64(out.count()) * step < gone + far { out.append(a.toward(b, (f64(out.count()) * step - gone) / far)) }
+        gone += far
+    }
+    return core.freeze(consume out)
+}
+const corner_reach: Int = 5
+
+// The middle and the direction of a row of places, by least squares.
+func direction_of(_ line: ReadSpan<Spot>, _ from: Int, _ count: Int) -> (Spot, Spot) {
+    let n = line.count
+    var middle = Spot()
+    for i in 0..<count { middle = middle.plus(line[(from + i + n) % n]) }
+    middle = middle.times(1.0 / f64(count))
+    var way = Spot()
+    for i in 0..<count { way = way.plus(line[(from + i + n) % n].minus(middle).times(f64(i) - f64(count - 1) / 2.0)) }
+    let size = way.length()
+    return (middle, if size > 1.0e-9 { way.times(1.0 / size) } else { Spot(x: 1.0) })
+}
+func corners_of(_ line: ReadSpan<Spot>) -> core.Buffer<Int> {
+    let n = line.count
+    var out = core.buffer<Int>(capacity: 8)
+    if n < corner_reach * 4 { return consume out }
+    var turns = core.buffer<f64>(capacity: n)
+    for i in 0..<n {
+        let u = line[i].minus(line[(i - corner_reach + n) % n])
+        let v = line[(i + corner_reach) % n].minus(line[i])
+        turns.append((u.x * v.x + u.y * v.y) / core.max(1.0e-9, u.length() * v.length()))
+    }
+    for i in 0..<n {
+        // A turn of more than about 40 degrees, and the sharpest one around.
+        if turns[i] > 0.766 { continue }
+        var sharpest = true
+        for k in 1...corner_reach { if turns[(i + k) % n] < turns[i] || turns[(i - k + n) % n] <= turns[i] { sharpest = false } }
+        if !sharpest { continue }
+        // Bends turn as much in the parts beside the middle. At a corner, the sides are straight.
+        let before = direction_of(line, i - corner_reach - 2, corner_reach + 1).1
+        let after = direction_of(line, i + 2, corner_reach + 1).1
+        let further_before = direction_of(line, i - corner_reach * 2 - 2, corner_reach + 1).1
+        let further_after = direction_of(line, i + corner_reach + 2, corner_reach + 1).1
+        let here = 1.0 - (before.x * after.x + before.y * after.y)
+        let beside = (1.0 - (before.x * further_before.x + before.y * further_before.y)) + (1.0 - (after.x * further_after.x + after.y * further_after.y))
+        if here > beside * 0.75 { out.append(i) }
+    }
+    return consume out
+}
+// Pictures blur corners a little. They belong where the two sides meet.
+func sharpened(_ line: ReadSpan<Spot>, _ i: Int) -> Spot {
+    let (a, u) = direction_of(line, i - corner_reach - 1, corner_reach)
+    let (b, v) = direction_of(line, i + 2, corner_reach)
+    let cross = u.x * v.y - u.y * v.x
+    if core.abs(cross) < 0.2 { return line[i] }
+    let d = b.minus(a)
+    let p = a.plus(u.times((d.x * v.y - d.y * v.x) / cross))
+    return if p.minus(line[i]).length() < 2.5 { p } else { line[i] }
+}
+
+// Fit curves to a row of places. The directions at both ends lead inward. After P. J. Schneider, "An algorithm for automatically fitting digitized curves".
+func fit_curves(_ line: ReadSpan<Spot>, _ from: Spot, _ to: Spot, _ slack: f64, _ depth: Int, _ out: inout core.Buffer<Piece2>) {
+    let n = line.count
+    let a = line[0]
+    let d = line[n - 1]
+    let whole = d.minus(a)
+    let far = whole.length()
+    if n <= 2 || far < 1.0e-6 && n < 4 { out.append(.line(a, d)); return }
+    if far > 1.0e-6 {
+        var off = 0.0
+        for p in line { off = core.max(off, core.abs(beside(whole, p.minus(a)))) }
+        if off < slack * (if depth == 0 { 0.75 } else { 0.5 }) && (depth == 0 || far > 12.0) { out.append(.line(a, d)); return }
+    }
+    var u = core.buffer<f64>(capacity: n)
+    u.append(0.0)
+    for i in 1..<n { u.append(u[i - 1] + line[i].minus(line[i - 1]).length()) }
+    let length = u[n - 1]
+    if length < 1.0e-9 { return }
+    for i in 0..<n { u[i] = u[i] / length }
+    var worst = 0
+    for round in 0..<6 {
+        let c = fitted(line, u.span(), from, to, length)
+        var error = 0.0
+        worst = n / 2
+        for i in 1..<(n - 1) {
+            let e = c.at(u[i]).minus(line[i]).length()
+            if e > error { error = e; worst = i }
+        }
+        if error <= slack { out.append(c); return }
+        if error > slack * 6.0 || round == 5 { break }
+        // Move each place to the closest one on the curve, by one step of Newton's method.
+        for i in 1..<(n - 1) {
+            let first = pace(c, u[i])
+            let gap = c.at(u[i]).minus(line[i])
+            let h = 0.0001
+            let second = pace(c, core.min(1.0, u[i] + h)).minus(pace(c, core.max(0.0, u[i] - h))).times(1.0 / (core.min(1.0, u[i] + h) - core.max(0.0, u[i] - h)))
+            let slope = first.x * first.x + first.y * first.y + gap.x * second.x + gap.y * second.y
+            if core.abs(slope) > 1.0e-9 { u[i] = core.max(0.0, core.min(1.0, u[i] - (gap.x * first.x + gap.y * first.y) / slope)) }
+        }
+    }
+    if depth >= 24 || n < 5 { out.append(.line(a, d)); return }
+    worst = core.max(2, core.min(n - 3, worst))
+    let reach = core.min(4, core.min(worst, n - 1 - worst))
+    let way = direction_of(line, worst - reach, reach * 2 + 1).1
+    fit_curves(line[0..<(worst + 1)], from, way.times(-1.0), slack, depth + 1, &out)
+    fit_curves(line[worst..<n], way, to, slack, depth + 1, &out)
+}
+func fitted(_ line: ReadSpan<Spot>, _ u: ReadSpan<f64>, _ from: Spot, _ to: Spot, _ length: f64) -> Piece2 {
+    let a = line[0]
+    let d = line[line.count - 1]
+    var c00 = 0.0
+    var c01 = 0.0
+    var c11 = 0.0
+    var x0 = 0.0
+    var x1 = 0.0
+    for i in 0..<line.count {
+        let t = u[i]
+        let s = 1.0 - t
+        let b1 = 3.0 * t * s * s
+        let b2 = 3.0 * t * t * s
+        let p = from.times(b1)
+        let q = to.times(b2)
+        c00 += p.x * p.x + p.y * p.y
+        c01 += p.x * q.x + p.y * q.y
+        c11 += q.x * q.x + q.y * q.y
+        let rest = line[i].minus(a.times(s * s * s + b1).plus(d.times(t * t * t + b2)))
+        x0 += p.x * rest.x + p.y * rest.y
+        x1 += q.x * rest.x + q.y * rest.y
+    }
+    let size = c00 * c11 - c01 * c01
+    var one_side = 0.0
+    var other = 0.0
+    if core.abs(size) > 1.0e-12 { one_side = (x0 * c11 - x1 * c01) / size; other = (c00 * x1 - c01 * x0) / size }
+    // Handles that point backward or are too long would make loops.
+    if one_side < length * 0.02 || other < length * 0.02 || one_side + other > length * 1.5 { one_side = length / 3.0; other = one_side }
+    return .cubic(a, a.plus(from.times(one_side)), d.plus(to.times(other)), d)
+}
+func traced_line(_ line: ReadSpan<Spot>, _ slack: f64) -> core.Buffer<Piece2> {
+    let n = line.count
+    var out = core.buffer<Piece2>(capacity: 16)
+    let corners = corners_of(line)
+    if corners.count() == 0 {
+        // Begin at the lowest place, where a round shape has a point anyway.
+        var start = 0
+        for i in 0..<n { if line[i].y > line[start].y { start = i } }
+        var row = core.buffer<Spot>(capacity: n + 1)
+        for i in 0...n { row.append(line[(start + i) % n]) }
+        let reach = core.min(4, n / 4)
+        var way = direction_of(line, start - reach, reach * 2 + 1).1
+        if core.abs(way.x) > 0.95 { way = Spot(x: if way.x > 0.0 { 1.0 } else { -1.0 }) }
+        fit_curves(row.span(), way, way.times(-1.0), slack, 1, &out)
+        return consume out
+    }
+    for k in 0..<corners.count() {
+        let i = corners[k]
+        var j = corners[(k + 1) % corners.count()]
+        if j <= i { j += n }
+        var row = core.buffer<Spot>(capacity: j - i + 1)
+        row.append(sharpened(line, i))
+        for m in (i + 2)..<core.max(i + 2, j - 1) { row.append(line[m % n]) }
+        row.append(sharpened(line, j % n))
+        let count = core.min(corner_reach, core.max(2, (j - i - 3)))
+        let from = if row.count() < 5 { row[row.count() - 1].minus(row[0]) } else { direction_of(line, i + 2, count).1 }
+        let to = if row.count() < 5 { row[0].minus(row[row.count() - 1]) } else { direction_of(line, j - 1 - count, count).1.times(-1.0) }
+        fit_curves(row.span(), from.times(1.0 / core.max(1.0e-9, from.length())), to.times(1.0 / core.max(1.0e-9, to.length())), slack, 0, &out)
+    }
+    return consume out
+}
+// Pixels count from the lower left corner before they are placed.
+func trace_picture(_ p: borrowing Picture, _ to: Placement, _ clockwise: Bool) -> Result<Drawing, Problem> {
+    if p.width < 1 || p.height < 1 || p.width > max_picture_side || p.height > max_picture_side || p.gray.count() != p.width * p.height { return .err(problem(.invalid, "This picture is too large")) }
+    guard let level = ink_level(p.gray.span()) else { return .err(problem(.invalid, "This picture has only one color")) }
+    let mirrored = to.xx * to.yy - to.xy * to.yx < 0.0
+    var out = core.buffer<Contour>(capacity: 8)
+    for line in level_lines(p, level).span() {
+        if core.abs(line_area(line.span())) < 12.0 { continue }
+        let even = evenly(line.span())
+        var curves = core.buffer<Piece2>(capacity: 16)
+        let high = f64(p.height)
+        let place = { [to, high] (s: Spot) -> Spot in
+            let at = to.apply(s.x, high - s.y)
+            return Spot(x: at.0, y: at.1)
+        }
+        for c in traced_line(even.span(), 0.45).span() {
+            switch c {
+                case .line(let a, let b): if b.minus(a).length() > 1.0e-6 { curves.append(.line(place(a), place(b))) }
+                case .quadratic(let a, let b, let e): curves.append(.quadratic(place(a), place(b), place(e)))
+                case .cubic(let a, let b, let d, let e): curves.append(.cubic(place(a), place(b), place(d), place(e)))
+            }
+        }
+        if curves.count() < 2 { continue }
+        let made = curves_contour(curves.span())
+        if made.nodes.count() < 3 { continue }
+        let nodes = rounded_nodes(with_extremes(made.nodes.span()).span())
+        out.append(Contour(nodes: if clockwise != mirrored { reverse_contour(nodes.span()) } else { nodes }))
+        if out.count() > 5000 { return .err(problem(.limit, "This picture has too many small shapes")) }
+    }
+    if out.count() == 0 { return .err(problem(.invalid, "This picture has no shapes that are large enough")) }
+    return .ok(Drawing(contours: with_smooth_points(core.freeze(consume out)), width: 0.0, skipped: 0))
+}
+extension Editor {
+    public mutating func trace(_ p: borrowing Picture, placed: Bool = false) -> Result<(), Problem> {
+        guard let g = self.open_glyph() else { return .err(problem(.invalid, "First open the glyph that the picture is for")) }
+        if let why = self.locked { return .err(Problem(kind: .invalid, detail: "This font cannot be edited", item: .some(why))) }
+        if p.width < 1 || p.height < 1 { return .err(problem(.invalid, "This picture is empty")) }
+        var place = page_place(f64(p.height), self.document.info())
+        var width = core.floor(f64(p.width) * place.xx + 0.5)
+        if placed {
+            guard let image = g.image, let file = self.image, file.file == image.file else { return .err(problem(.invalid, "The image of this glyph is missing")) }
+            // The picture may have been made smaller for tracing.
+            place = Placement(xx: file.width / f64(p.width), yy: file.height / f64(p.height)).then(image.place)
+            width = 0.0
+        }
+        let made = trace_picture(p, place, self.clockwise)?
+        self.add_drawing(g, Drawing(contours: made.contours, width: width, skipped: 0))
+        self.message = named("")
+        return .ok(())
+    }
+}

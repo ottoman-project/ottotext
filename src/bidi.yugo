@@ -1,0 +1,418 @@
+import core
+import text
+
+public enum BaseDirection: core.Equatable {
+    case auto
+    case ltr
+    case rtl
+}
+struct BidiChar {
+    let code: Int
+    let start: Int
+    let end: Int
+    let original: Int
+    var kind: Int
+    var level: Int = 0
+    var mate: Int = -1
+    var removed: Bool = false
+}
+struct BidiParagraph {
+    var chars: core.Buffer<BidiChar>
+    let base: Int
+}
+struct Embedding {
+    let level: Int
+    let override_kind: Int
+    let isolate: Bool
+}
+struct LevelRun {
+    let start: Int
+    let end: Int
+    var link: Int = -1
+    var continuation: Bool = false
+}
+const max_bidi_level: Int = 125 // UAX 9 BD2
+const bracket_stack_size: Int = 63 // UAX 9 BD16
+func isolate(_ k: Int) -> Bool {
+    return k == bidi_lri || k == bidi_rli || k == bidi_fsi
+}
+func level_kind(_ level: Int) -> Int {
+    return if level % 2 == 0 { bidi_l } else { bidi_r }
+}
+func external_strong(_ chars: ReadSpan<BidiChar>, _ start: Int, _ end: Int) -> Int {
+    var at = start
+    while at < end {
+        let row = chars[at]
+        if row.original == bidi_l {
+            return bidi_l
+        }
+        if row.original == bidi_r || row.original == bidi_al {
+            return bidi_r
+        }
+        if isolate(row.original) {
+            if row.mate < 0 {
+                break
+            }
+            at = row.mate
+        }
+        at += 1
+    }
+    return bidi_l
+}
+func bracket_pair(_ code: Int) -> (Int, Bool) {
+    let data = core.static_bytes(#embed_bytes("assets/brackets.bin"))
+    var lo = 0
+    var hi = data.count / 9
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let value = little32(data, mid * 9)
+        if code < value {
+            hi = mid
+        } else if code > value {
+            lo = mid + 1
+        } else {
+            return (little32(data, mid * 9 + 4), data[mid * 9 + 8] == 1)
+        }
+    }
+    return (0, false)
+}
+func strong(_ kind: Int) -> Int {
+    if kind == bidi_en || kind == bidi_an {
+        return bidi_r
+    }
+    return kind
+}
+func neutral(_ k: Int) -> Bool {
+    return k == bidi_on || k == bidi_ws || k == bidi_b || k == bidi_s || isolate(k) || k == bidi_pdi
+}
+func resolve_sequence(
+    _ chars: inout core.Buffer<BidiChar>,
+    _ indices: ReadSpan<Int>,
+    _ sos: Int,
+    _ eos: Int
+) -> Result<(), ShapeError> {
+    let n = indices.count
+    let embedding = level_kind(chars[indices[0]].level)
+    var prev = sos
+    var last_strong = sos
+    for at in indices {
+        var k = chars[at].kind
+        if k == bidi_nsm {
+            k = if isolate(prev) || prev == bidi_pdi { bidi_on } else { prev }
+        }
+        prev = k
+        if k == bidi_en && last_strong == bidi_al {
+            k = bidi_an
+        }
+        if k == bidi_r || k == bidi_l || k == bidi_al {
+            last_strong = k
+        }
+        if k == bidi_al {
+            k = bidi_r
+        }
+        chars[at].kind = k
+    }
+    for i in 1..<(n - 1) {
+        let at = indices[i]
+        let k = chars[at].kind
+        if k != bidi_es && k != bidi_cs {
+            continue
+        }
+        let left = chars[indices[i - 1]].kind
+        let right = chars[indices[i + 1]].kind
+        if left == right && (left == bidi_en || (left == bidi_an && k == bidi_cs)) {
+            chars[at].kind = left
+        }
+    }
+    var i = 0
+    while i < n {
+        if chars[indices[i]].kind != bidi_et {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && chars[indices[i]].kind == bidi_et {
+            i += 1
+        }
+        let adjacent = (start > 0 && chars[indices[start - 1]].kind == bidi_en) || (
+            i < n && chars[indices[i]].kind == bidi_en
+        )
+        for j in start..<i {
+            chars[indices[j]].kind = if adjacent { bidi_en } else { bidi_on }
+        }
+    }
+    last_strong = sos
+    for at in indices {
+        let k = chars[at].kind
+        if k == bidi_es || k == bidi_cs {
+            chars[at].kind = bidi_on
+        } else if k == bidi_en && last_strong == bidi_l {
+            chars[at].kind = bidi_l
+        } else if k == bidi_r || k == bidi_l {
+            last_strong = k
+        }
+    }
+    // BD16 pairs are processed in opening order even when they close inside-out.
+    var opens: [Int; 63] = [0; 63]
+    var count = 0
+    var pairs = allocate<Int>(n, chars.allocator())?
+    for _ in 0..<n {
+        append(&pairs, -1)?
+    }
+    for j in 0..<n {
+        let row = chars[indices[j]]
+        if row.kind != bidi_on {
+            continue
+        }
+        let (partner, opening) = bracket_pair(row.code)
+        if partner == 0 {
+            continue
+        }
+        if opening {
+            if count == bracket_stack_size {
+                break
+            }
+            opens[count] = j
+            count += 1
+        } else {
+            var k = count
+            while k > 0 {
+                k -= 1
+                let c = chars[indices[opens[k]]].code
+                // U+2329 and U+3008 are canonically equivalent opening brackets.
+                if c == partner || (
+                    (c == 0x2329 || c == 0x3008) && (partner == 0x2329 || partner == 0x3008)
+                ) {
+                    pairs[opens[k]] = j
+                    count = k
+                    break
+                }
+            }
+        }
+    }
+    var preceding = sos
+    for j in 0..<n {
+        let end = pairs[j]
+        if end >= 0 {
+            var resolved = -1
+            for k in (j + 1)..<end {
+                let s = strong(chars[indices[k]].kind)
+                if s == embedding {
+                    resolved = embedding
+                    break
+                }
+                if s == bidi_l || s == bidi_r {
+                    resolved = preceding
+                }
+            }
+            if resolved >= 0 {
+                for which in 0..<2 {
+                    var k = if which == 0 { j } else { end }
+                    chars[indices[k]].kind = resolved
+                    k += 1
+                    while k < n && chars[indices[k]].original == bidi_nsm {
+                        chars[indices[k]].kind = resolved
+                        k += 1
+                    }
+                }
+            }
+        }
+        let s = strong(chars[indices[j]].kind)
+        if s == bidi_l || s == bidi_r {
+            preceding = s
+        }
+    }
+    i = 0
+    prev = sos
+    while i < n {
+        let at = indices[i]
+        if !neutral(chars[at].kind) {
+            prev = strong(chars[at].kind)
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && neutral(chars[indices[i]].kind) {
+            i += 1
+        }
+        let next = if i == n { eos } else { strong(chars[indices[i]].kind) }
+        let resolved = if prev == next { prev } else { embedding }
+        for j in start..<i {
+            chars[indices[j]].kind = resolved
+        }
+    }
+    for at in indices {
+        let k = chars[at].kind
+        if embedding == bidi_l {
+            if k == bidi_r {
+                chars[at].level += 1
+            } else if k == bidi_an || k == bidi_en {
+                chars[at].level += 2
+            }
+        } else if k != bidi_r {
+            chars[at].level += 1
+        }
+    }
+    return .ok(())
+}
+func bidi_paragraph(_ text_input: text.View, _ direction: BaseDirection) -> Result<BidiParagraph,
+    ShapeError> {
+    let alloc = core.system_allocator()
+    var chars = allocate<BidiChar>(text.scalar_count(text_input), alloc)?
+    var isolates = allocate<Int>(16, alloc)?
+    var p = 0
+    while p < text.byte_count(text_input) {
+        let scalar = core.map_error(text.scalar_at(text_input, at: p), text_error)?
+        let code = Int(scalar.value)
+        let kind = scalar_props(code).bidi
+        let id = chars.count()
+        append(
+            &chars,
+            BidiChar(code: code, start: p, end: scalar.next, original: kind, kind: kind)
+        )?
+        if isolate(kind) {
+            append(&isolates, id)?
+        } else if kind == bidi_pdi && isolates.count() > 0 {
+            let mate = isolates[isolates.count() - 1]
+            isolates.truncate(count: isolates.count() - 1)
+            chars[id].mate = mate
+            chars[mate].mate = id
+        }
+        p = scalar.next
+    }
+    let n = chars.count()
+    var base = if direction == .rtl { 1 } else { 0 }
+    if direction == .auto && external_strong(chars.span(), 0, n) == bidi_r {
+        base = 1
+    }
+    var stack = allocate<Embedding>(max_bidi_level + 2, alloc)?
+    append(&stack, Embedding(level: base, override_kind: -1, isolate: false))?
+    var overflow_isolates = 0
+    var overflow_embeddings = 0
+    var valid_isolates = 0
+    var visible = allocate<Int>(n, alloc)?
+    var explicit = allocate<Int>(n, alloc)?
+    for i in 0..<n {
+        let kind = chars[i].original
+        var top = stack[stack.count() - 1]
+        chars[i].level = top.level
+        if kind == bidi_rle || kind == bidi_lre || kind == bidi_lro || kind == bidi_rlo ||
+            isolate(kind) {
+            let iso = isolate(kind)
+            var right = kind == bidi_rle || kind == bidi_rlo || kind == bidi_rli
+            if kind == bidi_fsi {
+                let end = if chars[i].mate >= 0 { chars[i].mate } else { n }
+                right = external_strong(chars.span(), i + 1, end) == bidi_r
+            }
+            if !iso {
+                chars[i].removed = true
+            } else if top.override_kind >= 0 {
+                chars[i].kind = top.override_kind
+            }
+            let next = if right { (top.level + 1) | 1 } else { (top.level + 2) & ~1 }
+            if next <= max_bidi_level && overflow_isolates == 0 && overflow_embeddings == 0 {
+                if iso {
+                    valid_isolates += 1
+                }
+                var ov = -1
+                if kind == bidi_lro {
+                    ov = bidi_l
+                } else if kind == bidi_rlo {
+                    ov = bidi_r
+                }
+                append(&stack, Embedding(level: next, override_kind: ov, isolate: iso))?
+            } else if iso {
+                overflow_isolates += 1
+            } else if overflow_isolates == 0 {
+                overflow_embeddings += 1
+            }
+        } else if kind == bidi_pdi {
+            if overflow_isolates > 0 {
+                overflow_isolates -= 1
+            } else if valid_isolates > 0 {
+                overflow_embeddings = 0
+                while !stack[stack.count() - 1].isolate {
+                    stack.truncate(count: stack.count() - 1)
+                }
+                stack.truncate(count: stack.count() - 1)
+                valid_isolates -= 1
+            }
+            top = stack[stack.count() - 1]
+            chars[i].level = top.level
+            if top.override_kind >= 0 {
+                chars[i].kind = top.override_kind
+            }
+        } else if kind == bidi_pdf {
+            chars[i].removed = true
+            if overflow_isolates == 0 {
+                if overflow_embeddings > 0 {
+                    overflow_embeddings -= 1
+                } else if stack.count() > 1 && !top.isolate {
+                    stack.truncate(count: stack.count() - 1)
+                }
+            }
+        } else if kind == bidi_bn {
+            chars[i].removed = true
+        } else if kind == bidi_b {
+            chars[i].level = base
+        } else if top.override_kind >= 0 {
+            chars[i].kind = top.override_kind
+        }
+        append(&explicit, chars[i].level)?
+        if !chars[i].removed {
+            append(&visible, i)?
+        }
+    }
+    var run_ids = allocate<Int>(n, alloc)?
+    for _ in 0..<n {
+        append(&run_ids, -1)?
+    }
+    var runs = allocate<LevelRun>(16, alloc)?
+    var i = 0
+    while i < visible.count() {
+        let start = i
+        let level = explicit[visible[i]]
+        while i < visible.count() && explicit[visible[i]] == level {
+            run_ids[visible[i]] = runs.count()
+            i += 1
+        }
+        append(&runs, LevelRun(start: start, end: i))?
+    }
+    for r in 0..<runs.count() {
+        let last = chars[visible[runs[r].end - 1]]
+        if isolate(last.original) && last.mate >= 0 {
+            let next = run_ids[last.mate]
+            runs[r].link = next
+            runs[next].continuation = true
+        }
+    }
+    var sequence = allocate<Int>(n, alloc)?
+    for r in 0..<runs.count() {
+        if runs[r].continuation {
+            continue
+        }
+        sequence.truncate(count: 0)
+        var id = r
+        var end = 0
+        while id >= 0 {
+            let run = runs[id]
+            end = run.end
+            for j in run.start..<end {
+                append(&sequence, visible[j])?
+            }
+            id = run.link
+        }
+        let first = runs[r].start
+        let before = if first == 0 { base } else { explicit[visible[first - 1]] }
+        let after = if end == visible.count() || isolate(chars[visible[end -
+                1]].original) { base } else { explicit[visible[end]] }
+        let level = explicit[visible[first]]
+        resolve_sequence(
+            &chars,
+            sequence.span(),
+            level_kind(core.max(before, level)),
+            level_kind(core.max(after, level))
+        )?
+    }
+    return .ok(BidiParagraph(chars: consume chars, base: base))
+}

@@ -1,0 +1,42 @@
+import core
+import test
+
+func area(_ list: ReadSpan<Contour>) -> f64 {
+    var sum = 0.0
+    for c in list {
+        var first: Spot? = .none
+        var last = Spot()
+        for s in segments(c.nodes.span()).span() {
+            for p in pieces(c.nodes.span(), s).span() {
+                if core.is_none(first) { first = .some(p.at(0.0)); last = p.at(0.0) }
+                for i in 1..<65 { let q = p.at(f64(i) / 64.0); sum += last.x * q.y - last.y * q.x; last = q }
+            }
+        }
+    }
+    return sum * 0.5
+}
+
+@test
+func a_cut_keeps_the_area_and_joins_rings() {
+    let hole = place_nodes(reverse_contour(round_shape().span()).span(), Placement(xx: 0.5, yy: 0.5))
+    let ring = [Contour(nodes: round_shape()), Contour(nodes: hole)]
+    let whole = area(core.read_span(ring))
+    for height in [-90.0, -30.5, 0.0, 10.0, 49.0, 60.0] {
+        let cut = test.expect_some(cut_contours(core.read_span(ring), Spot(x: -200.0, y: height), Spot(x: 200.0, y: height + 1.0)))
+        for c in cut.span() { expect_valid(c.nodes.span()) }
+        // Coordinates are rounded, so the area moves a little.
+        assert(core.abs(area(cut.span()) - whole) < 200.0)
+        test.expect_equal(cut.count(), if core.abs(height) < 50.0 { 2 } else { 3 })
+        for c in cut.span() {
+            guard let e = contour_extent(c.nodes.span(), .none) else { continue }
+            let hole_only = e.top <= 51.0 && e.bottom >= -51.0 && e.left > -52.0
+            assert(hole_only || e.bottom >= height - 2.0 || e.top <= height + 2.0)
+        }
+    }
+    let one = [Contour(nodes: square())]
+    assert(core.is_none(cut_contours(core.read_span(one), Spot(x: 200.0, y: 0.0), Spot(x: 200.0, y: 100.0))))
+    assert(core.is_none(cut_contours(core.read_span(one), Spot(x: -20.0, y: 50.0), Spot(x: 50.0, y: 50.0))))
+    let halves = test.expect_some(cut_contours(core.read_span(one), Spot(x: -10.0, y: -10.0), Spot(x: 110.0, y: 110.0)))
+    test.expect_equal(halves.count(), 2)
+    assert(area(halves.span()) == 10000.0)
+}

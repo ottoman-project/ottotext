@@ -1,0 +1,292 @@
+import core
+import math
+import system
+import text
+
+struct ImportedMaster {
+    var name: text.String
+    var place: core.Array<f64>
+    var info: FontInfo
+    var glyphs: core.Array<Glyph>
+    // In degrees, positive to the left as in UFO.
+    var slant: f64 = 0.0
+}
+struct Imported {
+    var family: text.String
+    var axes: core.Array<Axis>
+    var masters: core.Array<ImportedMaster>
+    var main: Int
+    var instances: core.Array<Instance>
+    var features: text.String
+    var copyright: text.String? = nil
+    var designer: text.String? = nil
+    var hidden: core.Array<text.String>
+    var left_out: LeftOut = LeftOut()
+}
+struct LeftOut {
+    var layers: Int = 0
+    var smart: Int = 0
+    var contours: Int = 0
+    var masters: Int = 0
+    var instances: Int = 0
+    var rules: Int = 0
+}
+public struct Converted {
+    public let path: text.String
+    public let note: text.String
+}
+
+func imported_contour(_ points: ReadSpan<Node>, _ closed: Bool) -> Contour? {
+    let n = points.count
+    var out = core.buffer<Node>(capacity: n)
+    for i in 0..<n {
+        if points[i].kind == .control {
+            // Control points before a line, or at the ends of an open contour, have no effect.
+            var k = i + 1
+            while k < i + n && points[k % n].kind == .control { k += 1 }
+            if k < i + n && points[k % n].kind == .line { continue }
+            if !closed && (k >= n || out.count() == 0) { continue }
+        }
+        var p = points[i]
+        if !closed && out.count() == 0 { p.kind = .move }
+        out.append(p)
+    }
+    if out.count() == 0 || core.is_some(contour_fault(out.span())) { return .none }
+    return .some(Contour(nodes: core.freeze(consume out)))
+}
+func imported_kerning(_ pairs: core.Array<(text.String, text.String, f64)>, _ first: core.Array<(text.String, core.Array<text.String>)>, _ second: core.Array<(text.String, core.Array<text.String>)>, _ glyphs: ReadSpan<Glyph>) -> Kerning? {
+    // Groups in pairs start with @. No glyph name does.
+    var ids = core.hash_map<text.String, Int>(capacity: glyphs.count + 16)
+    for i in 0..<glyphs.count { _ = ids.insert(glyphs[i].name, i) }
+    var firsts = core.hash_map<text.String, Int>(capacity: first.count() + 16)
+    var seconds = core.hash_map<text.String, Int>(capacity: second.count() + 16)
+    let one_side = kern_groups(first, ids, &firsts)
+    let other = kern_groups(second, ids, &seconds)
+    var known = core.hash_map<Int, Int>(capacity: pairs.count() + 16)
+    var out = core.buffer<KernPair>(capacity: pairs.count())
+    for p in pairs.span() {
+        guard let a = kern_side(p.0, firsts, ids), let b = kern_side(p.1, seconds, ids) else { continue }
+        let pair = KernPair(first: a, second: b, value: p.2)
+        let key = sides_key(pair.first, pair.second)
+        if let old = known.get(key) { let i = old.pointee; out[i] = pair; continue }
+        _ = known.insert(key, out.count())
+        out.append(pair)
+    }
+    if out.count() + one_side.count() + other.count() == 0 { return .none }
+    return .some(Kerning(pairs: core.freeze(consume out), first_groups: one_side, second_groups: other))
+}
+func kern_side(_ name: text.String, _ groups: borrowing core.HashMap<text.String, Int>, _ ids: borrowing core.HashMap<text.String, Int>) -> Int? {
+    if let g = groups.get(name) { return .some(g.pointee) }
+    if let i = ids.get(name) { return .some(i.pointee) }
+    return .none
+}
+func kern_groups(_ list: core.Array<(text.String, core.Array<text.String>)>, _ ids: borrowing core.HashMap<text.String, Int>, _ names: inout core.HashMap<text.String, Int>) -> core.Array<KernGroup> {
+    var out = core.buffer<KernGroup>(capacity: list.count())
+    var used = core.hash_set<Int>(capacity: 64)
+    for g in list.span() {
+        var members = core.buffer<Int>(capacity: g.1.count())
+        for m in g.1.span() { if let id = ids.get(m) { let i = id.pointee; if !used.contains(i) { _ = used.insert(i); members.append(i) } } }
+        var marked = make_text()
+        put_literal(&marked, "@")
+        put_view(&marked, g.0.view())
+        _ = names.insert(finish_text(consume marked), -1 - out.count())
+        out.append(KernGroup(name: g.0, members: core.freeze(consume members)))
+    }
+    return core.freeze(consume out)
+}
+extension Imported {
+    mutating func settle() -> Result<(), Problem> {
+        if self.masters.count() == 0 { return .err(problem(.unsupported, "This font has no masters")) }
+        var kept = core.buffer<ImportedMaster>(capacity: self.masters.count())
+        let main = 0
+        // The main master first, so that it is never the one that goes.
+        for turn in 0..<self.masters.count() {
+            let i = if turn == 0 { self.main } else if turn <= self.main { turn - 1 } else { turn }
+            var known = false
+            for m in kept.span() { if same_place(m.place.span(), self.masters[i].place.span()) { known = true } }
+            if known { self.left_out.masters += 1 } else { kept.append(self.masters[i]) }
+        }
+        var used = core.buffer<Int>(capacity: self.axes.count())
+        for a in 0..<self.axes.count() { for m in kept.span() { if m.place[a] != kept[main].place[a] { used.append(a); break } } }
+        for i in 0..<kept.count() { kept[i].place = some_values(kept[i].place, used.span()) }
+        var axes = core.buffer<Axis>(capacity: used.count())
+        for a in used.span() { axes.append(self.axes[a]) }
+        var instances = core.buffer<Instance>(capacity: self.instances.count())
+        for s in self.instances.span() {
+            var inside = true
+            for a in used.span() {
+                let low = s.place[a]
+                let axis = self.axes[a]
+                if low < axis.design(axis.minimum) - 1.0e-6 || low > axis.design(axis.maximum) + 1.0e-6 { inside = false }
+            }
+            if inside { instances.append(Instance(name: s.name, place: some_values(s.place, used.span()))) } else { self.left_out.instances += 1 }
+        }
+        self.masters = core.freeze(consume kept)
+        self.main = main
+        self.axes = core.freeze(consume axes)
+        self.instances = core.freeze(consume instances)
+        return .ok(())
+    }
+    func note(_ to: text.View) -> text.String {
+        var out = make_text()
+        put_literal(&out, "Converted into ")
+        put_view(&out, to)
+        put_literal(&out, ". The original file stays as it is")
+        let l = self.left_out
+        let parts: [(Int, StaticString, StaticString); 6] = [(l.masters, "master in the place of another", "masters in the place of others"), (l.layers, "extra layer", "extra layers"), (l.smart, "smart component’s settings", "smart components’ settings"),
+            (l.contours, "contour that cannot be read", "contours that cannot be read"), (l.instances, "style outside the masters", "styles outside the masters"), (l.rules, "rule that varies with the axes", "rules that vary with the axes")]
+        var first = true
+        for p in parts {
+            if p.0 == 0 { continue }
+            put_literal(&out, if first { ". Left out: " } else { ", " })
+            first = false
+            put_format(&out, "\(p.0) ")
+            put_literal(&out, if p.0 == 1 { p.1 } else { p.2 })
+        }
+        return finish_text(consume out)
+    }
+}
+func some_values(_ list: core.Array<f64>, _ which: ReadSpan<Int>) -> core.Array<f64> {
+    var out = core.buffer<f64>(capacity: which.count)
+    for i in which { out.append(list[i]) }
+    return core.freeze(consume out)
+}
+func file_stem(_ value: text.View) -> text.String {
+    var out = core.buffer<u8>(capacity: text.byte_count(value))
+    for b in text.bytes(value) { out.append(if b < 32 || b == 127 || illegal_in_file(b) || b == b' ' { b'-' } else { b }) }
+    guard case .ok(let view) = text.validate(out.span()) else { core.panic("Broken text piece") }
+    return if out.count() == 0 || out[0] == b'.' { named("Font") } else { own(view) }
+}
+func designspace_text(_ f: borrowing Imported, _ files: ReadSpan<text.String>) -> text.String {
+    var out = make_text()
+    put_literal(&out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<designspace format=\"4.1\">\n  <axes>\n")
+    for a in f.axes.span() {
+        put_literal(&out, "    <axis")
+        put_text_attribute(&out, "tag", .some(a.tag))
+        put_text_attribute(&out, "name", .some(a.name))
+        put_number_attribute(&out, "minimum", .some(a.minimum))
+        put_number_attribute(&out, "maximum", .some(a.maximum))
+        put_number_attribute(&out, "default", .some(a.usual))
+        put_literal(&out, if a.map.count() == 0 { "/>\n" } else { ">\n" })
+        for m in a.map.span() {
+            put_literal(&out, "      <map")
+            put_number_attribute(&out, "input", .some(m.0))
+            put_number_attribute(&out, "output", .some(m.1))
+            put_literal(&out, "/>\n")
+        }
+        if a.map.count() > 0 { put_literal(&out, "    </axis>\n") }
+    }
+    put_literal(&out, "  </axes>\n  <sources>\n")
+    for i in 0..<f.masters.count() {
+        put_literal(&out, "    <source")
+        put_text_attribute(&out, "filename", .some(files[i]))
+        put_text_attribute(&out, "name", .some(f.masters[i].name))
+        put_text_attribute(&out, "familyname", .some(f.family))
+        put_text_attribute(&out, "stylename", .some(f.masters[i].name))
+        put_literal(&out, ">\n")
+        put_location(&out, f.axes.span(), f.masters[i].place.span())
+        put_literal(&out, "    </source>\n")
+    }
+    put_literal(&out, "  </sources>\n")
+    if f.instances.count() > 0 {
+        put_literal(&out, "  <instances>\n")
+        for s in f.instances.span() {
+            put_literal(&out, "    <instance")
+            put_text_attribute(&out, "name", .some(s.name))
+            put_text_attribute(&out, "familyname", .some(f.family))
+            put_text_attribute(&out, "stylename", .some(s.name))
+            put_literal(&out, ">\n")
+            put_location(&out, f.axes.span(), s.place.span())
+            put_literal(&out, "    </instance>\n")
+        }
+        put_literal(&out, "  </instances>\n")
+    }
+    put_literal(&out, "</designspace>\n")
+    return finish_text(consume out)
+}
+func put_location(_ out: inout text.MutableString, _ axes: ReadSpan<Axis>, _ place: ReadSpan<f64>) {
+    put_literal(&out, "      <location>\n")
+    for i in 0..<axes.count {
+        put_literal(&out, "        <dimension")
+        put_text_attribute(&out, "name", .some(axes[i].name))
+        put_number_attribute(&out, "xvalue", .some(place[i]))
+        put_literal(&out, "/>\n")
+    }
+    put_literal(&out, "      </location>\n")
+}
+func write_imported(_ f: borrowing Imported, _ original: text.View) -> Result<Converted, Problem> uses system.Files, system.Entropy {
+    var documents = core.buffer<Document>(capacity: f.masters.count())
+    for m in f.masters.span() { documents.append(new_document(core.copy_to_buffer(m.glyphs), info: m.info)?) }
+    let here = open_folder(text.literal("."))?
+    var folder = named("")
+    var attempt = 1
+    while true {
+        var name = make_text()
+        put_view(&name, original)
+        put_literal(&name, " UFO")
+        if attempt > 1 { put_format(&name, " \(attempt)") }
+        folder = finish_text(consume name)
+        switch make_folder(here, folder.view()) {
+            case .ok(_): break
+            case .err(let e): if e.kind != .exists || attempt > 999 { return .err(e) }; attempt += 1
+        }
+    }
+    var files = core.buffer<text.String>(capacity: f.masters.count())
+    var taken = core.hash_set<text.String>(capacity: 16)
+    for i in 0..<f.masters.count() {
+        var stem = make_text()
+        put_view(&stem, file_stem(f.family.view()).view())
+        put_literal(&stem, "-")
+        put_view(&stem, file_stem(f.masters[i].name.view()).view())
+        let base = finish_text(consume stem)
+        var number = 1
+        var file = named("")
+        while true {
+            var name = make_text()
+            put_view(&name, base.view())
+            if number > 1 { put_format(&name, "-\(number)") }
+            put_literal(&name, ".ufo")
+            file = finish_text(consume name)
+            if !taken.contains(lower(file.view())) { break }
+            number += 1
+        }
+        _ = taken.insert(lower(file.view()))
+        let path = joined(folder.view(), file.view())
+        var source = create_ufo(path.view())?
+        source.save(&documents[i])?
+        let place = open_folder(path.view())?
+        if f.features.byte_count() > 0 { write_entry(place, text.literal("features.fea"), text.bytes(f.features.view()))? }
+        var info = read_entry(place, text.literal("fontinfo.plist"))?
+        if f.masters[i].slant != 0.0 { info = .some(put_value(info, "italicAngle", number_value(f.masters[i].slant).view())?) }
+        if let c = f.copyright { info = .some(put_value(info, "copyright", string_value(c).view())?) }
+        if let c = f.designer { info = .some(put_value(info, "openTypeNameDesigner", string_value(c).view())?) }
+        if let bytes = info { write_entry(place, text.literal("fontinfo.plist"), bytes.span())? }
+        if f.hidden.count() > 0 {
+            var list = make_text()
+            put_literal(&list, "<array>\n")
+            for h in f.hidden.span() { put_literal(&list, "    "); put_view(&list, string_value(h).view()); put_literal(&list, "\n") }
+            put_literal(&list, "  </array>")
+            let library = put_value(read_entry(place, text.literal("lib.plist"))?, "public.skipExportGlyphs", finish_text(consume list).view())?
+            write_entry(place, text.literal("lib.plist"), library.span())?
+        }
+        files.append(file)
+    }
+    let note = f.note(folder.view())
+    if f.masters.count() == 1 { return .ok(Converted(path: joined(folder.view(), files[0].view()), note: note)) }
+    var name = make_text()
+    put_view(&name, file_stem(f.family.view()).view())
+    put_literal(&name, ".designspace")
+    let file = finish_text(consume name)
+    let inside = open_folder(folder.view())?
+    let content = designspace_text(f, files.span())
+    write_entry(inside, file.view(), text.bytes(content.view()))?
+    return .ok(Converted(path: joined(folder.view(), file.view()), note: note))
+}
+// How a component is placed: scaled first, then turned, then slanted, then moved. Angles are in degrees.
+func placed_by(_ scale: Spot, _ turn: f64, _ slant: Spot, _ move: Spot) -> Placement {
+    let unit = 3.141592653589793 / 180.0
+    var out = Placement(xx: scale.x, yy: scale.y)
+    if turn != 0.0 { let c = math.cos(turn * unit); let s = math.sin(turn * unit); out = out.then(Placement(xx: c, xy: s, yx: -s, yy: c)) }
+    if slant.x != 0.0 || slant.y != 0.0 { out = out.then(Placement(xy: math.tan(slant.y * unit), yx: math.tan(slant.x * unit))) }
+    return out.then(Placement(dx: move.x, dy: move.y))
+}

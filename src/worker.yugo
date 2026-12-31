@@ -1,0 +1,192 @@
+import core
+import raw
+import text
+
+// Positive keys identify table queries. Negative keys cache Hindi substitution misses.
+// A collision only evicts the previous entry.
+const memo_slots: Int = 4096
+const memo_coverage: Int = 0
+const memo_class: Int = 1
+const memo_ligatures: Int = 2
+const memo_consonant: Int = 3
+
+struct MemoEntry: ZeroValid {
+    var key: Int = 0
+    var value: Int = 0
+}
+@inline(.always)
+func memo_entry(_ data: Reader, _ hash: Int) -> *mut MemoEntry {
+    unsafe {
+        return raw.offset<MemoEntry>(data.memo, by: hash & (memo_slots - 1))
+    }
+}
+@inline(.always)
+func memo_slot(_ data: Reader, _ offset: Int, _ glyph: Int, _ query: Int) -> *mut MemoEntry {
+    return memo_entry(data, (offset >> 1) * 31 + glyph * 97 + data.table_id + 7 * query)
+}
+@inline(.always)
+func memo_key(_ data: Reader, _ offset: Int, _ glyph: Int, _ query: Int) -> Int {
+    return 1 + ((offset << 16) + glyph) * 8 + data.table_id + 2 * query
+}
+@inline(.always)
+func coverage(_ data: Reader, _ offset: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    if data.memo == nil {
+        return read_coverage(data, offset, glyph)
+    }
+    let k = memo_key(data, offset, glyph, memo_coverage)
+    let slot = memo_slot(data, offset, glyph, memo_coverage)
+    unsafe {
+        if slot.pointee.key == k {
+            return .ok(slot.pointee.value)
+        }
+    }
+    let value = read_coverage(data, offset, glyph)?
+    unsafe {
+        slot.pointee = MemoEntry(key: k, value: value)
+    }
+    return .ok(value)
+}
+@inline(.always)
+func class_def(_ data: Reader, _ offset: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    if data.memo == nil {
+        return read_class_def(data, offset, glyph)
+    }
+    let k = memo_key(data, offset, glyph, memo_class)
+    let slot = memo_slot(data, offset, glyph, memo_class)
+    unsafe {
+        if slot.pointee.key == k {
+            return .ok(slot.pointee.value)
+        }
+    }
+    let value = read_class_def(data, offset, glyph)?
+    unsafe {
+        slot.pointee = MemoEntry(key: k, value: value)
+    }
+    return .ok(value)
+}
+
+struct LigatureSet {
+    let offset: Int
+    let second: Int = -1
+}
+
+func sole_second_component(_ data: Reader, _ set: Int) -> Result<Int, ShapeError> {
+    // A short or malformed rule still takes the normal path. A work-limit
+    // failure can precede its read, and the second glyph can be out of reach.
+    if set < 0 || data.u16(set)? != 1 || !data.contains(set + 2, 2) {
+        return .ok(-1)
+    }
+    let rule = set + data.u16(set + 2)?
+    if data.contains(rule + 2, 4) {
+        let components = data.u16(rule + 2)?
+        if components >= 2 && components <= max_context_glyphs {
+            return data.u16(rule + 4)
+        }
+    }
+    return .ok(-1)
+}
+
+@inline(.always)
+func ligature_set(_ data: Reader, _ offset: Int, _ glyph: Int) -> Result<LigatureSet, ShapeError> {
+    if data.memo == nil {
+        return .ok(LigatureSet(offset: read_ligature_set(data, offset, glyph)?))
+    }
+    // The low 17 bits hold a uint16 glyph plus one, reserving zero for no hint.
+    let k = memo_key(data, offset, glyph, memo_ligatures)
+    let slot = memo_slot(data, offset, glyph, memo_ligatures)
+    unsafe {
+        if slot.pointee.key == k {
+            let v = slot.pointee.value
+            return .ok(LigatureSet(offset: (v >> 17) - 1, second: (v & 0x1ffff) - 1))
+        }
+    }
+    let set = read_ligature_set(data, offset, glyph)?
+    let second = sole_second_component(data, set)?
+    unsafe {
+        slot.pointee = MemoEntry(key: k, value: ((set + 1) << 17) | (second + 1))
+    }
+    return .ok(LigatureSet(offset: set, second: second))
+}
+
+public struct ShapeWorker {
+    public let plan: ShapePlan
+    private var memo_: core.Buffer<MemoEntry>
+    private var pairs_: core.Buffer<PairDelta>
+
+    // Each range is an independent run using this worker's font, script and options.
+    // The returned cluster offsets are relative to that range, just as with shape().
+    public mutating func shape_batch(_ input: text.View, ranges: ReadSpan<text.ByteRange>)
+        -> Result<core.Array<ShapedRun>, ShapeError> {
+        let alloc = self.memo_.allocator()
+        var results = allocate<ShapedRun>(ranges.count, alloc)?
+        var i = 0
+        while i < ranges.count {
+            var end = i
+            var bytes = 0
+            if let gpu_plan = self.plan.gpu {
+                while end < ranges.count {
+                    let part = core.map_error(text.slice(input, range: ranges[end]), text_error)?
+                    let size = text.byte_count(part)
+                    if size > 16 * max_run_bytes - bytes || !gpu_plan.pointee.accepts(text.bytes(part)) {
+                        break
+                    }
+                    bytes += size
+                    end += 1
+                }
+                if end > i {
+                    if let group = gpu_plan.pointee.shape(self.plan.face, text.bytes(input), ranges[i..<end],
+                        bytes, alloc)? {
+                        for run in group.span() { append(&results, run)? }
+                        i = end
+                        continue
+                    }
+                }
+            }
+            end = core.max(i + 1, end)
+            while i < end {
+                let part = core.map_error(text.slice(input, range: ranges[i]), text_error)?
+                append(&results, self.shape_with_cache(part, allow_gpu: false)?)?
+                i += 1
+            }
+        }
+        return freeze(consume results)
+    }
+
+    public mutating func shape(_ input: text.View) -> Result<ShapedRun, ShapeError> {
+        return self.shape_with_cache(input, allow_gpu: true)
+    }
+
+    mutating func shape_with_cache(_ input: text.View, allow_gpu: Bool, source_offset: Int = -1, suppress_vert: Bool = false, track_joins: Bool = false, tatweels: core.Array<Int>? = .none) -> Result<ShapedRun, ShapeError> {
+        // The exclusive borrow covers the synchronous call. No reader escapes
+        // execute_plan and the initialized fixed-size buffer never moves here.
+        var pairs: *mut PairDelta = nil
+        unsafe {
+            if self.pairs_.count() > 0 {
+                pairs = &self.pairs_[0]
+            }
+            return execute_plan(
+                self.plan,
+                input,
+                self.memo_.allocator(),
+                memo: &self.memo_[0],
+                pairs: pairs, allow_gpu: allow_gpu, source_offset: source_offset, suppress_vert: suppress_vert, track_joins: track_joins, tatweels: tatweels
+            )
+        }
+    }
+}
+public func shape_worker(_ plan: borrowing ShapePlan) -> Result<ShapeWorker, ShapeError> {
+    guard let cache = core.try_buffer_zeroed<MemoEntry>(count: memo_slots, allocator: core.system_allocator()) else {
+        return .err(failure(.allocation, 0))
+    }
+    var pairs = allocate<PairDelta>(0, core.system_allocator())?
+    for stage in plan.positions.span() {
+        if stage.method == .pair {
+            guard let empty = core.try_buffer_zeroed<PairDelta>(count: pair_cache_slots, allocator: core.system_allocator()) else {
+                return .err(failure(.allocation, 0))
+            }
+            pairs = consume empty
+            break
+        }
+    }
+    return .ok(ShapeWorker(plan: plan, memo_: consume cache, pairs_: consume pairs))
+}

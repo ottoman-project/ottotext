@@ -1,0 +1,86 @@
+import core
+import io
+import ottotext
+import system
+import text
+
+const iterations: Int = 30
+const width: Int = 1920
+const height: Int = 1080
+
+func now() -> Int uses system.Clock {
+    guard case .ok(let t) = system.Clock.monotonic() else {
+        return -1
+    }
+    return t.seconds * 1_000_000_000 + t.nanoseconds
+}
+
+func main() -> Int {
+    let alloc = core.system_allocator()
+    guard case .ok(let args) = system.Environment.arguments(allocator: alloc) else {
+        return 2
+    }
+    if args.count() != 3 {
+        return 2
+    }
+    guard case .ok(let file) = text.validate(args[1].span()),
+        case .ok(let input) = text.validate(args[2].span()),
+        case .ok(let bytes) = io.read_file(
+            file,
+            max_bytes: ottotext.max_font_bytes,
+            allocator: alloc
+        ), case .ok(let face) = ottotext.load_face(consume bytes) else {
+        return 1
+    }
+    let fonts = [face]
+    let styles = core.buffer<ottotext.StyleSpan>(capacity: 0)
+    guard case .ok(var cache) = ottotext.renderer() else {
+        return 1
+    }
+    var surface = core.buffer<u8>(capacity: width * height * 4)
+    if !core.try_resize_buffer<u8>(&surface, count: width * height * 4, fill: 0) {
+        return 1
+    }
+    let start = now()
+    guard case .ok(let layout) = ottotext.layout_paragraph(
+        input,
+        fonts: fonts[0..<1],
+        styles: styles.span(),
+        width: f64(width),
+        size: 24.0
+    ) else {
+        return 1
+    }
+    let shaped = now()
+    guard case .ok(let display) = cache.display(layout) else {
+        return 1
+    }
+    let rasterized = now()
+    let misses = cache.misses
+    for _ in 0..<iterations {
+        guard case .ok(let warm) = cache.display(layout), warm.stamps.count() ==
+            display.stamps.count() else {
+            return 1
+        }
+    }
+    let cached = now()
+    for _ in 0..<iterations {
+        guard case .ok(_) = ottotext.paint(
+            display,
+            into: surface.mutable_span(),
+            width: width,
+            height: height,
+            stride: width * 4
+        ) else {
+            return 1
+        }
+    }
+    let painted = now()
+    if misses != cache.misses {
+        return 1
+    }
+    io.print_line(
+        "{\"quads\":\(display.stamps.count()),\"unique_masks\":\(misses),\"layout_ns\":\(shaped-start),\"first_display_ns\":\(rasterized-shaped),\"warm_display_ns\":\((cached-rasterized)/iterations),\"cpu_paint_ns\":\((painted-cached)/iterations)}"
+    )
+    return 0
+}

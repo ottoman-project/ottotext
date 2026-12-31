@@ -1,0 +1,183 @@
+import core
+
+const mask_reph: Int = 1
+const mask_half: Int = 2
+const mask_below: Int = 4
+const mask_above: Int = 8
+const mask_post: Int = 16
+const mask_pref: Int = 32
+const mask_init: Int = 64
+
+func indic_feature_mask(_ f: Int, _ script: Script) -> Int {
+    if script == .myanmar || (universal_script(script) && f != tag("rphf")) { return 0 }
+    // Khmer has no initial forms, so its bit marks what follows a subscript Ro.
+    if f == tag("cfar") { return mask_init }
+    if f == tag("rphf") {
+        return mask_reph
+    }
+    if f == tag("half") {
+        return mask_half
+    }
+    if f == tag("blwf") {
+        return mask_below
+    }
+    if f == tag("abvf") {
+        return mask_above
+    }
+    if f == tag("pstf") {
+        return mask_post
+    }
+    if f == tag("pref") {
+        return mask_pref
+    }
+    if f == tag("init") {
+        return mask_init
+    }
+    return 0
+}
+
+// Features in one phase apply their common lookups once, in LookupList order.
+func add_indic_group(
+    _ data: Reader,
+    _ features: ReadSpan<Int>,
+    _ options: ShapeOptions,
+    _ positioning: Bool,
+    _ checks: inout PlanChecks,
+    _ stages: inout core.Buffer<Stage>
+) -> Result<(), ShapeError> {
+    var group = allocate<Stage>(8, stages.allocator())?
+    for feature in features {
+        add_stage(data, feature, 0, options, positioning, &checks, &group)?
+    }
+    var ascending = { [] (a: borrowing Stage, b: borrowing Stage) -> Bool in
+        return a.index < b.index
+    }
+    core.sort(group.mutable_span(), &ascending)
+    var previous = -1
+    for stage in group.span() {
+        if previous == stage.index {
+            let last = stages.count() - 1
+            let alloc = stages.allocator()
+            merge_stage(&stages[last], stage, alloc)?
+            let mask = stages[last].indic_mask
+            stages[last].indic_mask = if mask == 0 || stage.indic_mask == 0 {
+                0
+            } else { mask | stage.indic_mask }
+        } else {
+            append(&stages, stage)?
+            previous = stage.index
+        }
+    }
+    return .ok(())
+}
+
+struct IndicStageRange {
+    let first: Int = 0
+    let end: Int = 0
+}
+
+struct IndicProbeStages {
+    var whole: IndicStageRange = IndicStageRange()
+    var reph: IndicStageRange = IndicStageRange()
+    var pref: IndicStageRange = IndicStageRange()
+    var below: IndicStageRange = IndicStageRange()
+    var post: IndicStageRange = IndicStageRange()
+    var vatu: IndicStageRange = IndicStageRange()
+
+    mutating func record(_ feature: Int, _ first: Int, _ end: Int) {
+        let range = IndicStageRange(first: first, end: end)
+        if feature == tag("rphf") {
+            self.reph = range
+        } else if feature == tag("pref") {
+            self.pref = range
+        } else if feature == tag("blwf") {
+            self.below = range
+        } else if feature == tag("pstf") {
+            self.post = range
+        } else if feature == tag("vatu") {
+            self.vatu = range
+        }
+    }
+}
+
+func indic_pair_matches(
+    _ plan: borrowing ShapePlan,
+    _ data: Reader,
+    _ range: IndicStageRange,
+    _ first: Int,
+    _ second: Int,
+    _ probe: inout ShapeBuffer,
+    third: Int = -1
+) -> Result<Bool, ShapeError> {
+    let masks = plan.sub_index.span()
+    spend(&probe, range.first - plan.indic_initial)?
+    for i in range.first..<range.end {
+        spend(&probe, 1)?
+        if (masks[first] & stage_bit(i)) == 0 {
+            continue
+        }
+        let stage = plan.substitutions[i]
+        probe.slots.clear()
+        append(&probe.slots, Slot(glyph: first, start: 0, end: 1))?
+        append(&probe.slots, Slot(glyph: second, start: 1, end: 2))?
+        if third >= 0 { append(&probe.slots, Slot(glyph: third, start: 2, end: 3))? }
+        let applied = apply_substitution(plan.face, data, stage.entry, &probe, 0, 0)?
+        if applied.matched && applied.next - applied.delta == (if third >= 0 { 3 } else { 2 }) {
+            return .ok(true)
+        }
+    }
+    spend(&probe, plan.indic_final - range.end)?
+    return .ok(false)
+}
+
+func indic_consonant_position(
+    _ plan: borrowing ShapePlan,
+    _ data: Reader,
+    _ glyph: Int,
+    _ virama: Int,
+    _ probe: inout ShapeBuffer
+) -> Result<u8, ShapeError> {
+    let stages = plan.indic_probes
+    let ranges = [stages.below, stages.vatu, stages.post, stages.pref]
+    for i in 0..<4 {
+        if indic_pair_matches(plan, data, ranges[i], virama, glyph, &probe)? ||
+            indic_pair_matches(plan, data, ranges[i], glyph, virama, &probe)? {
+            return .ok(if i < 2 { pos_below } else { pos_post })
+        }
+    }
+    return .ok(pos_base)
+}
+
+const indic_cache_slots: Int = 64
+struct IndicPositionCache {
+    var entries: [MemoEntry; indic_cache_slots] = [MemoEntry(); indic_cache_slots]
+
+    mutating func position(
+        _ plan: borrowing ShapePlan,
+        _ data: Reader,
+        _ glyph: Int,
+        _ virama: Int,
+        _ probe: inout ShapeBuffer
+    ) -> Result<u8, ShapeError> {
+        // A worker keeps one immutable face, plan and virama across runs.
+        // One-shot shaping uses the smaller per-run array. locl/ccmp can
+        // change the nominal glyph before the position probe.
+        let key = memo_key(data, 0, glyph, memo_consonant)
+        unsafe {
+            let slot = if data.memo == nil {
+                &self.entries[glyph % indic_cache_slots]
+            } else { memo_slot(data, 0, glyph, memo_consonant) }
+            if slot.pointee.key == key {
+                let value = slot.pointee.value
+                spend(&probe, value >> 8)?
+                return .ok(u8(value & 255))
+            }
+            let budget = probe.work
+            let position = indic_consonant_position(plan, data, glyph, virama, &probe)?
+            slot.pointee = MemoEntry(
+                key: key, value: ((budget - probe.work) << 8) | Int(position)
+            )
+            return .ok(position)
+        }
+    }
+}

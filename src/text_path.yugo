@@ -1,0 +1,136 @@
+import core
+import text
+
+const max_path_points: Int = 65536
+
+// A curve that carries text. Its coordinates are pixels, positive y down.
+public struct TextPath {
+    let points: core.Array<Point>
+    let stops: core.Array<f64>
+    public let length: f64
+    public let closed: Bool
+
+    // Text runs on straight past the ends of an open curve, and around a closed one.
+    func point(_ along: f64) -> Point {
+        var s = along
+        if self.closed { s -= core.floor(s / self.length) * self.length }
+        var lo = 1
+        var hi = self.points.count() - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if self.stops[mid] < s { lo = mid + 1 } else { hi = mid }
+        }
+        let a = self.points[lo - 1]
+        let b = self.points[lo]
+        let t = (s - self.stops[lo - 1]) / (self.stops[lo] - self.stops[lo - 1])
+        return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+    // Turn with the chord under the text, which stays smooth across corners and flattened curves.
+    func frame(_ along: f64, _ reach: f64) -> Transform {
+        let half = core.max(0.5, reach)
+        let a = self.point(along - half)
+        let b = self.point(along + half)
+        let x = b[0] - a[0]
+        let y = b[1] - a[1]
+        let size = core.sqrt(x * x + y * y)
+        let at = self.point(along)
+        if size < 1.0e-6 { return Transform(tx: at[0], ty: at[1]) }
+        return Transform(xx: x / size, xy: -y / size, yx: y / size, yy: x / size, tx: at[0], ty: at[1])
+    }
+}
+
+// A paragraph set on a path. The first baseline follows the curve, and later lines run beside it.
+struct PathGuide {
+    let path: TextPath
+    let baseline: f64
+    func cluster(_ middle: f64, _ reach: f64) -> Transform {
+        return Transform(tx: -middle, ty: -self.baseline).then(self.path.frame(middle, reach))
+    }
+    func bend(_ commands: ReadSpan<PathCommand>, _ local: Transform, _ size: f64) -> Result<core.Buffer<PathCommand>, ShapeError> {
+        var out = allocate<PathCommand>(commands.count, core.system_allocator())?
+        var last: Point = [0.0, 0.0]
+        for c in commands {
+            if c.kind == path_curve {
+                append(&out, PathCommand(kind: path_curve, a: self.bent(c.a, local, size), b: self.bent(c.b, local, size),
+                    end: self.bent(c.end, local, size)))?
+            } else {
+                let steps = if c.kind == path_move { 1 } else { core.max(1, core.min(4096, Int(core.ceil(core.abs(c.end[0] - last[0]) / 2.0)))) }
+                for n in 1..<(steps + 1) {
+                    let t = f64(n) / f64(steps)
+                    let p: Point = if n == steps { c.end } else { [last[0] + (c.end[0] - last[0]) * t, last[1] + (c.end[1] - last[1]) * t] }
+                    append(&out, PathCommand(kind: c.kind, end: self.bent(p, local, size)))?
+                }
+            }
+            last = c.end
+        }
+        return .ok(consume out)
+    }
+    func bent(_ p: Point, _ local: Transform, _ size: f64) -> Point {
+        let q = self.path.frame(p[0], size).apply([0.0, p[1] - self.baseline])
+        // The cluster's transform is a rotation and a shift, so its inverse is the transpose.
+        let x = q[0] - local.tx
+        let y = q[1] - local.ty
+        return [local.xx * x + local.yx * y, local.xy * x + local.yy * y]
+    }
+}
+func path_guide(_ p: borrowing Paragraph, _ path: TextPath?) -> Result<PathGuide?, ShapeError> {
+    guard let curve = path else { return .ok(.none) }
+    if p.writing_mode != .horizontal_tb { return .err(failure(.unsupported_run, 0)) }
+    return .ok(.some(PathGuide(path: curve, baseline: p.lines[0].baseline)))
+}
+func cluster_advance(_ shape: borrowing ShapedRun, _ first: Int) -> Int {
+    var sum = 0
+    var i = first
+    while i < shape.glyphs.count() && shape.glyphs[i].cluster.start == shape.glyphs[first].cluster.start {
+        sum += shape.glyphs[i].x_advance
+        i += 1
+    }
+    return sum
+}
+
+func path_point(_ points: inout core.Buffer<Point>, _ stops: inout core.Buffer<f64>, _ p: Point) -> Result<(), ShapeError> {
+    if points.count() == 0 { append(&points, p)?; return append(&stops, 0.0) }
+    if points.count() >= max_path_points { return .err(failure(.limit, 0)) }
+    let last = points[points.count() - 1]
+    let x = p[0] - last[0]
+    let y = p[1] - last[1]
+    let step = core.sqrt(x * x + y * y)
+    if step < 1.0e-9 { return .ok(()) }
+    let total = stops[stops.count() - 1] + step
+    append(&points, p)?
+    return append(&stops, total)
+}
+func path_steps(_ length: f64) -> Int { return core.max(16, core.min(1024, Int(core.ceil(length / 2.0)))) }
+func path_distance(_ a: Point, _ b: Point) -> f64 {
+    return core.sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]))
+}
+func path_cubic(_ points: inout core.Buffer<Point>, _ stops: inout core.Buffer<f64>, _ a: Point, _ b: Point, _ c: Point, _ d: Point)
+    -> Result<(), ShapeError> {
+    let steps = path_steps(path_distance(a, b) + path_distance(b, c) + path_distance(c, d))
+    for n in 1..<(steps + 1) {
+        let t = f64(n) / f64(steps)
+        let u = 1.0 - t
+        var p: Point = [0.0, 0.0]
+        for i in 0..<2 { p[i] = u * u * u * a[i] + 3.0 * u * u * t * b[i] + 3.0 * u * t * t * c[i] + t * t * t * d[i] }
+        path_point(&points, &stops, if n == steps { d } else { p })?
+    }
+    return .ok(())
+}
+public func parse_text_path(_ data: text.View) -> Result<TextPath, ShapeError> {
+    let alloc = core.system_allocator()
+    var points = allocate<Point>(64, alloc)?
+    var stops = allocate<f64>(64, alloc)?
+    let path = path_data(text.bytes(data))?
+    if path.broken >= 0 { return .err(failure(.unsupported_run, path.broken)) }
+    var at: Point = [0.0, 0.0]
+    var closed = false
+    for c in path.commands.span() {
+        if closed || (c.kind == path_move && points.count() > 0) { return .err(failure(.unsupported_run, 0)) }
+        if c.kind == path_curve { path_cubic(&points, &stops, at, c.a, c.b, c.end)? } else { path_point(&points, &stops, c.end)? }
+        closed = c.kind == path_close
+        at = c.end
+    }
+    if points.count() < 2 { return .err(failure(.unsupported_run, 0)) }
+    let length = stops[stops.count() - 1]
+    return .ok(TextPath(points: freeze(consume points)?, stops: freeze(consume stops)?, length: length, closed: closed))
+}

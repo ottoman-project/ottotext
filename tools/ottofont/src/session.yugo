@@ -1,0 +1,493 @@
+import core
+import io
+import system
+import text
+import ottofont
+
+func bad(_ detail: StaticString) -> ottofont.Problem { return ottofont.Problem(kind: .invalid, detail: detail) }
+
+extension Session {
+    func is_family() -> Bool { return switch borrow self.family { case .some(_): true; case .none: false } }
+    func dirty() -> Bool {
+        if self.editor.document.dirty() { return true }
+        if case .some(let f) = borrow self.family { for i in 0..<f.pointee.parked.count() { if case .some(let p) = borrow f.pointee.parked[i] { if p.pointee.document.dirty() { return true } } } }
+        return false
+    }
+    mutating func exchange(_ next: Parked, _ slot: Int, _ between: Bool) {
+        var other = consume next
+        self.editor.exchange(&other.document)
+        core.swap(&self.source, &other.source)
+        switch inout self.family {
+            case .none: {}
+            case .some(let f):
+                if !f.pointee.between { f.pointee.parked[f.pointee.current] = .some(consume other) }
+                f.pointee.current = slot
+                f.pointee.between = between
+        }
+        self.shown = -1
+        self.apply_limits()
+        if between { self.editor.locked = .some(ottofont.named(between_note)); self.editor.can_add_glyphs = false; self.editor.can_delete_glyphs = false }
+    }
+    mutating func show_master(_ k: Int) {
+        var next: Parked? = .none
+        var label = ottofont.named("")
+        switch inout self.family {
+            case .none: return
+            case .some(let f):
+                if k < 0 || k >= f.pointee.space.masters.count() { return }
+                f.pointee.place = f.pointee.space.masters[k].place
+                label = f.pointee.space.masters[k].name
+                if k == f.pointee.current && !f.pointee.between { return }
+                next = core.replace(&f.pointee.parked[k], .none)
+        }
+        guard let made = consume next else { return }
+        self.exchange(consume made, k, false)
+        self.editor.message = label
+    }
+    func states() -> core.Buffer<ottofont.MasterState> {
+        var out = core.buffer<ottofont.MasterState>(capacity: 4)
+        guard case .some(let f) = borrow self.family else { return consume out }
+        for i in 0..<f.pointee.parked.count() { if case .some(let p) = borrow f.pointee.parked[i] { out.append(ottofont.master_state(p.pointee.document)) } else { out.append(ottofont.master_state(self.editor.document)) } }
+        return consume out
+    }
+    mutating func show_place(_ place: core.Array<f64>) -> Result<(), ottofont.Problem> {
+        var master = -1
+        var main = 0
+        var at = ottofont.empty_array<f64>()
+        var places = ottofont.empty_array<core.Array<f64>>()
+        switch inout self.family {
+            case .none: return .err(bad("This font has no axes"))
+            case .some(let f):
+                let space = f.pointee.space
+                for i in 0..<space.masters.count() { if ottofont.same_place(space.masters[i].place.span(), place.span()) { master = i } }
+                main = space.main
+                at = space.normal(place.span())
+                places = f.pointee.places
+                f.pointee.place = place
+        }
+        if master >= 0 { self.show_master(master); return .ok(()) }
+        let states = self.states()
+        let ottofont.Between(document: document, unmatched: unmatched) = ottofont.family_at(states.span(), places.span(), main, at.span())?
+        self.exchange(Parked(document: consume document, source: .none), main, true)
+        self.editor.message = if unmatched > 0 { ottofont.named("Some glyphs do not match between the masters. They look as in the main one. Check Masters finds them") } else { ottofont.named(between_note) }
+        return .ok(())
+    }
+    // Snap the slider to nearby masters in user coordinates before storing the design value.
+    mutating func slide(_ axis: Int, _ user: f64) {
+        var place = core.buffer<f64>(capacity: 4)
+        if case .some(let f) = borrow self.family {
+            if axis < 0 || axis >= f.pointee.space.axes.count() { return }
+            for v in f.pointee.place.span() { place.append(v) }
+            let a = f.pointee.space.axes[axis]
+            place[axis] = a.design(user)
+            var near = 0.015 * (a.maximum - a.minimum)
+            for m in f.pointee.space.masters.span() {
+                let away = core.abs(a.user(m.place[axis]) - user)
+                if away < near { near = away; place[axis] = m.place[axis] }
+            }
+            if ottofont.same_place(place.span(), f.pointee.place.span()) { return }
+        } else { return }
+        if case .err(let e) = self.show_place(core.freeze(consume place)) { self.editor.message = e.describe() }
+    }
+    mutating func update_others() {
+        var list = core.buffer<ottofont.Contour>(capacity: 16)
+        if case .some(let f) = borrow self.family, f.pointee.show_all, let g = self.editor.open_glyph() {
+            for i in 0..<f.pointee.parked.count() { if case .some(let p) = borrow f.pointee.parked[i] { for c in ottofont.outlines(p.pointee.document, g.name).span() { list.append(c) } } }
+        }
+        self.editor.set_others(core.freeze(consume list))
+    }
+    mutating func family_command(_ c: ottofont.Command) -> Bool {
+        if c != .next_master && c != .previous_master && c != .show_masters && c != .check_masters && c != .reinterpolate { return false }
+        var current = 0
+        var main = 0
+        var is_between = false
+        var labels = core.buffer<text.String>(capacity: 4)
+        var places = ottofont.empty_array<core.Array<f64>>()
+        switch inout self.family {
+            case .none: self.editor.message = ottofont.named("This font has only one master. Open a Designspace file to work with several"); return true
+            case .some(let f):
+                current = f.pointee.current
+                main = f.pointee.space.main
+                is_between = f.pointee.between
+                places = f.pointee.places
+                for m in f.pointee.space.masters.span() { labels.append(m.name) }
+                if c == .show_masters { f.pointee.show_all = !f.pointee.show_all }
+        }
+        let n = labels.count()
+        switch c {
+            case .next_master: self.show_master((current + 1) % n)
+            case .previous_master: self.show_master((current + n - 1) % n)
+            case .check_masters:
+                let found = ottofont.differences(self.states().span(), labels.span(), main)
+                self.editor.show_grid()
+                self.editor.cells.clear()
+                for name in found.names.span() { if let id = self.editor.document.find(name) { self.editor.cells.append(id) } }
+                self.editor.message = found.reason ?? ottofont.named("All masters match")
+            case .reinterpolate:
+                if is_between { self.editor.message = ottofont.named(between_note); return true }
+                guard let id = self.editor.glyph, let g = self.editor.open_glyph() else { self.editor.message = ottofont.named("First open a glyph"); return true }
+                switch ottofont.reinterpolated(self.states().span(), places.span(), current, g.name) {
+                    case .err(let e): self.editor.message = e.describe()
+                    case .ok(let made):
+                        self.editor.selection.clear()
+                        if case .err(let e) = self.editor.document.replace(id, made) { self.editor.message = e.describe() }
+                }
+            default: {}
+        }
+        return true
+    }
+    mutating func export_variable(_ path: text.View) -> Result<text.String, ottofont.Problem> uses system.Files, system.Entropy {
+        guard case .some(let f) = borrow self.family else { return .err(bad("This font has only one master. Open a Designspace file to export a variable font")) }
+        let main = f.pointee.space.main
+        var details = ottofont.Details()
+        if case .some(let p) = borrow f.pointee.parked[main] { if case .ufo(let s) = borrow p.pointee.source { details = s.pointee.details()? } }
+        else if case .ufo(let s) = borrow self.source { details = s.pointee.details()? }
+        let ottofont.VariableFont(font: made, unmatched: unmatched) = ottofont.compile_family(self.states().span(), f.pointee.space, details)?
+        ottofont.write_font(path, made.file.span())?
+        if unmatched > 0 { return .ok(ottofont.named("Exported, but some glyphs do not vary because their masters do not match. Check Masters finds them")) }
+        if made.left_out > 0 { return .ok(left_out_note("Exported without ", made.left_out, made.left_out_line)) }
+        return .ok(ottofont.named("Exported"))
+    }
+    mutating func run_command(_ c: ottofont.Command) { if !self.family_command(c) { self.editor.run(c) } }
+    // Save every master that changed. All are checked for changes by other programs first.
+    mutating func save_family(_ force: Bool) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        var is_between = false
+        switch inout self.family {
+            case .none: {}
+            case .some(let f):
+                is_between = f.pointee.between
+                if !force {
+                    for i in 0..<f.pointee.parked.count() {
+                        if case .some(let p) = borrow f.pointee.parked[i], p.pointee.document.dirty(), case .ufo(let s) = borrow p.pointee.source {
+                            if s.pointee.conflicts(p.pointee.document)?.count() > 0 { return .err(ottofont.Problem(kind: .conflict, detail: "Another program changed this font")) }
+                        }
+                    }
+                }
+        }
+        if !is_between && self.editor.document.dirty() { self.save_one(force)? }
+        switch inout self.family {
+            case .none: {}
+            case .some(let f):
+                for i in 0..<f.pointee.parked.count() {
+                    switch inout f.pointee.parked[i] {
+                        case .none: {}
+                        case .some(let p):
+                            if !p.pointee.document.dirty() { continue }
+                            switch inout p.pointee.source { case .ufo(let s): s.pointee.save(&p.pointee.document)?; default: {} }
+                    }
+                }
+        }
+        return .ok(())
+    }
+}
+enum Panel: core.Equatable { case features; case kerning; case groups; case info }
+extension Session {
+    func panel_text(_ p: Panel) -> Result<text.String, ottofont.Problem> uses system.Files {
+        if self.is_font() { return .err(bad("This is a finished font. First save it as a UFO")) }
+        if case .some(let f) = borrow self.family { if f.pointee.between { return .err(bad(between_note)) } }
+        switch p {
+            case .kerning: return .ok(ottofont.kerning_text(self.editor.document))
+            case .groups: return .ok(ottofont.groups_text(self.editor.document))
+            case .info: return .ok(ottofont.font_info_text(self.editor.document.info()))
+            case .features:
+                guard case .ufo(let s) = borrow self.source else { return .err(bad("First save this font. Its feature code is a file of its own")) }
+                return s.pointee.features_text()
+        }
+    }
+    // Take over an edited text. Feature code is written at once, the rest when the font is saved.
+    mutating func apply_panel(_ p: Panel, _ value: text.View, _ before: text.View) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        switch p {
+            case .kerning: return self.editor.document.set_info(ottofont.read_kerning_text(self.editor.document, value)?)
+            case .groups: return self.editor.document.set_info(ottofont.read_groups_text(self.editor.document, value)?)
+            case .info: return self.editor.document.set_info(ottofont.read_font_info_text(self.editor.document.info(), value)?)
+            case .features:
+                switch inout self.source { case .ufo(let s): s.pointee.write_features(value, before)?; default: {} }
+                self.shown = -1
+                self.left_out = 0
+                // Say what is wrong with the rules. They are saved all the same.
+                let details = self.details()?
+                _ = ottofont.compile(self.editor.document, details: details)?
+                return .ok(())
+        }
+    }
+}
+extension Session {
+    func has_image() -> Bool {
+        guard let id = self.editor.glyph, let g = self.editor.document.glyph(id) else { return false }
+        return core.is_some(g.image)
+    }
+    func can_place_image() -> Result<(), ottofont.Problem> {
+        if let e = self.editor.image_problem() { return .err(e) }
+        return switch borrow self.source { case .ufo(_): .ok(()); case .none: .err(bad("First save this font, so that the picture has a place")); case .font(_): .err(bad("Only UFO fonts can keep pictures. First save this font as a UFO")) }
+    }
+    mutating func import_svg(_ path: text.View) -> Result<(), ottofont.Problem> uses system.Files {
+        guard case .ok(let bytes) = io.read_file(path, max_bytes: 1 << 26, allocator: core.system_allocator()) else { return .err(bad("The file could not be read")) }
+        return self.editor.import_svg(bytes.span())
+    }
+    func export_svg(_ path: text.View) -> Result<(), ottofont.Problem> uses system.Files {
+        let made = self.editor.export_svg()?
+        guard case .ok(_) = io.write_file(path, text.bytes(made.view()), mode: .truncate, allocator: core.system_allocator()) else { return .err(bad("The file could not be written")) }
+        return .ok(())
+    }
+}
+func open_family(_ path: text.View) -> Result<Session, ottofont.Problem> uses system.Files {
+    let space = ottofont.open_designspace(path)?
+    var parked = core.buffer<Parked?>(capacity: space.masters.count())
+    var places = core.buffer<core.Array<f64>>(capacity: space.masters.count())
+    for m in space.masters.span() {
+        if core.is_some(m.layer) { return .err(ottofont.Problem(kind: .unsupported, detail: "Masters in other layers of a UFO are not supported yet", file: .some(ottofont.own(path)), item: .some(m.name))) }
+        let file = ottofont.file_beside(path, m.file)
+        let ottofont.OpenedUfo(document: document, source: source) = switch ottofont.open_ufo(file.view()) {
+            case .ok(let o): consume o
+            case .err(let e): return .err(ottofont.Problem(kind: e.kind, detail: e.detail, file: .some(e.file ?? file), line: e.line, item: .some(m.file)))
+        }
+        parked.append(.some(Parked(document: consume document, source: .ufo(consume source))))
+        places.append(space.normal(m.place.span()))
+    }
+    guard let first = core.replace(&parked[space.main], .none) else { return .err(bad("The main master is missing")) }
+    let Parked(document: document, source: source) = consume first
+    var s = session(consume document, consume source)
+    s.family = .some(Family(path: ottofont.own(path), space: space, places: core.freeze(consume places), current: space.main, parked: consume parked, place: space.masters[space.main].place))
+    return .ok(consume s)
+}
+func ends_with(_ value: text.View, _ ending: StaticString) -> Bool {
+    let b = text.bytes(value)
+    let e = core.string_bytes(ending)
+    return b.count >= e.count && core.bytes_equal(b[(b.count - e.count)..<b.count], e)
+}
+enum Source {
+    case none
+    case ufo(ottofont.UfoSource)
+    case font(ottofont.FontSource)
+}
+struct Parked {
+    var document: ottofont.Document
+    var source: Source
+}
+// The masters of a Designspace file. The editor holds the current one, and its slot here is empty.
+struct Family {
+    let path: text.String
+    let space: ottofont.Designspace
+    let places: core.Array<core.Array<f64>>
+    var current: Int
+    var parked: core.Buffer<Parked?>
+    // The place that shows, in design values. While it is between masters, the editor holds a document made for it.
+    var place: core.Array<f64>
+    var between: Bool = false
+    var show_all: Bool = false
+}
+const between_note: StaticString = "This is between masters. Choose a master to edit it"
+struct Session {
+    var editor: ottofont.Editor
+    var source: Source
+    var family: Family? = nil
+    var shown: Int = -1
+    var shown_sample: text.String
+    var left_out: Int = 0
+    var replaced: text.String? = nil
+    var prepared: ottofont.PreparedFeatures? = nil
+
+    func path() -> text.String? {
+        if case .some(let f) = borrow self.family { return .some(f.pointee.path) }
+        return switch borrow self.source { case .none: .none; case .ufo(let s): .some(s.pointee.path); case .font(let s): .some(s.pointee.path) }
+    }
+    func is_font() -> Bool { return switch borrow self.source { case .font(_): true; default: false } }
+    func can_save() -> Bool { if self.is_family() { return true }; return switch borrow self.source { case .none: false; case .ufo(_): true; case .font(let s): !s.pointee.read_only_file && core.is_none(s.pointee.locked) } }
+    mutating func save(_ force: Bool) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        if self.is_family() { return self.save_family(force) }
+        return self.save_one(force)
+    }
+    mutating func save_one(_ force: Bool) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        let changed = ottofont.Problem(kind: .conflict, detail: "Another program changed this font")
+        var next: ottofont.FontSource? = .none
+        switch inout self.source {
+            case .none: return .err(bad("This font has no file yet"))
+            case .ufo(let s):
+                if !force && s.pointee.conflicts(self.editor.document)?.count() > 0 { return .err(changed) }
+                return s.pointee.save(&self.editor.document)
+            case .font(let s):
+                if s.pointee.read_only_file { return .err(bad("Compressed fonts and collections cannot be saved. Use Save As to make a new font")) }
+                if !self.editor.document.dirty() { return .ok(()) }
+                if !force && s.pointee.conflicts()? { return .err(changed) }
+                let path = s.pointee.path
+                next = .some(s.pointee.save(&self.editor.document, to: path.view())?)
+        }
+        if let made = consume next { self.source = .font(consume made) }
+        return .ok(())
+    }
+    // A path that ends in .ufo makes a UFO, also from a finished font.
+    mutating func save_as(_ path: text.View) -> Result<(), ottofont.Problem> uses system.Files, system.Entropy {
+        if case .some(let f) = borrow self.family {
+            if !f.pointee.between { return .err(bad("A family is saved in its own files. Save As writes a style between the masters, so first choose one")) }
+            var style = ottofont.create_ufo(path)?
+            style.save(&self.editor.document)?
+            self.editor.message = ottofont.named("Saved this style as a UFO, without layout rules")
+            return .ok(())
+        }
+        var made: Source = .none
+        let to_ufo = ends_with(path, ".ufo")
+        switch inout self.source {
+            case .ufo(let s): made = .ufo(s.pointee.save_copy(&self.editor.document, to: path)?)
+            case .none:
+                var fresh = ottofont.create_ufo(path)?
+                fresh.save(&self.editor.document)?
+                made = .ufo(consume fresh)
+            case .font(let s):
+                if to_ufo {
+                    var fresh = ottofont.create_ufo(path)?
+                    fresh.save(&self.editor.document)?
+                    made = .ufo(consume fresh)
+                } else { made = .font(s.pointee.save(&self.editor.document, to: path)?) }
+        }
+        let converted = self.is_font() && to_ufo
+        self.source = consume made
+        self.shown = -1
+        self.apply_limits()
+        if converted { self.editor.message = ottofont.named("Saved as a UFO. It has the outlines, names and characters, but not the layout rules, kerning or hints of the font") }
+        return .ok(())
+    }
+    mutating func apply_limits() {
+        self.editor.locked = .none
+        self.editor.can_delete_glyphs = true
+        self.editor.can_add_glyphs = true
+        self.editor.outlines_only = false
+        switch borrow self.source {
+            case .font(let s):
+                self.editor.locked = s.pointee.locked
+                self.editor.can_delete_glyphs = false
+                self.editor.can_add_glyphs = s.pointee.can_add()
+                self.editor.outlines_only = true
+                self.editor.clockwise = !s.pointee.cubic
+            default: self.editor.clockwise = ottofont.runs_clockwise(self.editor.document)
+        }
+        switch borrow self.source {
+            case .ufo(let s): self.editor.default_layer = s.pointee.default_layer()
+            default: self.editor.default_layer = ottofont.named("public.default")
+        }
+    }
+    func details() -> Result<ottofont.Details, ottofont.Problem> {
+        // Between masters, the rules come from the main one.
+        if case .some(let f) = borrow self.family, f.pointee.between, case .some(let p) = borrow f.pointee.parked[f.pointee.space.main], case .ufo(let s) = borrow p.pointee.source { return s.pointee.details() }
+        switch borrow self.source { case .ufo(let s): return s.pointee.details(); default: return .ok(ottofont.Details()) }
+    }
+    func build() -> Result<ottofont.Compiled, ottofont.Problem> {
+        switch borrow self.source { case .font(let s): return s.pointee.build(self.editor.document); default: {
+            var details = self.details()?
+            details.prepared = self.prepared
+            return ottofont.compile(self.editor.document, details: details)
+        } }
+    }
+    mutating func export(_ path: text.View) -> Result<text.String, ottofont.Problem> uses system.Files, system.Entropy {
+        if self.is_font() { return .err(bad("This is a finished font already. To export another format, first save it as a UFO")) }
+        _ = self.reload()
+        let made = ottofont.compile(self.editor.document, details: self.details()?, cubic: ends_with(path, ".otf"))?
+        ottofont.write_font(path, made.file.span())?
+        if made.missing_parts > 0 { return .ok(ottofont.named("Exported without some components, because their glyphs are missing")) }
+        let done = if made.left_out > 0 { left_out_note("Exported without ", made.left_out, made.left_out_line) } else { ottofont.named("Exported") }
+        return .ok(if let note = made.replaced { two_notes(done, note) } else { done })
+    }
+    mutating func refresh() -> Bool {
+        let now = self.editor.document.revision()
+        if now == self.shown && text.equal(self.shown_sample.view(), self.editor.sample.view()) { return false }
+        self.shown = now
+        self.shown_sample = self.editor.sample
+        switch self.build() {
+            case .err(let e):
+                // Rules with a mistake leave the text as it is without them.
+                if let plain = self.without_features() {
+                    let ottofont.Compiled(file: file, glyphs: glyphs, missing_parts: _, left_out: _, left_out_line: _, prepared: _, replaced: _, passed: passed) = consume plain
+                    self.editor.set_strip(consume file, glyphs, passed)
+                    self.editor.strip_message = e.describe()
+                } else { self.editor.strip_failed(e) }
+            case .ok(let made):
+                let ottofont.Compiled(file: file, glyphs: glyphs, missing_parts: _, left_out: left_out, left_out_line: line, prepared: prepared, replaced: replaced, passed: passed) = consume made
+                if core.is_some(prepared) { self.prepared = prepared }
+                self.editor.set_strip(consume file, glyphs, passed)
+                if left_out != self.left_out {
+                    self.left_out = left_out
+                    if left_out > 0 { self.editor.message = left_out_note("The sample text does not show ", left_out, line) }
+                }
+                if let note = replaced { if let old = self.replaced, old == note {} else { self.editor.message = note } }
+                self.replaced = replaced
+        }
+        return true
+    }
+    func without_features() -> ottofont.Compiled? {
+        guard case .ufo(let s) = borrow self.source else { return .none }
+        guard case .ok(let all) = s.pointee.details() else { return .none }
+        var details = all
+        if core.is_none(details.features) { return .none }
+        details.features = .none
+        guard case .ok(let made) = ottofont.compile(self.editor.document, details: details) else { return .none }
+        return .some(consume made)
+    }
+    mutating func reload() -> Bool uses system.Files {
+        var changed = false
+        switch inout self.source { case .ufo(let s): changed = s.pointee.reload_features(); default: {} }
+        if changed { self.shown = -1; self.left_out = 0 }
+        return changed
+    }
+}
+func two_notes(_ a: text.String, _ b: text.String) -> text.String {
+    guard case .ok(let made) = text.mutable_string(capacity: 128) else { core.panic("Out of memory") }
+    var out = consume made
+    if case .err(_) = out.append_format("\(a). \(b)") { core.panic("Out of memory") }
+    guard case .ok(let done) = text.share(consume out) else { core.panic("Out of memory") }
+    return done
+}
+func left_out_note(_ start: StaticString, _ count: Int, _ line: Int) -> text.String {
+    guard case .ok(let made) = text.mutable_string(capacity: 128) else { core.panic("Out of memory") }
+    var out = consume made
+    let what: StaticString = if count == 1 { "statement" } else { "statements" }
+    if case .err(_) = out.append_format("\(start)\(count) \(what) of features.fea that OttoFont cannot compile yet, such as the one in line \(line)") { core.panic("Out of memory") }
+    guard case .ok(let done) = text.share(consume out) else { core.panic("Out of memory") }
+    return done
+}
+func session(_ document: ottofont.Document, _ source: Source) -> Session {
+    var s = Session(editor: ottofont.editor(consume document), source: consume source, shown_sample: ottofont.named(""))
+    s.apply_limits()
+    return consume s
+}
+func is_foreign(_ path: text.View) -> Bool {
+    let b = text.bytes(path)
+    var end = b.count
+    while end > 1 && b[end - 1] == b'/' { end -= 1 }
+    guard case .ok(let plain) = text.slice(path, range: text.ByteRange(start: 0, end: end)) else { return false }
+    return ends_with(plain, ".glyphs") || ends_with(plain, ".glyphspackage") || ends_with(plain, ".fontra")
+}
+// A folder is a UFO. A number after a collection's path and a colon chooses one of its fonts.
+func open_session(_ path: text.View) -> Result<Session, ottofont.Problem> uses system.Files, system.Entropy {
+    let b = text.bytes(path)
+    var end = b.count
+    while end > 1 && b[end - 1] == b'/' { end -= 1 }
+    guard case .ok(let plain) = text.slice(path, range: text.ByteRange(start: 0, end: end)) else { return .err(bad("This path is not valid")) }
+    if ends_with(plain, ".ufo") || ends_with(plain, ".UFO") {
+        let ottofont.OpenedUfo(document: document, source: source) = ottofont.open_ufo(plain)?
+        return .ok(session(consume document, .ufo(consume source)))
+    }
+    if ends_with(plain, ".designspace") { return open_family(plain) }
+    // Files of other editors become UFO files beside them, and those open.
+    if is_foreign(plain) {
+        let made = if !ends_with(plain, ".fontra") { ottofont.import_glyphs(plain)? } else { ottofont.import_fontra(plain)? }
+        var s = open_session(made.path.view())?
+        s.editor.message = made.note
+        return .ok(consume s)
+    }
+    var index = 0
+    var name = plain
+    var colon = end - 1
+    while colon > 0 && b[colon] >= b'0' && b[colon] <= b'9' { colon -= 1 }
+    if colon > 0 && colon < end - 1 && b[colon] == b':' {
+        for i in (colon + 1)..<end { index = core.min(65535, index * 10 + Int(b[i] - b'0')) }
+        guard case .ok(let front) = text.slice(path, range: text.ByteRange(start: 0, end: colon)) else { return .err(bad("This path is not valid")) }
+        name = front
+    }
+    let ottofont.OpenedFont(document: document, source: source) = ottofont.open_font(name, index: index)?
+    var s = session(consume document, .font(consume source))
+    if let why = s.editor.locked { s.editor.message = why }
+    return .ok(consume s)
+}
+func new_session() -> Session {
+    guard case .ok(let document) = ottofont.new_document(core.buffer<ottofont.Glyph>(capacity: 0), info: ottofont.default_info()) else { core.panic("Out of memory") }
+    return session(consume document, .none)
+}

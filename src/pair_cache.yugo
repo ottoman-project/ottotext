@@ -1,0 +1,67 @@
+import core
+import raw
+
+// A pure PairPos lookup can change two glyphs' placement and advances. Its
+// result depends on the two eligible glyph IDs and the lookup, across texts.
+const pair_cache_slots: Int = 512
+struct PairDelta: ZeroValid {
+    var key: Int = 0
+    var ax: Int = 0
+    var dx: Int = 0
+    var dy: Int = 0
+    var bx: Int = 0
+    var ex: Int = 0
+    var ey: Int = 0
+    var skips: Bool = false
+}
+func apply_cached_pair(
+    _ face: borrowing FontFace,
+    _ data: Reader,
+    _ entry: Lookup,
+    _ buffer: inout ShapeBuffer,
+    _ at: Int,
+    _ cache: *mut PairDelta
+) -> Result<Int, ShapeError> {
+    let a = buffer.slots[at]
+    if a.hidden || ignored(face, a.glyph, entry)? {
+        return .ok(at + 1)
+    }
+    let next = next_slot(face, &buffer, entry, at, 1)?
+    if next < 0 {
+        return .ok(at + 1)
+    }
+    let b = buffer.slots[next]
+    // The lookup offset fits in 28 bits (the font byte budget), glyph IDs in 16.
+    let key = ((entry.offset << 32) | (a.glyph << 16) | b.glyph) + 1
+    let h = (entry.offset + 31 * a.glyph + 97 * b.glyph) & (pair_cache_slots - 1)
+    // The worker exclusively owns all initialized entries for the synchronous call.
+    unsafe {
+        let cell = raw.offset<PairDelta>(cache, by: h)
+        if cell.pointee.key == key {
+            let d = cell.pointee
+            buffer.slots[at].advance += d.ax
+            buffer.slots[at].dx += d.dx
+            buffer.slots[at].dy += d.dy
+            buffer.slots[next].advance += d.bx
+            buffer.slots[next].dx += d.ex
+            buffer.slots[next].dy += d.ey
+            return .ok(if d.skips { next + 1 } else { at + 1 })
+        }
+    }
+    let applied = position_at(face, data, entry, &buffer, at, 0)?
+    let left = buffer.slots[at]
+    let right = buffer.slots[next]
+    unsafe {
+        raw.offset<PairDelta>(cache, by: h).pointee = PairDelta(
+            key: key,
+            ax: left.advance - a.advance,
+            dx: left.dx - a.dx,
+            dy: left.dy - a.dy,
+            bx: right.advance - b.advance,
+            ex: right.dx - b.dx,
+            ey: right.dy - b.dy,
+            skips: applied.next > next
+        )
+    }
+    return .ok(applied.next)
+}

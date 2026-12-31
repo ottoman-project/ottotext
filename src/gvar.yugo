@@ -1,0 +1,242 @@
+import core
+
+func packed_points(_ r: Reader, _ p: inout Int, _ total: Int, _ alloc: borrowing Allocator)
+    -> Result<core.Buffer<Int>, ShapeError> {
+    var n = read_byte(r, p)?
+    p += 1
+    if n >= 128 {
+        n = (n - 128) * 256 + read_byte(r, p)?
+        p += 1
+    }
+    if n > total {
+        return .err(failure(.invalid_font, p))
+    }
+    var result = allocate<Int>(n, alloc)?
+    var id = 0
+    while result.count() < n {
+        let control = read_byte(r, p)?
+        p += 1
+        let size = 1 + (control >> 7)
+        let count = 1 + (control & 127)
+        if count > n - result.count() {
+            return .err(failure(.invalid_font, p))
+        }
+        for _ in 0..<count {
+            let delta = cff_offset(r, p, size)?
+            p += size
+            id += delta
+            if id >= total || (result.count() != 0 && delta == 0) {
+                return .err(failure(.invalid_font, p))
+            }
+            append(&result, id)?
+        }
+    }
+    return .ok(consume result)
+}
+func packed_deltas(
+    _ r: Reader,
+    _ p: inout Int,
+    _ axis: Int,
+    _ ids: ReadSpan<Int>,
+    _ deltas: inout core.Buffer<Point>
+) -> Result<(), ShapeError> {
+    let count = if ids.count == 0 { deltas.count() } else { ids.count }
+    var at = 0
+    while at < count {
+        let code = read_byte(r, p)?
+        p += 1
+        let n = 1 + (code & 63)
+        if at + n > count {
+            return .err(failure(.invalid_font, p))
+        }
+        for i in at..<(at + n) {
+            let id = if ids.count == 0 { i } else { ids[i] }
+            var v = 0
+            if (code & 128) == 0 {
+                if (code & 64) != 0 {
+                    v = r.i16(p)?
+                    p += 2
+                } else {
+                    v = read_byte(r, p)?
+                    p += 1
+                    if v >= 128 {
+                        v -= 256
+                    }
+                }
+            }
+            deltas[id][axis] = f64(v)
+        }
+        at += n
+    }
+    return .ok(())
+}
+func interpolate_delta(_ x: f64, _ left: f64, _ right: f64, _ a: f64, _ b: f64) -> f64 {
+    if left == right {
+        return if a == b { a } else { 0.0 }
+    }
+    let t = core.max(0.0, core.min(1.0, (x - left) / (right - left)))
+    return a + (b - a) * t
+}
+func interpolate_contours(
+    _ points: ReadSpan<TTPoint>,
+    _ ids: ReadSpan<Int>,
+    _ delta: inout core.Buffer<Point>
+) {
+    var start = 0
+    var next = 0
+    for end in 0..<points.count {
+        if !points[end].last {
+            continue
+        }
+        let lo = next
+        while next < ids.count && ids[next] <= end {
+            next += 1
+        }
+        for k in lo..<next {
+            let left = ids[k]
+            let right = if k + 1 == next { ids[lo] } else { ids[k + 1] }
+            var i = left
+            while true {
+                i = if i == end { start } else { i + 1 }
+                if i == right {
+                    break
+                }
+                for axis in 0..<2 {
+                    delta[i][axis] = interpolate_delta(
+                        points[i].xy[axis],
+                        points[left].xy[axis],
+                        points[right].xy[axis],
+                        delta[left][axis],
+                        delta[right][axis]
+                    )
+                }
+            }
+        }
+        start = end + 1
+    }
+}
+
+func glyph_deltas(
+    _ face: borrowing FontFace,
+    _ glyph: Int,
+    _ points: ReadSpan<TTPoint>,
+    _ total: Int,
+    _ alloc: borrowing Allocator
+) -> Result<core.Buffer<Point>, ShapeError> {
+    let sum = allocate<Point>(0, alloc)?
+    if !face.varied_ || !face.has_table(tag("gvar")) {
+        return .ok(consume sum)
+    }
+    let table = face.table(tag("gvar"))?
+    let axes = face.axis_count()
+    if table.u32(0)? != 0x10000 || table.u16(4)? != axes || table.u16(12)? != face.glyph_count() {
+        return .err(failure(.invalid_font, 0))
+    }
+    let long = (table.u16(14)? & 1) != 0
+    let offsets = table.slice(20, table.data.count - 20)?
+    let a = glyph_location(offsets, glyph, long)?
+    let b = glyph_location(offsets, glyph + 1, long)?
+    let r = table.slice(table.u32(16)? + a, b - a)?
+    if a == b {
+        return .ok(consume sum)
+    }
+    return tuple_sum(face, r, 4, r.u16(0)?, r.u16(2)?, table, table.u32(8)?, table.u16(6)?, 2, points, total, alloc)
+}
+// Add up the deltas of every region that covers this instance. Values have one number for `cvar` and two for glyphs.
+func tuple_sum(_ face: borrowing FontFace, _ r: Reader, _ first: Int, _ flags: Int, _ first_data: Int, _ table: Reader,
+    _ shared_peaks: Int, _ shared_count: Int, _ numbers: Int, _ points: ReadSpan<TTPoint>, _ total: Int, _ alloc: borrowing Allocator)
+    -> Result<core.Buffer<Point>, ShapeError> {
+    let axes = face.axis_count()
+    var sum = allocate<Point>(total, alloc)?
+    let zero: Point = [0.0, 0.0]
+    if !core.try_resize_buffer<Point>(&sum, count: total, fill: zero) {
+        return .err(failure(.allocation, 0))
+    }
+    var data = first_data
+    let header_end = data
+    var h = first
+    var shared = allocate<Int>(0, alloc)?
+    if (flags & 32768) != 0 {
+        shared = packed_points(r, &data, total, alloc)?
+    }
+    let tuples = flags & 4095
+    if tuples * (axes + total) > max_shape_operations {
+        return .err(failure(.limit, 0))
+    }
+    for _ in 0..<tuples {
+        let size = r.u16(h)?
+        let index = r.u16(h + 2)?
+        h += 4
+        var shared_peak = 0
+        let embedded = (index & 32768) != 0
+        if !embedded {
+            if (index & 4095) >= shared_count {
+                return .err(failure(.invalid_font, h))
+            }
+            shared_peak = shared_peaks + 2 * axes * (index & 4095)
+        }
+        let peak_at = h
+        if embedded {
+            h += 2 * axes
+        }
+        let intermediate = (index & 16384) != 0
+        var scalar = 1.0
+        for i in 0..<axes {
+            let peak = if embedded {
+                r.i16(peak_at + 2 * i)?
+            } else { table.i16(shared_peak + 2 * i)? }
+            let x = face.coordinate(i)
+            if peak == 0 || x == peak {
+                continue
+            }
+            if intermediate {
+                let lo = r.i16(h + i * 2)?
+                let hi = r.i16(h + (axes + i) * 2)?
+                if x <= lo || x >= hi {
+                    scalar = 0.0
+                    break
+                }
+                scalar *= if x < peak {
+                    f64(x - lo) / f64(peak - lo)
+                } else { f64(hi - x) / f64(hi - peak) }
+            } else {
+                if x == 0 || (x < 0) != (peak < 0) || x * x > peak * peak {
+                    scalar = 0.0
+                    break
+                }
+                scalar *= f64(x) / f64(peak)
+            }
+        }
+        if intermediate {
+            h += 4 * axes
+        }
+        if h > header_end {
+            return .err(failure(.invalid_font, h))
+        }
+        let block = r.slice(data, size)?
+        data += size
+        if scalar == 0.0 {
+            continue
+        }
+        var p = 0
+        var local = allocate<Int>(0, alloc)?
+        let private_points = (index & 8192) != 0
+        if private_points {
+            local = packed_points(block, &p, total, alloc)?
+        }
+        let ids = if private_points { local.span() } else { shared.span() }
+        var delta = allocate<Point>(total, alloc)?
+        if !core.try_resize_buffer<Point>(&delta, count: total, fill: zero) {
+            return .err(failure(.allocation, 0))
+        }
+        packed_deltas(block, &p, 0, ids, &delta)?
+        if numbers == 2 { packed_deltas(block, &p, 1, ids, &delta)? }
+        if ids.count > 0 && numbers == 2 {
+            interpolate_contours(points, ids, &delta)
+        }
+        for i in 0..<total {
+            sum[i] = sum[i] + delta[i] * scalar
+        }
+    }
+    return .ok(consume sum)
+}

@@ -1,0 +1,89 @@
+import core
+
+// Repeated rows and flat colors make one match candidate per hash sufficient for rendered text.
+const deflate_window: Int = 32768
+const deflate_hash_size: Int = 32768
+const deflate_longest: Int = 258
+
+struct BitWriter {
+    var out: core.Buffer<u8>
+    var bits: Int = 0
+    var count: Int = 0
+
+    mutating func put(_ value: Int, _ length: Int) -> Result<(), ShapeError> {
+        self.bits = self.bits | (value << self.count)
+        self.count += length
+        while self.count >= 8 {
+            append(&self.out, u8(self.bits & 255))?
+            self.bits = self.bits >> 8
+            self.count -= 8
+        }
+        return .ok(())
+    }
+    // Huffman codes start with their highest bit.
+    mutating func code(_ value: Int, _ length: Int) -> Result<(), ShapeError> {
+        var turned = 0
+        for i in 0..<length { turned = turned | (((value >> i) & 1) << (length - 1 - i)) }
+        return self.put(turned, length)
+    }
+    mutating func symbol(_ n: Int) -> Result<(), ShapeError> {
+        if n < 144 { return self.code(48 + n, 8) }
+        if n < 256 { return self.code(400 + n - 144, 9) }
+        if n < 280 { return self.code(n - 256, 7) }
+        return self.code(192 + n - 280, 8)
+    }
+    mutating func copy(_ length: Int, _ distance: Int) -> Result<(), ShapeError> {
+        if length == deflate_longest { self.symbol(285)? }
+        else {
+            let n = length - 3
+            var extra = 0
+            while (n >> extra) >= 8 { extra += 1 }
+            self.symbol(257 + extra * 4 + (n >> extra))?
+            self.put(n & ((1 << extra) - 1), extra)?
+        }
+        let d = distance - 1
+        var extra = 0
+        while (d >> extra) >= 4 { extra += 1 }
+        self.code(extra * 2 + (d >> extra), 5)?
+        return self.put(d & ((1 << extra) - 1), extra)
+    }
+}
+func deflate_hash(_ data: ReadSpan<u8>, _ at: Int) -> Int {
+    let value = Int(data[at]) | (Int(data[at + 1]) << 8) | (Int(data[at + 2]) << 16) | (Int(data[at + 3]) << 24)
+    return ((value * 1640531527) >> 17) & (deflate_hash_size - 1)
+}
+func deflate(_ data: ReadSpan<u8>, into out: core.Buffer<u8>) -> Result<core.Buffer<u8>, ShapeError> {
+    var writer = BitWriter(out: consume out)
+    var recent = allocate<Int>(deflate_hash_size, core.system_allocator())?
+    for _ in 0..<deflate_hash_size { append(&recent, -1)? }
+    writer.put(3, 3)?
+    var at = 0
+    while at < data.count {
+        var length = 0
+        var from = -1
+        if at + 4 <= data.count {
+            let slot = deflate_hash(data, at)
+            from = recent[slot]
+            recent[slot] = at
+            if from >= 0 && at - from <= deflate_window {
+                let most = core.min(deflate_longest, data.count - at)
+                while length < most && data[from + length] == data[at + length] { length += 1 }
+            }
+        }
+        if length >= 4 {
+            writer.copy(length, at - from)?
+            let end = at + length
+            at += 1
+            while at < end {
+                if at + 4 <= data.count { recent[deflate_hash(data, at)] = at }
+                at += 1
+            }
+        } else {
+            writer.symbol(Int(data[at]))?
+            at += 1
+        }
+    }
+    writer.symbol(256)?
+    if writer.count > 0 { writer.put(0, 8 - writer.count)? }
+    return .ok(core.replace(&writer.out, allocate<u8>(0, core.system_allocator())?))
+}

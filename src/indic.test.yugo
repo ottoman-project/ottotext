@@ -1,0 +1,153 @@
+import core
+import test
+import text
+
+func hindi_test_face() -> FontFace {
+    let bytes = core.static_bytes(
+        #embed_bytes("../tests/fonts/devanagari/NotoSansDevanagari-Regular.ttf")
+    )
+    let data = test.expect_some(
+        core.try_copy_span_to_buffer(bytes, allocator: core.system_allocator())
+    )
+    return test.expect_ok(load_face(consume data))
+}
+
+@test
+func cached_consonant_positions_charge_the_probe_work() {
+    let face = hindi_test_face()
+    let options = ShapeOptions(script: .devanagari, direction: .ltr, language_tag: tag("HIN "))
+    let plan = test.expect_ok(prepare_shape(face, options: options))
+    let data = test.expect_ok(face.table(tag("GSUB")))
+    let glyph = test.expect_ok(face.nominal_glyph('क'))
+    let virama = test.expect_ok(face.nominal_glyph('्'))
+    var cache = IndicPositionCache()
+    var probe = ShapeBuffer(slots: core.buffer<Slot>(capacity: 2))
+    let reference = test.expect_ok(indic_consonant_position(plan, data, glyph, virama, &probe))
+    let cost = max_shape_operations - probe.work
+    assert(cost > 0)
+    for _ in 0..<2 {
+        probe.work = cost
+        let actual = test.expect_ok(cache.position(plan, data, glyph, virama, &probe))
+        test.expect_equal(actual, reference)
+        test.expect_equal(probe.work, 0)
+    }
+    probe.work = cost - 1
+    let error = test.expect_err(cache.position(plan, data, glyph, virama, &probe))
+    test.expect_equal(error.kind, ErrorKind.limit)
+
+    var entries = core.buffer<MemoEntry>(capacity: memo_slots)
+    assert(core.try_resize_buffer(&entries, count: memo_slots, fill: MemoEntry()))
+    var memo: *mut MemoEntry = nil
+    unsafe { memo = &entries[0] }
+    let worker_data = Reader(data: data.data, memo: memo)
+    for budget in [cost, cost, cost - 1] {
+        var run = IndicPositionCache()
+        probe.work = budget
+        let result = run.position(plan, worker_data, glyph, virama, &probe)
+        if budget == cost {
+            test.expect_equal(test.expect_ok(result), reference)
+            test.expect_equal(probe.work, 0)
+        } else {
+            test.expect_equal(test.expect_err(result).kind, ErrorKind.limit)
+        }
+    }
+}
+
+func short_phase_buffer(
+    _ plan: borrowing ShapePlan, _ first: Int, _ second: Int, _ form: Int, _ budget: Int
+) -> ShapeBuffer {
+    var buffer = ShapeBuffer(
+        slots: core.buffer<Slot>(capacity: 2), script_tag: tag("dev2"), work: budget,
+        sub_index: .some(plan.sub_index), rule_sets: plan.rule_sets, contexts: plan.contexts,
+        present: plan.sub_index[first]
+    )
+    buffer.slots.append(Slot(glyph: first, start: 3, end: 6, form: form))
+    if second >= 0 {
+        buffer.slots.append(Slot(glyph: second, start: 6, end: 9, form: form))
+        buffer.present |= plan.sub_index[second]
+    }
+    return consume buffer
+}
+
+@test
+func short_syllable_phase_misses_preserve_features_and_work() {
+    let face = hindi_test_face()
+    let plan = test.expect_ok(prepare_shape(face, options: ShapeOptions(
+        script: .devanagari, direction: .ltr, language_tag: tag("HIN ")
+    )))
+    let data = test.expect_ok(face.table(tag("GSUB")))
+    var entries = core.buffer<MemoEntry>(capacity: memo_slots)
+    assert(core.try_resize_buffer(&entries, count: memo_slots, fill: MemoEntry()))
+    var memo: *mut MemoEntry = nil
+    unsafe { memo = &entries[0] }
+    let cached = Reader(data: data.data, memo: memo)
+    let ka = test.expect_ok(face.nominal_glyph('क'))
+    let virama = test.expect_ok(face.nominal_glyph('्'))
+    let bounds = [0, plan.indic_initial, plan.indic_final, plan.indic_end]
+    var saw_match = false
+    var saw_miss = false
+    for phase in 0..<3 {
+        let first = bounds[phase]
+        let end = bounds[phase + 1]
+        if first == end { continue }
+        // -1 denotes a one-slot syllable. Glyph zero is an actual second slot.
+        for second in [-1, 0, virama] {
+            for form in [0, mask_half] {
+                for budget in [10000, 10000, 0, 1, 5, 15, 31, 63, 127] {
+                    var plain = short_phase_buffer(plan, ka, second, form, budget)
+                    var actual = short_phase_buffer(plan, ka, second, form, budget)
+                    let expected = apply_indic_stages(plan, data, first, end, &plain)
+                    let result = indic_stages(plan, cached, first, end, &actual)
+                    test.expect_equal(actual.work, plain.work)
+                    switch expected {
+                        case .err(let error):
+                            test.expect_equal(test.expect_err(result), error)
+                        case .ok(let matched):
+                            test.expect_ok(result)
+                            saw_match = saw_match || matched
+                            saw_miss = saw_miss || !matched
+                            test.expect_equal(actual.slots.count(), plain.slots.count())
+                            for j in 0..<plain.slots.count() {
+                                test.expect_equal(actual.slots[j].glyph, plain.slots[j].glyph)
+                                test.expect_equal(actual.slots[j].start, plain.slots[j].start)
+                                test.expect_equal(actual.slots[j].end, plain.slots[j].end)
+                            }
+                    }
+                }
+            }
+        }
+    }
+    test.expect_true(saw_match && saw_miss, "exercise both substitution and cached misses")
+}
+
+@test
+func hindi_carets_follow_source_graphemes_after_reordering() {
+    let face = hindi_test_face()
+    let fonts = [face]
+    let styles = core.buffer<StyleSpan>(capacity: 0)
+    let p = test.expect_ok(
+        layout_paragraph(
+            text.literal("किक्षि"),
+            fonts: fonts[0..<1],
+            styles: styles.span(),
+            width: 400.0,
+            size: 40.0
+        )
+    )
+    test.expect_equal(p.cells.count(), 2)
+    test.expect_equal(p.cells[0].end, 6)
+    test.expect_equal(p.cells[1].end, 18)
+    let first = Caret(offset: 0, affinity: .downstream)
+    let second = move_caret(p, first, right: true)
+    test.expect_equal(second.offset, 6)
+    test.expect_equal(move_caret(p, second, right: true).offset, 18)
+    test.expect_none(caret_rect(p, Caret(offset: 3, affinity: .downstream)))
+    test.expect_none(caret_rect(p, Caret(offset: 12, affinity: .downstream)))
+    test.expect_equal(hit_test(p, x: p.cells[0].left + 1.0, y: p.lines[0].baseline).offset, 0)
+    let selection = test.expect_ok(selection_rects(p, text.ByteRange(start: 6, end: 18)))
+    test.expect_equal(selection.count(), 1)
+    assert(selection[0].x == p.cells[1].left)
+    assert(selection[0].width == p.cells[1].right - p.cells[1].left)
+    test.expect_equal(language_tag(text.literal("HI-in")), tag("HIN "))
+    test.expect_equal(language_tag(text.literal("hil")), 0)
+}

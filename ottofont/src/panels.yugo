@@ -1,0 +1,206 @@
+import core
+import system
+import text
+
+// The words of a line. Names with spaces need tabs between them.
+func line_words(_ line: text.View) -> core.Array<text.String> {
+    let b = text.bytes(line)
+    var tabs = false
+    for c in b { if c == b'\t' { tabs = true } }
+    var out = core.buffer<text.String>(capacity: 4)
+    var at = 0
+    while at < b.count {
+        var end = at
+        while end < b.count && b[end] != b'\t' && (tabs || b[end] != b' ') { end += 1 }
+        let word = trimmed_text(line, at, end)
+        if word.byte_count() > 0 { out.append(word) }
+        at = end + 1
+    }
+    return core.freeze(consume out)
+}
+func trimmed_text(_ value: text.View, _ from: Int, _ to: Int) -> text.String {
+    let b = text.bytes(value)
+    var first = from
+    var end = to
+    while first < end && b[first] <= 32 { first += 1 }
+    while end > first && b[end - 1] <= 32 { end -= 1 }
+    guard case .ok(let part) = text.slice(value, range: text.ByteRange(start: first, end: end)) else { return named("") }
+    return own(part)
+}
+func text_lines(_ value: text.View) -> core.Array<text.String> {
+    let b = text.bytes(value)
+    var out = core.buffer<text.String>(capacity: 32)
+    var first = 0
+    for i in 0...b.count {
+        if i < b.count && b[i] != 10 { continue }
+        out.append(trimmed_text(value, first, i))
+        first = i + 1
+    }
+    return core.freeze(consume out)
+}
+func is_note(_ line: text.String) -> Bool { return line.byte_count() == 0 || text.bytes(line.view())[0] == b'#' }
+func wrong_line(_ detail: StaticString, _ line: Int, _ item: text.String? = nil) -> Problem {
+    return Problem(kind: .invalid, detail: detail, file: .some(named("Line")), line: line, item: item)
+}
+func side_label(_ d: borrowing Document, _ k: Kerning, _ side: Int, _ second: Bool) -> text.String {
+    if side >= 0 { return glyph_name(d, side) }
+    var out = make_text()
+    put_literal(&out, "@")
+    put_view(&out, k.groups(second)[-1 - side].name.view())
+    return finish_text(consume out)
+}
+// One pair on each line: the first glyph, the second glyph, and the space between them.
+public func kerning_text(_ d: borrowing Document) -> text.String {
+    let k = d.info().kern()
+    var out = make_text()
+    for p in k.pairs.span() {
+        put_format(&out, "\(side_label(d, k, p.first, false))\t\(side_label(d, k, p.second, true))\t")
+        put_number(&out, p.value)
+        put_literal(&out, "\n")
+    }
+    return finish_text(consume out)
+}
+func read_side(_ d: borrowing Document, _ k: Kerning, _ word: text.String, _ second: Bool, _ line: Int) -> Result<Int, Problem> {
+    if text.bytes(word.view())[0] == b'@' {
+        let name = trimmed_text(word.view(), 1, word.byte_count())
+        let groups = k.groups(second)
+        for i in 0..<groups.count() { if groups[i].name == name { return .ok(-1 - i) } }
+    }
+    if let id = d.find(word) { return .ok(id) }
+    return .err(wrong_line(if text.bytes(word.view())[0] == b'@' { if second { "There is no such group for second glyphs" } else { "There is no such group for first glyphs" } } else { "There is no such glyph" }, line, .some(word)))
+}
+public func read_kerning_text(_ d: borrowing Document, _ value: text.View) -> Result<FontInfo, Problem> {
+    var info = d.info()
+    var k = info.kern()
+    var pairs = core.buffer<KernPair>(capacity: 64)
+    var known = core.hash_map<Int, Int>(capacity: 64)
+    let lines = text_lines(value)
+    for i in 0..<lines.count() {
+        if is_note(lines[i]) { continue }
+        let words = line_words(lines[i].view())
+        if words.count() != 3 { return .err(wrong_line("A pair needs two names and a number", i + 1)) }
+        let first = read_side(d, k, words[0], false, i + 1)?
+        let second = read_side(d, k, words[1], true, i + 1)?
+        guard let amount = finite(words[2].view()) else { return .err(wrong_line("This is not a number", i + 1, .some(words[2]))) }
+        if let _ = known.insert(sides_key(first, second), i) { return .err(wrong_line("This pair comes twice", i + 1)) }
+        pairs.append(KernPair(first: first, second: second, value: amount))
+    }
+    if core.is_none(info.kerning) && pairs.count() == 0 { return .ok(info) }
+    k.pairs = core.freeze(consume pairs)
+    info.kerning = .some(k)
+    return .ok(info)
+}
+// One group on each line: its side, its name, a colon and its glyphs.
+public func groups_text(_ d: borrowing Document) -> text.String {
+    let k = d.info().kern()
+    var out = make_text()
+    for second in [false, true] {
+        for g in k.groups(second).span() {
+            put_format(&out, "\(if second { "second" } else { "first" }) \(g.name):")
+            var spaces = false
+            for id in g.members.span() { for c in text.bytes(glyph_name(d, id).view()) { if c == b' ' { spaces = true } } }
+            for id in g.members.span() { put_format(&out, "\(if spaces { "\t" } else { " " })\(glyph_name(d, id))") }
+            put_literal(&out, "\n")
+        }
+    }
+    return finish_text(consume out)
+}
+public func read_groups_text(_ d: borrowing Document, _ value: text.View) -> Result<FontInfo, Problem> {
+    var info = d.info()
+    let old = info.kern()
+    var sides = core.buffer<core.Buffer<KernGroup>>(capacity: 2)
+    var owners = core.buffer<core.HashMap<Int, Int>>(capacity: 2)
+    for _ in 0..<2 { sides.append(core.buffer<KernGroup>(capacity: 16)); owners.append(core.hash_map<Int, Int>(capacity: 64)) }
+    let lines = text_lines(value)
+    for i in 0..<lines.count() {
+        if is_note(lines[i]) { continue }
+        let line = lines[i].view()
+        let b = text.bytes(line)
+        var colon = 0
+        while colon < b.count && b[colon] != b':' { colon += 1 }
+        var gap = 0
+        while gap < colon && b[gap] > 32 { gap += 1 }
+        let side = trimmed_text(line, 0, gap)
+        let second = same(side.view(), "second")
+        let name = trimmed_text(line, gap, colon)
+        if colon == b.count || (!second && !same(side.view(), "first")) || name.byte_count() == 0 { return .err(wrong_line("A group is written as in “first O: O C G”", i + 1)) }
+        let s = if second { 1 } else { 0 }
+        for g in sides[s].span() { if g.name == name { return .err(wrong_line("This group comes twice", i + 1, .some(name))) } }
+        var members = core.buffer<Int>(capacity: 8)
+        guard case .ok(let rest) = text.slice(line, range: text.ByteRange(start: colon + 1, end: b.count)) else { return .err(wrong_line("This line cannot be read", i + 1)) }
+        for word in line_words(rest).span() {
+            guard let id = d.find(word) else { return .err(wrong_line("There is no such glyph", i + 1, .some(word))) }
+            if let _ = owners[s].insert(id, i) { return .err(wrong_line("This glyph is in a group of this side already", i + 1, .some(word))) }
+            members.append(id)
+        }
+        sides[s].append(KernGroup(name: name, members: core.freeze(consume members)))
+    }
+    // Pairs name groups by their number, which can change.
+    var pairs = core.buffer<KernPair>(capacity: old.pairs.count())
+    for p in old.pairs.span() {
+        var ends = [p.first, p.second]
+        for s in 0..<2 {
+            if ends[s] >= 0 { continue }
+            let name = old.groups(s == 1)[-1 - ends[s]].name
+            var at = 0
+            for k in 0..<sides[s].count() { if sides[s][k].name == name { at = -1 - k } }
+            if at == 0 { return .err(Problem(kind: .invalid, detail: "This group still has kerning. First take its pairs out of the kerning", item: .some(name))) }
+            ends[s] = at
+        }
+        pairs.append(KernPair(first: ends[0], second: ends[1], value: p.value))
+    }
+    let made = Kerning(pairs: core.freeze(consume pairs), first_groups: core.freeze(core.replace(&sides[0], core.buffer<KernGroup>(capacity: 0))), second_groups: core.freeze(core.replace(&sides[1], core.buffer<KernGroup>(capacity: 0))))
+    if core.is_none(info.kerning) && made.first_groups.count() + made.second_groups.count() == 0 { return .ok(info) }
+    info.kerning = .some(made)
+    return .ok(info)
+}
+const info_labels: [StaticString; 7] = ["Family name", "Style name", "Units per em", "Ascender", "Descender", "x-height", "Cap height"]
+public func font_info_text(_ info: FontInfo) -> text.String {
+    var out = make_text()
+    put_format(&out, "\(info_labels[0]): \(info.family)\n\(info_labels[1]): \(info.style)\n")
+    let values = [info.units, info.ascender, info.descender, info.x_height, info.cap_height]
+    for i in 0..<5 { put_format(&out, "\(info_labels[i + 2]): "); put_number(&out, values[i]); put_literal(&out, "\n") }
+    return finish_text(consume out)
+}
+// Lines that are left out keep their value.
+public func read_font_info_text(_ before: FontInfo, _ value: text.View) -> Result<FontInfo, Problem> {
+    var info = before
+    let lines = text_lines(value)
+    for i in 0..<lines.count() {
+        if is_note(lines[i]) { continue }
+        let line = lines[i].view()
+        let b = text.bytes(line)
+        var colon = 0
+        while colon < b.count && b[colon] != b':' { colon += 1 }
+        let label = trimmed_text(line, 0, colon)
+        var which = -1
+        for k in 0..<7 { if same(label.view(), info_labels[k]) { which = k } }
+        if which < 0 || colon == b.count { return .err(wrong_line("There is no such value", i + 1, .some(label))) }
+        let entry = trimmed_text(line, colon + 1, b.count)
+        if which < 2 {
+            if entry.byte_count() == 0 { return .err(wrong_line("This name is empty", i + 1)) }
+            if which == 0 { info.family = entry } else { info.style = entry }
+            continue
+        }
+        guard let n = finite(entry.view()) else { return .err(wrong_line("This is not a number", i + 1, .some(entry))) }
+        switch which { case 2: info.units = n; case 3: info.ascender = n; case 4: info.descender = n; case 5: info.x_height = n; default: info.cap_height = n }
+    }
+    return .ok(info)
+}
+
+extension UfoSource {
+    public func features_text() -> Result<text.String, Problem> uses system.Files {
+        let folder = open_folder(self.path.view())?
+        guard let bytes = read_entry(folder, text.literal("features.fea"))? else { return .ok(named("")) }
+        guard case .ok(let value) = text.validate(bytes.span()) else { return .err(Problem(kind: .malformed, detail: "This file is not UTF-8 text", file: .some(named("features.fea")))) }
+        return .ok(own(value))
+    }
+    public mutating func write_features(_ value: text.View, _ before: text.View) -> Result<(), Problem> uses system.Files, system.Entropy {
+        if !text.equal(self.features_text()?.view(), before) { return .err(Problem(kind: .conflict, detail: "Another program changed this file. Copy your text, and open the feature code again", file: .some(named("features.fea")))) }
+        if text.equal(value, before) { return .ok(()) }
+        let folder = open_folder(self.path.view())?
+        write_entry(folder, text.literal("features.fea"), text.bytes(value))?
+        _ = self.reload_features()
+        return .ok(())
+    }
+}

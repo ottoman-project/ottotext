@@ -1,0 +1,129 @@
+import core
+import text
+
+public enum TextOverflow: core.Equatable {
+    case ellipsis
+    case clip
+}
+public func parse_text_overflow(_ name: text.View) -> TextOverflow? {
+    if text.equal(name, text.literal("ellipsis")) { return .some(.ellipsis) }
+    if text.equal(name, text.literal("clip")) { return .some(.clip) }
+    return .none
+}
+
+struct Tail {
+    let hyphen: Bool
+    let unit: Unit
+    let shape: ShapedRun
+    let width: f64
+    // Source byte whose style paints the generated glyphs.
+    let paint_at: Int
+}
+
+func blank_unit(_ u: Unit) -> Bool {
+    return u.skip || u.hard || u.bidi == bidi_ws || u.code == 0xa0 || u.code == soft_hyphen
+}
+func visible_after(_ units: ReadSpan<Unit>, _ first: Int) -> Bool {
+    for i in first..<units.count {
+        if !blank_unit(units[i]) { return true }
+    }
+    return false
+}
+
+// The ellipsis takes its size and language from the last kept grapheme and sits
+// at the paragraph's embedding level, as trailing punctuation would.
+func ellipsis_tail(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ start: Int, _ cut: Int)
+    -> Result<Tail?, ShapeError> {
+    let u = work.units[if cut > start { cut - 1 } else { start }]
+    let single = text.literal("…")
+    let dots = text.literal("...")
+    var face = choose_face(fonts, u.face, single)?
+    let spelled = face < 0
+    if spelled { face = choose_face(fonts, u.face, dots)? }
+    if face < 0 { return .ok(.none) }
+    return generated_tail(&work, fonts, u, if spelled { dots } else { single }, face, u.base, false)
+}
+
+func generated_tail(_ work: inout LayoutWork, _ fonts: ReadSpan<FontFace>, _ u: Unit, _ mark: text.View,
+    _ face: Int, _ level: Int, _ hyphen: Bool) -> Result<Tail?, ShapeError> {
+    // Another face may lack the tables that the neighboring script requires.
+    let script: Script = if u.skip || face != u.face || indic_script(u.script) { .latin } else { u.script }
+    // An ellipsis stands on the baseline at full size, also after a superscript.
+    let size = if hyphen { u.size } else { u.line_size }
+    let unit = Unit(size: size, line_size: u.line_size, raise: if hyphen { u.raise } else { 0.0 }, start: u.start, end: u.end, script: script, level: level, base: u.base,
+        bidi: u.bidi, hard: false, skip: false, can_break: false, language: u.language, preferred: u.preferred,
+        liga: u.liga, face: face)
+    let index = worker_index(&work, fonts, unit)?
+    let shape = work.plans[index].worker.shape_with_cache(mark, allow_gpu: false, source_offset: u.start)?
+    // Generated glyphs own no source bytes.
+    var glyphs = allocate<Glyph>(shape.glyphs.count(), core.system_allocator())?
+    for g in shape.glyphs.span() {
+        append(&glyphs, Glyph(id: g.id, cluster: text.ByteRange(start: 0, end: 0), x_advance: g.x_advance,
+            y_advance: g.y_advance, x_offset: g.x_offset, y_offset: g.y_offset, missing: g.missing))?
+    }
+    return .ok(.some(Tail(hyphen: hyphen, unit: unit,
+        shape: ShapedRun(backend: shape.backend, face: shape.face, glyphs: freeze(consume glyphs)?, advance: shape.advance),
+        width: f64(shape.advance) * size / f64(shape.face.units_per_em()), paint_at: u.start)))
+}
+
+func measure_range(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ a: Int, _ b: Int)
+    -> Result<(), ShapeError> {
+    let saved = work.fragments.count()
+    var i = a
+    while i < b {
+        let u = work.units[i]
+        var end = i + 1
+        while end < b && same_run(u, work.units[end]) { end += 1 }
+        if !u.skip { let _ = measure_segment(&work, input, fonts, i, end)? }
+        i = end
+    }
+    work.fragments.truncate(count: saved)
+    return .ok(())
+}
+
+// Text and its reading are cut together.
+func splits_ruby(_ work: borrowing LayoutWork, _ cut: Int) -> Bool {
+    let on = line_readings(work.readings.span(), 0, cut)
+    return on.end > 0 && work.readings[on.end - 1].end > cut
+}
+
+// Find how many graphemes fit in front of the ellipsis. Cutting inside a word can
+// change joining forms and ligatures, so measure the shortened text before accepting it.
+func truncated_end(_ work: inout LayoutWork, _ input: text.View, _ fonts: ReadSpan<FontFace>, _ start: Int)
+    -> Result<Int, ShapeError> {
+    begin_line(&work, start)
+    var cut = start
+    var natural = 0.0
+    while cut < work.units.count() && !work.units[cut].hard {
+        if tab_unit(work.units[cut]) { work.units[cut].width = tab_advance(work, natural) }
+        if natural + work.units[cut].width > work.extent { break }
+        natural += work.units[cut].width
+        cut += 1
+    }
+    var budget = max_shape_operations
+    var verified = -1
+    while true {
+        while cut > start && (blank_unit(work.units[cut - 1]) || splits_ruby(work, cut)) { cut -= 1 }
+        if cut == start { return .ok(start) }
+        guard let tail = ellipsis_tail(&work, fonts, start, cut)? else { return .ok(start) }
+        let available = work.extent - tail.width
+        var width = 0.0
+        for i in start..<cut { width += work.units[i].width }
+        if width > available {
+            while cut > start && width > available {
+                cut -= 1
+                width -= work.units[cut].width
+            }
+            continue
+        }
+        if verified == cut { return .ok(cut) }
+        let cost = work.units[cut - 1].end - work.units[start].start
+        if cost > budget { return .ok(start) }
+        budget -= cost
+        work.line_start = start
+        work.line_end = cut
+        measure_range(&work, input, fonts, start, cut)?
+        place_tabs(&work, start, cut)
+        verified = cut
+    }
+}

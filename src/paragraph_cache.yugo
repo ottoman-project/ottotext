@@ -1,0 +1,66 @@
+import core
+import text
+
+struct CachedPlan {
+    var face: Int
+    var worker: ShapeWorker
+    var used: Int = 0
+}
+
+// Use a separate cache per thread. Cached shaping plans retain their fonts.
+public noncopyable struct ParagraphCache {
+    var plans: core.Buffer<CachedPlan>
+    let limit: Int
+    var clock: Int = 0
+
+    public func plan_count() -> Int { return self.plans.count() }
+    public mutating func clear() { self.plans.clear() }
+
+    public mutating func layout_paragraph(
+        _ input: text.View,
+        fonts: ReadSpan<FontFace>,
+        styles: ReadSpan<StyleSpan>,
+        width: f64 = 0.0,
+        inline_extent: f64 = 0.0,
+        writing_mode: WritingMode = .horizontal_tb,
+        size: f64,
+        alignment: TextAlignment = .natural, direction: BaseDirection = .auto,
+        shaping: ShapingMode = .cpu,
+        features: core.Array<FeatureSetting>? = .none, justification: Justification = .none,
+        line_spacing: f64 = 0.0, max_lines: Int = 0, overflow: TextOverflow = .ellipsis,
+        hyphenation: core.Array<Hyphenation>? = .none, punctuation: PunctuationSpacing = .full, autospace: Bool = false,
+        line_breaks: LineBreaking = .greedy, ruby: core.Array<Ruby>? = .none,
+        tab_width: f64 = 0.0, tab_stops: core.Array<f64>? = .none, indent: f64 = 0.0, paragraph_spacing: f64 = 0.0
+    ) -> Result<Paragraph, ShapeError> {
+        return build_layout(&self, input, fonts: fonts, styles: styles, width: width, inline_extent: inline_extent,
+            writing_mode: writing_mode, size: size, alignment: alignment, direction: direction, shaping: shaping, features: features,
+            justification: justification, line_spacing: line_spacing, max_lines: max_lines, overflow: overflow,
+            hyphenation: hyphenation, punctuation: punctuation, autospace: autospace, line_breaks: line_breaks, ruby: ruby,
+            tab_width: tab_width, tab_stops: tab_stops, indent: indent, paragraph_spacing: paragraph_spacing)
+    }
+
+    mutating func keep(_ plans: core.Buffer<CachedPlan>) -> Result<(), ShapeError> {
+        self.plans = consume plans
+        while self.plans.count() > self.limit {
+            var oldest = 0
+            for i in 1..<self.plans.count() { if self.plans[i].used < self.plans[oldest].used { oldest = i } }
+            var rest = allocate<CachedPlan>(self.plans.count(), core.system_allocator())?
+            while let entry = self.plans.pop() {
+                if self.plans.count() != oldest { append(&rest, consume entry)? }
+            }
+            self.plans = consume rest
+        }
+        return .ok(())
+    }
+}
+public func paragraph_cache(max_plans: Int = 16) -> Result<ParagraphCache, ShapeError> {
+    if max_plans < 0 || max_plans > 256 { return .err(failure(.limit, 0)) }
+    return .ok(ParagraphCache(plans: allocate<CachedPlan>(0, core.system_allocator())?, limit: max_plans))
+}
+
+func same_features(_ a: core.Array<FeatureSetting>?, _ b: core.Array<FeatureSetting>?) -> Bool {
+    guard let x = a else { return !core.is_some(b) }
+    guard let y = b, x.count() == y.count() else { return false }
+    for i in 0..<x.count() { if x[i].tag != y[i].tag || x[i].value != y[i].value || x[i].range != y[i].range { return false } }
+    return true
+}

@@ -1,0 +1,52 @@
+import core
+
+// RFC 7932 section 8. The embedded dictionary, context lookup and transforms
+// come from google/brotli v1.2.0 (see assets/brotli-LICENSE). Each transform
+// triple contains prefix offset, operation and suffix offset into the pool
+// of length-prefixed strings immediately after the 121 triples.
+func brotli_word(_ id: Int, _ length: Int, _ out: inout core.Buffer<u8>, _ start: Int, _ end: Int)
+    -> Result<Int, ShapeError> {
+    if length < 4 || length > 24 { return .err(failure(.invalid_font, start)) }
+    let widths = [0,0,0,0,10,10,11,11,10,10,10,10,10,9,9,8,7,7,8,7,7,6,6,5,5]
+    let offsets = [0,0,0,0,0,4096,9216,21504,35840,44032,53248,63488,74752,87040,
+        93696,100864,104704,106752,108928,113536,115968,118528,119872,121280,122016]
+    let transform = id >> widths[length]
+    if transform >= 121 { return .err(failure(.invalid_font, start)) }
+    let index = id & ((1 << widths[length]) - 1)
+    let dictionary = core.static_bytes(#embed_bytes("assets/brotli_dictionary.bin"))
+    let ops = core.static_bytes(#embed_bytes("assets/brotli_transforms.bin"))
+    let prefix = 363 + Int(ops[transform * 3])
+    let op = Int(ops[transform * 3 + 1])
+    let suffix = 363 + Int(ops[transform * 3 + 2])
+    let before = Int(ops[prefix])
+    let after = Int(ops[suffix])
+    let skip = if op >= 12 { op - 11 } else { 0 }
+    let trim = if op <= 9 { op } else { 0 }
+    let count = core.max(0, length - skip - trim)
+    let word = start + before
+    let stop = word + count
+    if stop + after > end { return .err(failure(.invalid_font, start)) }
+    let base = offsets[length] + index * length + skip
+    for i in 0..<before { out[start + i] = ops[prefix + 1 + i] }
+    for i in 0..<count { out[word + i] = dictionary[base + i] }
+    for i in 0..<after { out[stop + i] = ops[suffix + 1 + i] }
+    // Brotli's byte-wise case transform is independent of Unicode casing.
+    if op == 10 || op == 11 {
+        var p = word
+        while p < stop {
+            let b = out[p]
+            if b < 192 {
+                if b >= 97 && b <= 122 { out[p] = b ^ 32 }
+                p += 1
+            } else if b < 224 {
+                if p + 1 < stop { out[p + 1] = out[p + 1] ^ 32 }
+                p += 2
+            } else {
+                if p + 2 < stop { out[p + 2] = out[p + 2] ^ 5 }
+                p += 3
+            }
+            if op == 10 { break }
+        }
+    }
+    return .ok(stop + after)
+}

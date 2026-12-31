@@ -1,0 +1,109 @@
+import core
+import gpu
+import target
+import text
+
+@kernel
+func position_ascii<Cell: BitwiseCopyable>(
+    _ thread: gpu.ThreadInfo,
+    _ input: ReadSpan<u32>,
+    _ rows: ReadSpan<Cell>,
+    _ output: gpu.GridWrite<Cell>
+) {
+    output.write(
+        thread.global_index,
+        rows[gpu_pair_index(input, Int(thread.global_index.value))]
+    )
+}
+
+struct GpuPairTable {
+    let device: gpu.Device
+    let rows: gpu.DeviceBuffer<GpuGlyph>
+}
+struct NoGpuTable {
+}
+// CPU-only binaries have no GPU runtime to release device buffers.
+const PairTableStorage = if target.has_gpu { GpuPairTable } else { NoGpuTable }
+
+struct GpuShapePlan {
+    let table: PairTableStorage
+    let supported: [Bool; ascii_count]
+    let max_length: Int
+
+    func accepts(_ bytes: ReadSpan<u8>) -> Bool {
+        if bytes.count == 0 || bytes.count > self.max_length {
+            return false
+        }
+        for byte in bytes {
+            let col = Int(byte) - ascii_first
+            if col < 0 || col >= ascii_count || !self.supported[col] {
+                return false
+            }
+        }
+        return true
+    }
+
+    func shape(
+        _ face: borrowing FontFace,
+        _ source: ReadSpan<u8>,
+        _ ranges: ReadSpan<text.ByteRange>,
+        _ count: Int,
+        _ alloc: borrowing Allocator
+    ) -> Result<core.Array<ShapedRun>?, ShapeError> {
+        const if target.has_gpu {
+            guard case .ok(var input) = self.table.device.buffer<u32>(count: count),
+                case .ok(var output) = self.table.device.buffer<GpuGlyph>(count: count) else {
+                return .ok(.none)
+            }
+            pack_gpu_runs(source, ranges, input.write())
+            guard case .ok(_) = self.table.device.run(
+                position_ascii<GpuGlyph>,
+                grid: (count, 1, 1),
+                group: (128, 1, 1),
+                (input.read(), self.table.rows.read(), output.write())
+            ) else {
+                return .ok(.none)
+            }
+            let backend: ShapingBackend = if target.gpu_is_metal { .metal } else { .gpu }
+            return .ok(.some(unpack_gpu_runs(face, ranges, output.read(), backend, alloc)?))
+        } else {
+            return .ok(.none)
+        }
+    }
+}
+
+func gpu_backend() -> ShapingBackend {
+    const if target.has_gpu {
+        if case .ok(_) = gpu.Device.system() { return if target.gpu_is_metal { .metal } else { .gpu } }
+    }
+    return .cpu
+}
+
+func prepare_gpu(_ plan: borrowing ShapePlan, _ alloc: borrowing Allocator)
+    -> Shared<GpuShapePlan>? {
+    const if target.has_gpu {
+        guard plan.positions.count() <= lookup_mask_bits, plan.substitutions.count() <=
+            lookup_mask_bits, case .ok(let device) = gpu.Device.system(),
+            case .ok(var rows) = device.buffer<GpuGlyph>(count: ascii_count * row_width),
+            case .ok(let limit) = build_gpu_pair_table(plan, rows.write(), alloc) else {
+            return .none
+        }
+        var supported = [false; ascii_count]
+        for i in 0..<ascii_count {
+            supported[i] = rows.read()[i * row_width + ascii_count].id != 0
+        }
+        guard case .ok(let prepared) = core.try_shared(
+            GpuShapePlan(
+                table: GpuPairTable(device: device, rows: consume rows),
+                supported: supported,
+                max_length: limit
+            ),
+            allocator: alloc
+        ) else {
+            return .none
+        }
+        return .some(prepared)
+    } else {
+        return .none
+    }
+}

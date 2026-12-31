@@ -1,0 +1,73 @@
+import core
+
+func variation_selector(_ c: Int) -> Bool {
+    return (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef)
+}
+func word24(_ r: Reader, _ p: Int) -> Result<Int, ShapeError> {
+    if !r.contains(p, 3) {
+        return .err(failure(.invalid_font, p))
+    }
+    return .ok(Int(r.data[p]) * 65536 + Int(r.data[p + 1]) * 256 + Int(r.data[p + 2]))
+}
+// A missing sequence stays distinct from a default UVS which explicitly uses the base cmap.
+extension FontFace {
+    public func variation_glyph(_ base: Char, selector: Char) -> Result<Optional<Int>, ShapeError> {
+        if self.variation_ == 0 {
+            return .ok(.none)
+        }
+        let cmap = self.table(tag("cmap"))?
+        let r = cmap.slice(self.variation_, cmap.u32(self.variation_ + 2)?)?
+        let n = r.u32(6)?
+        if !r.contains(10, n * 11) {
+            return .err(failure(.invalid_font, 0))
+        }
+        var lo = 0
+        var hi = n
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if word24(r, 10 + m * 11)? < Int(selector) {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        let rec = 10 + lo * 11
+        if lo == n || word24(r, rec)? != Int(selector) {
+            return .ok(.none)
+        }
+        for which in 0..<2 {
+            let nondefault = which == 0
+            let p = r.u32(rec + (if nondefault { 7 } else { 3 }))?
+            if p == 0 {
+                continue
+            }
+            let count = r.u32(p)?
+            let stride = if nondefault { 5 } else { 4 }
+            if !r.contains(p + 4, count * stride) {
+                return .err(failure(.invalid_font, p))
+            }
+            var low = 0
+            var high = count
+            while low < high {
+                let mid = (low + high) / 2
+                let offset = p + 4 + mid * stride
+                let first = word24(r, offset)?
+                let last = if nondefault { first } else { first + read_byte(r, offset + 3)? }
+                if Int(base) < first {
+                    high = mid
+                } else if Int(base) > last {
+                    low = mid + 1
+                } else {
+                    let id = if nondefault {
+                        r.u16(offset + 3)?
+                    } else { self.nominal_glyph(base)? }
+                    if id >= self.glyph_count() {
+                        return .err(failure(.invalid_font, offset))
+                    }
+                    return .ok(.some(id))
+                }
+            }
+        }
+        return .ok(.none)
+    }
+}

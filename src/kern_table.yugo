@@ -1,0 +1,187 @@
+import core
+
+// Older fonts keep pair kerning in a table of its own. It counts only when GPOS has no kerning.
+struct KernSubtable {
+    let start: Int
+    let body: Int
+    let format: Int
+    // The numbers move letters across the line instead of along it.
+    let cross: Bool = false
+    let wide: Bool = false
+    let backward: Bool = false
+    // Variable fonts give a place with several numbers instead of one. The first is the default.
+    let varied: Bool = false
+}
+const max_kern_subtables: Int = 64
+
+// Apple's extended table replaces kern, and GPOS too unless the font also has rules in GSUB that go with it.
+func uses_kerx(_ face: borrowing FontFace, _ morx: Bool) -> Bool {
+    return face.has_table(tag("kerx")) && (morx || !face.has_table(tag("GSUB")) || !face.has_table(tag("GPOS")))
+}
+func kerx_subtables(_ face: borrowing FontFace, _ vertical: Bool) -> Result<core.Array<KernSubtable>, ShapeError> {
+    var out = allocate<KernSubtable>(4, core.system_allocator())?
+    let kerx = face.table(tag("kerx"))?
+    if kerx.u16(0)? < 2 { return freeze(consume out) }
+    var p = 8
+    for _ in 0..<core.min(kerx.u32(4)?, max_kern_subtables) {
+        let size = kerx.u32(p)?
+        let coverage = kerx.u32(p + 4)?
+        if size < 12 { return .err(failure(.invalid_font, p)) }
+        let format = coverage & 255
+        if ((coverage & 0x80000000) != 0) == vertical && (format <= 2 || format == 4 || format == 6) {
+            append(&out, KernSubtable(start: p, body: p + 12, format: format, cross: (coverage & 0x40000000) != 0, wide: true,
+                backward: (coverage & 0x10000000) != 0, varied: kerx.u32(p + 8)? > 0))?
+        }
+        p += size
+    }
+    return freeze(consume out)
+}
+// Horizontal subtables. Machines, and shifts across the line, count only in Apple's tables.
+func kern_subtables(_ face: borrowing FontFace) -> Result<core.Array<KernSubtable>, ShapeError> {
+    var out = allocate<KernSubtable>(1, core.system_allocator())?
+    if !face.has_table(tag("kern")) { return freeze(consume out) }
+    let kern = face.table(tag("kern"))?
+    // Apple's header has a 32-bit version, whose first half is 1.
+    let version = kern.u16(0)?
+    if version > 1 { return freeze(consume out) }
+    let apple = version == 1
+    let count = if apple { kern.u32(4)? } else { kern.u16(2)? }
+    var p = if apple { 8 } else { 4 }
+    for _ in 0..<core.min(count, max_kern_subtables) {
+        let header = if apple { 8 } else { 6 }
+        if !kern.contains(p, header) { break }
+        let size = if apple { kern.u32(p)? } else { kern.u16(p + 2)? }
+        let coverage = read_byte(kern, p + (if apple { 4 } else { 5 }))?
+        let format = read_byte(kern, p + (if apple { 5 } else { 4 }))?
+        let plain = if apple { coverage & 0xa0 == 0 } else { coverage & 5 == 1 }
+        if plain && (format == 0 || format == 2 || format == 3 || (apple && format == 1)) {
+            append(&out, KernSubtable(start: p, body: p + header, format: format, cross: apple && (coverage & 0x40) != 0))?
+        }
+        if size < header { break }
+        p += size
+    }
+    return freeze(consume out)
+}
+func kern_class(_ kern: Reader, _ p: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    let first = kern.u16(p)?
+    if glyph < first || glyph >= first + kern.u16(p + 2)? { return .ok(0) }
+    return kern.u16(p + 4 + (glyph - first) * 2)
+}
+func kern_value(_ kern: Reader, _ t: KernSubtable, _ left: Int, _ right: Int) -> Result<Int, ShapeError> {
+    let p = t.body
+    if t.wide { return kerx_value(kern, t, left, right) }
+    if t.format == 0 {
+        // The subtable's own length can overflow, so rely on the pair count and the end of the table.
+        let wanted = (left << 16) | right
+        var lo = 0
+        var hi = core.min(kern.u16(p)?, (kern.data.count - p - 8) / 6)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let pair = kern.u32(p + 8 + mid * 6)?
+            if pair == wanted { return kern.i16(p + 12 + mid * 6) }
+            if pair < wanted { lo = mid + 1 } else { hi = mid }
+        }
+        return .ok(0)
+    }
+    if t.format == 2 {
+        // Classes are byte offsets that add up to the place of a value.
+        let array = kern.u16(p + 6)?
+        let at = kern_class(kern, t.start + kern.u16(p + 2)?, left)? + kern_class(kern, t.start + kern.u16(p + 4)?, right)?
+        if at < array || !kern.contains(t.start + at, 2) { return .ok(0) }
+        return kern.i16(t.start + at)
+    }
+    let glyphs = kern.u16(p)?
+    if left >= glyphs || right >= glyphs { return .ok(0) }
+    let values = read_byte(kern, p + 2)?
+    let columns = read_byte(kern, p + 4)?
+    let classes = p + 6 + values * 2
+    let row = read_byte(kern, classes + left)?
+    let column = read_byte(kern, classes + glyphs + right)?
+    if row >= read_byte(kern, p + 3)? || column >= columns { return .ok(0) }
+    let index = read_byte(kern, classes + glyphs * 2 + row * columns + column)?
+    return if index < values { kern.i16(p + 6 + index * 2) } else { .ok(0) }
+}
+func kerx_value(_ kerx: Reader, _ t: KernSubtable, _ left: Int, _ right: Int) -> Result<Int, ShapeError> {
+    let p = t.body
+    if left == deleted_glyph || right == deleted_glyph { return .ok(0) }
+    var at = 0
+    var long = false
+    var values = t.start
+    if t.format == 0 {
+        let wanted = (left << 16) | right
+        var lo = 0
+        var hi = core.min(kerx.u32(p)?, (kerx.data.count - p - 16) / 6)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let pair = kerx.u32(p + 16 + mid * 6)?
+            if pair == wanted { at = p + 20 + mid * 6; break }
+            if pair < wanted { lo = mid + 1 } else { hi = mid }
+        }
+        if at == 0 { return .ok(0) }
+    } else if t.format == 2 {
+        let row = morx_lookup(kerx, t.start + kerx.u32(p + 4)?, left)?
+        let column = morx_lookup(kerx, t.start + kerx.u32(p + 8)?, right)?
+        if row < 0 || column < 0 { return .ok(0) }
+        at = t.start + kerx.u32(p + 12)? + (row + column) * 2
+    } else {
+        long = (kerx.u32(p)? & 1) != 0
+        let width = if long { 4 } else { 2 }
+        let row = lookup_unit(kerx, t.start + kerx.u32(p + 8)?, left, width)?
+        let column = lookup_unit(kerx, t.start + kerx.u32(p + 12)?, right, width)?
+        if row < 0 || column < 0 { return .ok(0) }
+        at = t.start + kerx.u32(p + 16)? + (row + column) * width
+        if t.varied { values = t.start + kerx.u32(p + 20)? }
+    }
+    if !kerx.contains(at, if long { 4 } else { 2 }) { return .ok(0) }
+    if t.varied {
+        let place = values + (if long { kerx.u32(at)? } else { kerx.u16(at)? })
+        return if kerx.contains(place, 2) { kerx.i16(place) } else { .ok(0) }
+    }
+    return if long { .ok((kerx.u32(at)? ^ 0x80000000) - 0x80000000) } else { kerx.i16(at) }
+}
+func apply_kern_table(_ plan: borrowing ShapePlan, _ buffer: inout ShapeBuffer) -> Result<(), ShapeError> {
+    let kern = plan.face.table(if plan.kerx { tag("kerx") } else { tag("kern") })?
+    let count = buffer.slots.count()
+    var crossed = false
+    for t in plan.kerning.span() {
+        if t.cross && !crossed {
+            // A letter that moves takes along those after it, until the font says otherwise.
+            crossed = true
+            for i in 0..<count {
+                let parent = if buffer.rtl { i + 1 } else { i - 1 }
+                buffer.slots[i].parent = if parent < count { parent } else { -1 }
+                buffer.slots[i].attachment = attached_line
+            }
+        }
+        if t.format == 1 || t.format == 4 { kern_machine(plan.face, kern, t, &buffer)?; continue }
+        if t.backward { continue }
+        // Pairs read from left to right, also in right-to-left text.
+        var before = -1
+        for n in 0..<count {
+            let i = if buffer.rtl { count - 1 - n } else { n }
+            let slot = buffer.slots[i]
+            if slot.hidden || slot.weightless || ((buffer.apple || buffer.wide_marks) && aat_mark(plan.face, slot)?) { continue }
+            if feature_value(tag("kern"), 1, slot, buffer.settings, buffer.feature_offset) == 0 { before = -1; continue }
+            if before >= 0 {
+                spend(&buffer, 1)?
+                let value = kern_value(kern, t, buffer.slots[before].glyph, slot.glyph)?
+                if value != 0 && t.cross { buffer.slots[i].dy = value }
+                else if value != 0 && buffer.vertical {
+                    let half = value >> 1
+                    buffer.slots[before].advance -= half
+                    buffer.slots[i].advance -= value - half
+                    buffer.slots[i].dy += value - half
+                } else if value != 0 {
+                    // Share the change, so that a caret between the letters stays in the middle.
+                    let half = value >> 1
+                    buffer.slots[before].advance += half
+                    buffer.slots[i].advance += value - half
+                    buffer.slots[i].dx += value - half
+                    protect_join(&buffer, before, i)
+                }
+            }
+            before = i
+        }
+    }
+    return .ok(())
+}

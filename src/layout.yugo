@@ -1,0 +1,404 @@
+import core
+
+func tag(_ name: StaticString) -> Int {
+    let bytes = core.string_bytes(name)
+    return (Int(bytes[0]) << 24) | (Int(bytes[1]) << 16) | (Int(bytes[2]) << 8) | Int(bytes[3])
+}
+
+func read_coverage(_ table: Reader, _ offset: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    if offset == 0 {
+        return .err(failure(.invalid_font, offset))
+    }
+    let format = table.u16(offset)?
+    let count = table.u16(offset + 2)?
+    var stride = 2
+    if format == 2 {
+        stride = 6
+    } else if format != 1 {
+        return .err(failure(.unsupported_lookup, offset))
+    }
+    if !table.contains(offset + 4, count * stride) {
+        return .err(failure(.invalid_font, offset))
+    }
+    var low = 0
+    var high = count
+    while low < high {
+        let middle = low + (high - low) / 2
+        let p = offset + 4 + middle * stride
+        let first = table.u16(p)?
+        var last = first
+        if format == 2 {
+            last = table.u16(p + 2)?
+        }
+        if last < first {
+            return .err(failure(.invalid_font, p))
+        }
+        if glyph < first {
+            high = middle
+        } else if glyph > last {
+            low = middle + 1
+        } else {
+            if format == 1 {
+                return .ok(middle)
+            }
+            return .ok(table.u16(p + 4)? + glyph - first)
+        }
+    }
+    return .ok(-1)
+}
+
+func read_class_def(_ table: Reader, _ offset: Int, _ glyph: Int) -> Result<Int, ShapeError> {
+    if offset == 0 {
+        return .ok(0)
+    }
+    let format = table.u16(offset)?
+    if format == 1 {
+        let first = table.u16(offset + 2)?
+        let count = table.u16(offset + 4)?
+        if !table.contains(offset + 6, count * 2) {
+            return .err(failure(.invalid_font, offset))
+        }
+        if glyph < first || glyph - first >= count {
+            return .ok(0)
+        }
+        return table.u16(offset + 6 + (glyph - first) * 2)
+    }
+    if format != 2 {
+        return .err(failure(.unsupported_lookup, offset))
+    }
+    let count = table.u16(offset + 2)?
+    if !table.contains(offset + 4, count * 6) {
+        return .err(failure(.invalid_font, offset))
+    }
+    var low = 0
+    var high = count
+    while low < high {
+        let mid = low + (high - low) / 2
+        let p = offset + 4 + mid * 6
+        let first = table.u16(p)?
+        let last = table.u16(p + 2)?
+        if first > last {
+            return .err(failure(.invalid_font, p))
+        }
+        if glyph < first {
+            high = mid
+        } else if glyph > last {
+            low = mid + 1
+        } else {
+            return table.u16(p + 4)
+        }
+    }
+    return .ok(0)
+}
+
+func glyph_class(_ face: borrowing FontFace, _ glyph: Int) -> Result<Int, ShapeError> {
+    if let index = face.index_ {
+        if index.classes.count() != 0 {
+            return .ok(Int(index.classes[glyph]))
+        }
+    }
+    return .ok(0)
+}
+
+struct Lookup {
+    let offset: Int
+    let kind: Int
+    let flags: Int
+    let filter: Int
+    let count: Int
+}
+
+func lookup(_ data: Reader, _ index: Int) -> Result<Lookup, ShapeError> {
+    let list = data.u16(8)?
+    let count = data.u16(list)?
+    if index < 0 || index >= count {
+        return .err(failure(.invalid_font, list))
+    }
+    let p = list + data.u16(list + 2 + index * 2)?
+    return lookup_at(data, p)
+}
+
+func lookup_at(_ data: Reader, _ p: Int) -> Result<Lookup, ShapeError> {
+    let kind = data.u16(p)?
+    let flags = data.u16(p + 2)?
+    let subtables = data.u16(p + 4)?
+    if !data.contains(p + 6, subtables * 2) {
+        return .err(failure(.invalid_font, p))
+    }
+    var filter = 0
+    if (flags & 16) != 0 {
+        filter = data.u16(p + 6 + subtables * 2)?
+    }
+    return .ok(Lookup(offset: p, kind: kind, flags: flags, filter: filter, count: subtables))
+}
+
+func only_lookup_type(_ data: Reader, _ entry: Lookup, _ kind: Int, extension_kind: Int)
+    -> Result<Bool, ShapeError> {
+    if entry.kind == kind {
+        return .ok(true)
+    }
+    if entry.kind != extension_kind {
+        return .ok(false)
+    }
+    for i in 0..<entry.count {
+        let sub = entry.offset + data.u16(entry.offset + 6 + 2 * i)?
+        if data.u16(sub + 2)? != kind {
+            return .ok(false)
+        }
+    }
+    return .ok(true)
+}
+
+@inline(.always)
+func ignored(_ face: borrowing FontFace, _ glyph: Int, _ lookup: Lookup) -> Result<Bool,
+    ShapeError> {
+    // Bit zero sets direction for cursive attachments and never filters glyphs.
+    if lookup.flags <= 1 {
+        return .ok(false)
+    }
+    return ignored_by_gdef(face, glyph, lookup)
+}
+
+func ignored_by_gdef(_ face: borrowing FontFace, _ glyph: Int, _ lookup: Lookup)
+    -> Result<Bool, ShapeError> {
+    guard let index = face.index_, index.classes.count() > 0 else {
+        return .ok(false)
+    }
+    let classes = index.classes.span()
+    let kind = classes[glyph]
+    if kind == 1 && (lookup.flags & 2) != 0 {
+        return .ok(true)
+    }
+    if kind == 2 && (lookup.flags & 4) != 0 {
+        return .ok(true)
+    }
+    if kind != 3 {
+        return .ok(false)
+    }
+    if (lookup.flags & 8) != 0 {
+        return .ok(true)
+    }
+    if (lookup.flags & 16) != 0 {
+        let data = face.table(tag("GDEF"))?
+        if data.u32(0)? < 0x00010002 {
+            return .err(failure(.invalid_font, 0))
+        }
+        let sets = data.u16(12)?
+        if sets == 0 || data.u16(sets)? != 1 || lookup.filter >= data.u16(sets + 2)? {
+            return .err(failure(.invalid_font, sets))
+        }
+        let selected = sets + data.u32(sets + 4 + lookup.filter * 4)?
+        return .ok(coverage(data, selected, glyph)? < 0)
+    }
+    let attachment = lookup.flags >> 8
+    if attachment != 0 {
+        let offset = index.attachment_offset
+        if offset >= 0 {
+            return .ok(offset == 0 || Int(classes[offset + glyph]) != attachment)
+        }
+        let data = face.table(tag("GDEF"))?
+        return .ok(
+            class_def(data, data.u16(gdef_mark_attach_field)?, glyph)? != attachment
+        )
+    }
+    return .ok(false)
+}
+
+func indic_script(_ script: Script) -> Bool {
+    if universal_script(script) { return true }
+    switch script {
+        case .devanagari, .bengali, .tamil, .gujarati, .gurmukhi, .telugu, .kannada, .malayalam, .khmer, .myanmar, .odia: return true
+        default: return false
+    }
+}
+func supports_indic(_ face: borrowing FontFace, _ script: Script) -> Result<Bool, ShapeError> {
+    if uses_morx(face, script)? { return .ok(true) }
+    if !face.has_table(tag("GSUB")) {
+        return .ok(false)
+    }
+    let data = face.table(tag("GSUB"))?
+    return .ok(script_offset(data, layout_tag(data, script)?, false)? != 0)
+}
+// Fonts from before 2005 describe the scripts of India under other names, with rules of their own.
+func old_script_tag(_ script: Script) -> Int {
+    switch script {
+        case .devanagari: return tag("deva")
+        case .bengali: return tag("beng")
+        case .tamil: return tag("taml")
+        case .gujarati: return tag("gujr")
+        case .gurmukhi: return tag("guru")
+        case .telugu: return tag("telu")
+        case .kannada: return tag("knda")
+        case .malayalam: return tag("mlym")
+        case .odia: return tag("orya")
+        default: return 0
+    }
+}
+func known_tag(_ data: Reader, _ name: Int) -> Result<Int, ShapeError> {
+    for script in [Script.devanagari, .bengali, .tamil, .gujarati, .gurmukhi, .telugu, .kannada, .malayalam, .odia] {
+        if script_tag(script) == name { return layout_tag(data, script) }
+    }
+    return .ok(name)
+}
+func layout_tag(_ data: Reader, _ script: Script) -> Result<Int, ShapeError> {
+    let current = script_tag(script)
+    let old = old_script_tag(script)
+    if old != 0 && script_offset(data, current, false)? == 0 && script_offset(data, old, false)? != 0 { return .ok(old) }
+    return .ok(current)
+}
+
+func script_offset(_ data: Reader, _ script: Int, _ allow_default: Bool) -> Result<Int, ShapeError> {
+    let scripts = data.u16(4)?
+    let count = data.u16(scripts)?
+    if count > 256 {
+        return .err(failure(.limit, scripts))
+    }
+    // The default script comes first, then Latin, under which some fonts keep rules for all scripts.
+    var fallback = 0
+    var latin = 0
+    for i in 0..<count {
+        let p = scripts + 2 + i * 6
+        let candidate = data.u32(p)?
+        if candidate == script {
+            return .ok(scripts + data.u16(p + 4)?)
+        }
+        if allow_default && candidate == tag("DFLT") {
+            fallback = scripts + data.u16(p + 4)?
+        }
+        if allow_default && candidate == tag("latn") { latin = scripts + data.u16(p + 4)? }
+    }
+    return .ok(if fallback != 0 { fallback } else { latin })
+}
+
+struct LanguageFeatures {
+    let records: Int
+    let total: Int
+    let lang: Int
+    let count: Int
+    let required: Int
+
+    func record(_ data: Reader, _ index: Int) -> Result<Int, ShapeError> {
+        if index >= self.total { return .err(failure(.invalid_font, self.lang)) }
+        let p = self.records + 2 + index * 6
+        if !data.contains(p, 6) { return .err(failure(.invalid_font, p)) }
+        return .ok(p)
+    }
+}
+
+func layout_version(_ data: Reader) -> Result<Int, ShapeError> {
+    let version = data.u32(0)?
+    if version != 0x10000 && version != 0x10001 {
+        return .err(failure(.unsupported_font, 0))
+    }
+    return .ok(version)
+}
+
+func language_features(_ data: Reader, _ script: Int, _ language: Int) -> Result<LanguageFeatures?, ShapeError> {
+    let selected = script_offset(data, script, true)?
+    if selected == 0 {
+        return .ok(.none)
+    }
+    var lang = data.u16(selected)?
+    if lang != 0 {
+        lang += selected
+    }
+    let lang_count = data.u16(selected + 2)?
+    if lang_count > 256 {
+        return .err(failure(.limit, selected))
+    }
+    for i in 0..<lang_count {
+        let p = selected + 4 + i * 6
+        if language != 0 && data.u32(p)? == language {
+            lang = selected + data.u16(p + 4)?
+        }
+    }
+    if lang == 0 {
+        return .ok(.none)
+    }
+    let features = data.u16(6)?
+    let total = data.u16(features)?
+    if total > 4096 {
+        return .err(failure(.limit, features))
+    }
+    if data.u16(lang)? != 0 {
+        return .err(failure(.invalid_font, lang))
+    }
+    let required = data.u16(lang + 2)?
+    if required != 65535 && required >= total {
+        return .err(failure(.invalid_font, lang + 2))
+    }
+    let count = data.u16(lang + 4)?
+    if count > 4096 {
+        return .err(failure(.limit, lang))
+    }
+    return .ok(.some(LanguageFeatures(records: features, total: total, lang: lang,
+        count: count, required: required)))
+}
+
+func feature_lookups(
+    _ data: Reader,
+    _ feature: Int,
+    _ language: Int,
+    _ script: Int,
+    _ allocator: borrowing Allocator, coords: core.Array<Int>? = .none, global_search: Bool = false
+) -> Result<core.Buffer<Int>, ShapeError> {
+    var result = allocate<Int>(8, allocator)?
+    let version = layout_version(data)?
+    var alternate = 0
+    if version == 0x10001 { alternate = varied_features(data, data.u32(10)?, coords)? }
+    var matched = false
+    if let list = language_features(data, script, language)? {
+        let count = list.count
+        let required = list.required
+        for i in 0..<(count + 1) {
+            var index = required
+            if i == count {
+                if required == 65535 || feature != 0 {
+                    continue
+                }
+            } else {
+                index = data.u16(list.lang + 6 + i * 2)?
+                if index == required {
+                    continue
+                }
+            }
+            let p = list.record(data, index)?
+            if (feature == 0 && index == required) || data.u32(p)? == feature {
+                matched = true
+                append_feature_lookups(data, list.records, p, index, alternate, &result)?
+            }
+        }
+    }
+    if !matched && global_search {
+        let records = data.u16(6)?
+        let n = data.u16(records)?
+        if n > 4096 { return .err(failure(.limit, records)) }
+        for index in 0..<n {
+            let p = records + 2 + index * 6
+            if data.u32(p)? == feature {
+                append_feature_lookups(data, records, p, index, alternate, &result)?
+                break
+            }
+        }
+    }
+    return .ok(consume result)
+}
+
+func append_feature_lookups(_ data: Reader, _ records: Int, _ p: Int, _ index: Int,
+    _ alternate: Int, _ result: inout core.Buffer<Int>) -> Result<(), ShapeError> {
+    var f = records + data.u16(p + 4)?
+    if alternate != 0 {
+        for j in 0..<data.u16(alternate + 4)? {
+            let rec = alternate + 6 + j * 6
+            if data.u16(rec)? == index { f = alternate + data.u32(rec + 2)?; break }
+        }
+    }
+    let n = data.u16(f + 2)?
+    if n > 4096 || n > 4096 - result.count() {
+        return .err(failure(.limit, f))
+    }
+    for j in 0..<n {
+        append(&result, data.u16(f + 4 + j * 2)?)?
+    }
+    return .ok(())
+}

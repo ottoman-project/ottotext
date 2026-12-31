@@ -1,0 +1,42 @@
+import core
+import test
+
+@test
+func gradients_boxes_and_glows_follow_plain_masks() {
+    let mask = test.expect_ok(rectangle_mask(Rect(x: 4.0, y: 2.0, width: 12.0, height: 10.0), Transform()))
+    let plain = test.expect_ok(mask_display(mask))
+    let inks = [Ink(red: 255), Ink(blue: 255, alpha: 0)]
+    let fade = test.expect_ok(gradient(core.read_span(inks)))
+    let filled = test.expect_ok(overlay(plain, effects: Effects(gradient: .some(fade))))
+    assert(filled.stamps.count() == 1)
+    let layer = filled.stamps[0].mask
+    let pixels = test.expect_some(layer.color)
+    assert(layer.coverage[0] == 242 && pixels[0] == 230 && pixels[2] == 12 && pixels[3] == 242)
+    let last = 9 * 12
+    assert(layer.coverage[last] == 13 && pixels[last * 4] == 1 && pixels[last * 4 + 2] == 12)
+    let own = test.expect_ok(mask_display(mask, ink: .some(Ink(green: 200))))
+    let kept = test.expect_ok(overlay(own, effects: Effects(gradient: .some(fade))))
+    test.expect_equal(test.expect_some(kept.stamps[0].ink), Ink(green: 200))
+    let panel = Panel(ink: Ink(red: 9), pad_x: 3.0, pad_y: 2.0, radius: 4.0)
+    let boxed = test.expect_ok(overlay(plain, x: 0, y: 0, anchor: .top_left, effects: Effects(panel: .some(panel))))
+    assert(boxed.stamps.count() == 2)
+    let back = boxed.stamps[0]
+    assert(back.x == 0 && back.y == 0 && back.mask.width == 18 && back.mask.height == 14)
+    assert(back.mask.coverage[0] == 0 && back.mask.coverage[7 * 18 + 9] == 255)
+    let lit = test.expect_ok(overlay(plain, effects: Effects(glow: .some(Glow(size: 4)))))
+    assert(lit.stamps.count() == 2 && lit.stamps[0].mask.width == 22)
+}
+
+@test
+func effect_limits_are_checked() {
+    let mask = test.expect_ok(rectangle_mask(Rect(x: 0.0, y: 0.0, width: 4.0, height: 4.0), Transform()))
+    let plain = test.expect_ok(mask_display(mask))
+    let one = [Ink()]
+    test.expect_equal(test.expect_err(gradient(core.read_span(one))).kind, ErrorKind.limit)
+    var backward = Gradient(count: 2)
+    backward.stops[0].at = 0.8
+    backward.stops[1].at = 0.2
+    let bad = [Effects(gradient: .some(backward)), Effects(gradient: .some(Gradient())), Effects(glow: .some(Glow(size: 0))),
+        Effects(glow: .some(Glow(size: 49))), Effects(panel: .some(Panel(radius: f64.nan))), Effects(panel: .some(Panel(pad_x: -1.0)))]
+    for effects in bad { test.expect_equal(test.expect_err(overlay(plain, effects: effects)).kind, ErrorKind.limit) }
+}

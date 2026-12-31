@@ -1,0 +1,138 @@
+import core
+import ottotext
+import text
+import unicode
+
+// The usual characters for marks in fonts without combining ones.
+func spacing_form(_ c: Int) -> Int {
+    let forms: [(Int, Int); 13] = [(0x300, 0x60), (0x301, 0xB4), (0x302, 0x2C6), (0x303, 0x2DC), (0x304, 0xAF), (0x306, 0x2D8), (0x307, 0x2D9), (0x308, 0xA8),
+        (0x30A, 0x2DA), (0x30B, 0x2DD), (0x30C, 0x2C7), (0x327, 0xB8), (0x328, 0x2DB)]
+    for f in forms { if f.0 == c { return f.1 } }
+    return -1
+}
+func letter_parts(_ code: Int) -> core.Array<Int> {
+    if code < 0xC0 || code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) { return empty_array<Int>() }
+    var one_letter = make_text()
+    put_scalar_text(&one_letter, Char(u32(code)))
+    guard case .ok(let split) = unicode.normalize(one_letter.view(), form: .nfd, max_bytes: 256, allocator: core.system_allocator()) else { return empty_array<Int>() }
+    var out = core.buffer<Int>(capacity: 4)
+    var at = 0
+    while at < split.byte_count() {
+        guard case .ok(let step) = text.scalar_at(split.view(), at: at) else { break }
+        out.append(Int(u32(step.value)))
+        at = step.next
+    }
+    if out.count() < 2 { return empty_array<Int>() }
+    for i in 1..<out.count() { if !ottotext.is_combining_mark(out[i]) { return empty_array<Int>() } }
+    return core.freeze(consume out)
+}
+enum Built {
+    case made(Glyph)
+    case plain
+    case missing(text.String)
+    case apart(text.String)
+    case drawn
+}
+extension Editor {
+    // The glyph for a character. Small capitals and other forms take their own parts first.
+    func part_glyph(_ code: Int, _ ending: text.String) -> Glyph? {
+        guard let id = self.document.find_code(code), let g = self.document.glyph(id) else { return .none }
+        if ending.byte_count() > 0 {
+            var name = make_text()
+            put_view(&name, g.name.view())
+            put_view(&name, ending.view())
+            if let other = self.document.find(finish_text(consume name)) { return self.document.glyph(other) }
+        }
+        return .some(g)
+    }
+    func built(_ g: Glyph) -> Built {
+        var codes = g.codes
+        var ending = named("")
+        if codes.count() == 0 {
+            let stem = name_stem(g.name)
+            if stem.byte_count() == g.name.byte_count() { return .plain }
+            guard let id = self.document.find(stem), let base = self.document.glyph(id) else { return .plain }
+            codes = base.codes
+            ending = trimmed_text(g.name.view(), stem.byte_count(), g.name.byte_count())
+        }
+        var parts = empty_array<Int>()
+        for c in codes.span() { if parts.count() == 0 { parts = letter_parts(c) } }
+        if parts.count() == 0 { return .plain }
+        if g.contours.count() > 0 { return .drawn }
+        var letter = parts[0]
+        // Marks above take the place of the dot.
+        if parts[1] >= 0x300 && parts[1] <= 0x314 {
+            if letter == 0x69, let _ = self.document.find_code(0x131) { letter = 0x131 }
+            if letter == 0x6A, let _ = self.document.find_code(0x237) { letter = 0x237 }
+        }
+        guard let base = self.part_glyph(letter, ending), base.name != g.name else { return .missing(character_name(letter)) }
+        var list = core.buffer<Component>(capacity: parts.count())
+        list.append(Component(base: base.name))
+        // Where the next mark can go. A mark moves its own anchors here.
+        var open = core.buffer<Anchor>(capacity: 8)
+        for a in base.anchors.span() { open.append(a) }
+        for i in 1..<parts.count() {
+            var found = self.part_glyph(parts[i], ending)
+            if core.is_none(found) && spacing_form(parts[i]) >= 0 { found = self.part_glyph(spacing_form(parts[i]), ending) }
+            guard let mark = found else { return .missing(character_name(parts[i])) }
+            var place: Placement? = .none
+            for a in mark.anchors.span() {
+                guard let name = a.name, name.byte_count() > 1, text.bytes(name.view())[0] == b'_' else { continue }
+                let wanted = trimmed_text(name.view(), 1, name.byte_count())
+                for o in open.span() { if core.is_none(place), let n = o.name, n == wanted { place = .some(Placement(dx: o.x - a.x, dy: o.y - a.y)) } }
+            }
+            guard let p = place else { return .apart(mark.name) }
+            list.append(Component(base: mark.name, place: p))
+            for a in mark.anchors.span() {
+                guard let name = a.name, name.byte_count() > 0, text.bytes(name.view())[0] != b'_' else { continue }
+                var moved = a
+                moved.x += p.dx
+                moved.y += p.dy
+                var known = false
+                for k in 0..<open.count() { if let n = open[k].name, n == name { open[k] = moved; known = true } }
+                if !known { open.append(moved) }
+            }
+        }
+        var next = g
+        next.components = core.freeze(consume list)
+        next.width = base.width
+        return .made(next)
+    }
+    mutating func build_accents() {
+        if let why = self.locked { self.message = why; return }
+        if self.outlines_only { self.say("A finished font has no anchors. Save it as a UFO to build letters"); return }
+        var ids = core.buffer<Int>(capacity: 8)
+        if let id = self.glyph { ids.append(id) } else { for id in self.cells.span() { ids.append(id) } }
+        if ids.count() == 0 { self.say("First select the letters to build"); return }
+        var list = core.buffer<(Int, Glyph)>(capacity: ids.count())
+        var left = 0
+        var why = named("")
+        for id in ids.span() {
+            guard let g = self.document.glyph(id) else { continue }
+            var reason = make_text()
+            switch self.built(g) {
+                case .made(let next): list.append((id, next)); continue
+                case .plain: if ids.count() > 1 { continue }; put_format(&reason, "\(g.name) is not a letter with accents. Its Unicode value decides this")
+                case .missing(let name): put_format(&reason, "\(g.name) needs a glyph for \(name)")
+                case .apart(let name): put_format(&reason, "\(g.name) has no place for \(name). Both need anchors with matching names, such as top and _top")
+                case .drawn: put_format(&reason, "\(g.name) has outlines of its own. Delete them first")
+            }
+            left += 1
+            if left == 1 { why = finish_text(consume reason) }
+        }
+        if list.count() > 0, case .err(let e) = self.document.replace_all(list.span()) { self.report(e); return }
+        self.prune()
+        var out = make_text()
+        if ids.count() > 1 {
+            put_format(&out, "Built \(list.count()) letters")
+            if left > 0 { put_format(&out, " and left \(left) alone. ") }
+        }
+        put_view(&out, why.view())
+        self.message = finish_text(consume out)
+    }
+}
+func character_name(_ code: Int) -> text.String {
+    var out = make_text()
+    put_format(&out, "U+\(hex_code(code))")
+    return finish_text(consume out)
+}

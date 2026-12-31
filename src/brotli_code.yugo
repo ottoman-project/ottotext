@@ -1,0 +1,207 @@
+import core
+
+// RFC 7932 sections 3, 6 and 7. Prefix codes, block switches and context
+// maps are local to a meta-block, unlike the distance history.
+extension LsbBits {
+    mutating func brotli_count() -> Result<Int, ShapeError> {
+        if self.read(1)? == 0 { return .ok(1) }
+        let width = self.read(3)?
+        return .ok(1 + (1 << width) + self.read(width)?)
+    }
+
+    mutating func brotli_width() -> Result<Int, ShapeError> {
+        let prefix = self.read(2)?
+        if prefix == 0 { return .ok(0) }
+        if prefix == 1 { return .ok(4) }
+        if prefix == 2 { return .ok(3) }
+        if self.read(1)? == 0 { return .ok(2) }
+        return .ok(if self.read(1)? == 0 { 1 } else { 5 })
+    }
+
+    mutating func brotli_lengths(_ skip: Int, _ lengths: WriteSpan<Int>, _ size: Int)
+        -> Result<(), ShapeError> {
+        let order = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        var widths: [Int; 18] = [0; 18]
+        var available = 32
+        var used = 0
+        var code = PrefixCode()
+        for i in skip..<18 {
+            let width = self.brotli_width()?
+            if width != 0 {
+                widths[order[i]] = width
+                used += 1
+                code.single = order[i]
+                available -= 32 >> width
+                if available <= 0 { break }
+            }
+        }
+        if used != 1 {
+            code.single = -1
+            if available != 0 || !code.build(core.read_span(widths), 0, 18, complete: true) {
+                return .err(self.invalid())
+            }
+        }
+        var previous = 8
+        var last = -1
+        var run = 0
+        var i = 0
+        available = 32768
+        while available > 0 && i < size {
+            let symbol = self.symbol(code)?
+            var width = symbol
+            var n = 1
+            if symbol >= 16 {
+                width = if symbol == 16 { previous } else { 0 }
+                let extra = symbol - 14
+                let base = 3 + self.read(extra)?
+                // Consecutive repeats extend the same run. Only emit the
+                // difference from the length already written.
+                if last == symbol {
+                    n = ((run - 2) << extra) + base - run
+                    run += n
+                } else {
+                    run = base
+                    n = base
+                }
+            }
+            if n > size - i { return .err(self.invalid()) }
+            if width != 0 {
+                previous = width
+                available -= n * (32768 >> width)
+                for j in 0..<n { lengths[i + j] = width }
+            }
+            i += n
+            last = symbol
+        }
+        if available != 0 { return .err(self.invalid()) }
+        return .ok(())
+    }
+
+    mutating func brotli_code(_ size: Int) -> Result<PrefixCode, ShapeError> {
+        let skip = self.read(2)?
+        var lengths: [Int; 704] = [0; 704]
+        var result = PrefixCode()
+        if skip == 1 {
+            let n = 1 + self.read(2)?
+            var width = 0
+            while (1 << width) < size { width += 1 }
+            var symbols: [Int; 4] = [0; 4]
+            for i in 0..<n {
+                let value = self.read(width)?
+                if value >= size || lengths[value] != 0 { return .err(self.invalid()) }
+                if n == 1 {
+                    result.single = value
+                    return .ok(result)
+                }
+                symbols[i] = value
+                lengths[value] = if n == 2 { 1 } else { 2 }
+            }
+            if n == 3 { lengths[symbols[0]] = 1 }
+            if n == 4 && self.read(1)? != 0 {
+                lengths[symbols[0]] = 1
+                lengths[symbols[2]] = 3
+                lengths[symbols[3]] = 3
+            }
+        } else {
+            self.brotli_lengths(skip, core.write_span(&lengths), size)?
+        }
+        if !result.build(core.read_span(lengths), 0, size, complete: true) {
+            return .err(self.invalid())
+        }
+        return .ok(result)
+    }
+
+    mutating func brotli_codes(_ count: Int, _ alphabet: Int, _ allocator: borrowing Allocator)
+        -> Result<core.Buffer<PrefixCode>, ShapeError> {
+        var trees = allocate<PrefixCode>(count, allocator)?
+        for _ in 0..<count {
+            append(&trees, self.brotli_code(alphabet)?)?
+        }
+        return .ok(consume trees)
+    }
+
+    mutating func context_map(_ map: WriteSpan<u8>) -> Result<Int, ShapeError> {
+        let count = self.brotli_count()?
+        if count == 1 { return .ok(1) }
+        let rle = if self.read(1)? == 0 { 0 } else { 1 + self.read(4)? }
+        let code = self.brotli_code(count + rle)?
+        var i = 0
+        while i < map.count {
+            let s = self.symbol(code)?
+            if s > 0 && s <= rle {
+                let skip = (1 << s) + self.read(s)?
+                if skip > map.count - i { return .err(self.invalid()) }
+                i += skip
+            } else {
+                map[i] = if s == 0 { u8(0) } else { u8(s - rle) }
+                i += 1
+            }
+        }
+        let inverse = self.read(1)? != 0
+        var order: [u8; 256] = [0; 256]
+        var seen: [Bool; 256] = [false; 256]
+        for j in 0..<count { order[j] = u8(j) }
+        var distinct = 0
+        for j in 0..<map.count {
+            var index = Int(map[j])
+            if inverse {
+                let value = order[index]
+                while index > 0 {
+                    order[index] = order[index - 1]
+                    index -= 1
+                }
+                order[0] = value
+                map[j] = value
+            }
+            if !seen[Int(map[j])] {
+                seen[Int(map[j])] = true
+                distinct += 1
+            }
+        }
+        if distinct != count { return .err(self.invalid()) }
+        return .ok(count)
+    }
+
+    mutating func block_length(_ lengths: borrowing PrefixCode) -> Result<Int, ShapeError> {
+        let bases = [1,5,9,13,17,25,33,41,49,65,81,97,113,145,177,209,241,305,369,497,753,
+            1265,2289,4337,8433,16625]
+        let extra = [2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,6,6,7,8,9,10,11,12,13,24]
+        let s = self.symbol(lengths)?
+        return .ok(bases[s] + self.read(extra[s])?)
+    }
+
+    mutating func blocks() -> Result<BrotliBlocks, ShapeError> {
+        let count = self.brotli_count()?
+        var blocks = BrotliBlocks(count: count)
+        if count > 1 {
+            blocks.types = self.brotli_code(count + 2)?
+            blocks.lengths = self.brotli_code(26)?
+            blocks.left = self.block_length(blocks.lengths)?
+        }
+        return .ok(blocks)
+    }
+}
+
+struct BrotliBlocks {
+    let count: Int
+    var current: Int = 0
+    var previous: Int = 1
+    var left: Int = 0
+    var types: PrefixCode = PrefixCode()
+    var lengths: PrefixCode = PrefixCode()
+
+    mutating func next(_ bits: inout LsbBits) -> Result<Int, ShapeError> {
+        if self.count == 1 { return .ok(0) }
+        if self.left == 0 {
+            let code = bits.symbol(self.types)?
+            var next = code - 2
+            if code == 0 { next = self.previous }
+            if code == 1 { next = (self.current + 1) % self.count }
+            self.previous = self.current
+            self.current = next
+            self.left = bits.block_length(self.lengths)?
+        }
+        self.left -= 1
+        return .ok(self.current)
+    }
+}
